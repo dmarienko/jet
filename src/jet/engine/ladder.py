@@ -1,0 +1,384 @@
+"""
+The Ladder tactic on the exchange (jet.engine.exchange), with the risk blocks and limit a ladder reads: Take, TimeExit,
+Exit and MaxPositions.
+
+At a decision (the end of a bar of the clock), in Qubx's order: the Exit blocks on every coin of the universe; then each
+open ladder: the TimeExit blocks that close part of it (the adds still to come shrink by that part), the TimeExit
+blocks that close all of it, the adds not filled or resting, the take; then a first bid `first_below` under the last
+price on each coin whose `entry` holds (no position, not blocked, fewer than MaxPositions open), moved in place when one
+already rests; first bids of the last decision whose entry no longer holds are cancelled.
+
+On a fill: a first buy starts a ladder with its adds at `add_levels` under the fill price, sized `add_sizes` times the
+first bid's notional; when it makes MaxPositions open, the other first bids are cancelled, and a ladder over the limit
+gets no adds. A buy cancels the take until the next decision. A sale that leaves less than the minimum size ends the
+ladder and cancels its orders.
+"""
+
+from enum import IntEnum
+
+import numpy as np
+from numba import njit
+from numba.experimental import structref
+
+from jet.engine.exchange import OrderKind, Rare, Struct, cancel, cancel_all, has_orders_besides, is_live, leave, place
+from jet.engine.exchange import adjust_size, set_quotes
+
+
+class Tag(IntEnum):
+    FIRST = 0
+    ADD = 1
+    TAKE = 2
+    SELL = 3
+
+
+@structref.register
+class LadderRulesType(Struct):
+    pass
+
+
+@structref.register
+class LaddersType(Struct):
+    pass
+
+
+class LadderRules(structref.StructRefProxy):
+    """
+    The strategy as the Ladder reads it.
+
+    - `first_below`, `add_levels`, `add_sizes`: the Ladder's.
+    - `take_by_adds`: the Take's price as the average entry times this, one per number of adds filled (empty: no
+      Take).
+    - `time_after` (ns), `time_part`: the TimeExit blocks, those closing part first.
+    - `exit_when` (blocks x bars x coins): the Exit blocks' conditions, already read only at their `every`;
+      `exit_block` (ns): how long each keeps new entries off after it acts.
+    - `max_positions`; `entry` (bars x coins), `notional` (bars x coins: the first bid's size in cash);
+      `universe` (bars x coins, 1: in it); `bar_ns`: the clock's bar (a ladder's age counts from its first fill's bar).
+    """
+
+    FIELDS = (
+        "first_below", "add_levels", "add_sizes", "take_by_adds", "time_after", "time_part", "exit_when", "exit_block",
+        "max_positions", "entry", "notional", "universe", "bar_ns",
+    )  # fmt: skip
+
+    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, time_after, time_part, exit_when, exit_block, max_positions, entry, notional, universe, bar_ns):  # fmt: skip
+        return structref.StructRefProxy.__new__(
+            cls, float(first_below), add_levels, add_sizes, take_by_adds, time_after, time_part, exit_when, exit_block,
+            int(max_positions), entry, notional, universe, int(bar_ns),
+        )  # fmt: skip
+
+
+class Ladders(structref.StructRefProxy):
+    """
+    Per coin: whether a ladder is open, its bar, whether it takes adds, its first price and first-bid notional
+    (`unit`); the notional of the first bid resting (NaN: none) and whether one was made since the coin joined; the
+    ids of the first bid and the take; until when entries are blocked; whether this decision placed a first bid.
+    Per coin and TimeExit block: whether it acted; per coin, when the next TimeExit block acts (`due`). Per coin and level: price, quantity, quantity filled, the resting
+    add's id, and the quantity filled under the add's order since the last first bid.
+    """
+
+    FIELDS = (
+        "on", "started", "adds_allowed", "first_price", "unit", "entry_notional", "entry_made", "first_id", "take_id",
+        "blocked_until", "entered", "time_done", "due", "level_price", "level_qty", "level_filled", "level_id", "tag_filled",
+    )  # fmt: skip
+
+    @classmethod
+    def empty(cls, n: int, n_levels: int, n_time: int) -> "Ladders":
+        ints = {f: np.zeros(n, dtype=np.int64) for f in ("on", "started", "adds_allowed", "entry_made", "entered")}
+        values = ints | dict(
+            first_price=np.zeros(n), unit=np.zeros(n), entry_notional=np.full(n, np.nan),
+            first_id=np.full(n, -1, dtype=np.int64), take_id=np.full(n, -1, dtype=np.int64),
+            blocked_until=np.full(n, np.iinfo(np.int64).min), time_done=np.zeros((n, n_time), dtype=np.int64),
+            due=np.full(n, np.iinfo(np.int64).max),
+            level_price=np.zeros((n, n_levels)), level_qty=np.zeros((n, n_levels)), level_filled=np.zeros((n, n_levels)),
+            level_id=np.full((n, n_levels), -1, dtype=np.int64), tag_filled=np.zeros((n, n_levels)),
+        )  # fmt: skip
+        return structref.StructRefProxy.__new__(cls, *(values[f] for f in cls.FIELDS))
+
+
+Struct.define(LadderRules, LadderRulesType)
+Struct.define(Ladders, LaddersType)
+
+
+@njit(cache=True)
+def level_done(lad, v, c, k):
+    # - filled in full, to within half a lot
+    return lad.level_qty[c, k] - lad.level_filled[c, k] < v.lot[c] / 2 or lad.level_filled[c, k] >= lad.level_qty[c, k]
+
+
+@njit(cache=True)
+def adds_filled(lad, v, c):
+    # - levels filled in full, counted from the top
+    k = 0
+    while k < lad.level_qty.shape[1] and level_done(lad, v, c, k):
+        k += 1
+    return k
+
+
+@njit(cache=True)
+def open_ladders(ex, lad):
+    n = 0
+    for c in range(len(lad.on)):
+        if ex.member[c] == 1 and lad.on[c] == 1:
+            n += 1
+    return n
+
+
+@njit(cache=True)
+def start(lad, r, c, price, qty, t):
+    unit = qty * price if np.isnan(lad.entry_notional[c]) else lad.entry_notional[c]
+    lad.on[c] = 1
+    lad.started[c] = t - t % r.bar_ns
+    lad.adds_allowed[c] = 1
+    lad.first_price[c] = price
+    lad.unit[c] = unit
+    lad.time_done[c, :] = 0
+    lad.due[c] = next_due(lad, r, c)
+    for k in range(lad.level_qty.shape[1]):
+        lp = price * (1 + r.add_levels[k])
+        lad.level_price[c, k] = lp
+        lad.level_qty[c, k] = unit * r.add_sizes[k] / lp
+        lad.level_filled[c, k] = 0.0
+
+
+@njit(cache=True)
+def leave_coin(ex, lad, c):
+    leave(ex, c)
+    lad.on[c] = 0
+
+
+@njit(cache=True)
+def after_fill(ex, v, lad, r, c, qty, price, tag, level, t):
+    """
+    The fill counted under its order's tag; a first buy starts a ladder, a sale that leaves less than the minimum size
+    ends it (and a coin asked to leave goes once flat). True when the fill started a ladder.
+    """
+    if tag == Tag.ADD:
+        lad.tag_filled[c, level] += qty
+    started = False
+    if qty > 0 and lad.on[c] == 0:
+        if lad.entry_made[c] == 0:
+            ex.counts[Rare.BUY_BEFORE_ANY_FIRST_ENTRY.value] += 1
+        else:
+            start(lad, r, c, price, qty, t)
+            started = True
+    if lad.on[c] == 1:
+        lad.level_filled[c, :] = lad.tag_filled[c, :]
+        if qty < 0 and abs(ex.qty[c]) < v.min_size[c]:
+            cancel_all(ex, c)
+            lad.on[c] = 0
+    if ex.leaving[c] == 1 and ex.qty[c] == 0.0:
+        leave_coin(ex, lad, c)
+    return started
+
+
+@njit(cache=True)
+def place_adds(ex, v, lad, r, c, t):
+    # - a resting buy on every level neither filled nor resting; its quantity becomes what is filled plus the order
+    if lad.adds_allowed[c] == 0:
+        return
+    for k in range(lad.level_qty.shape[1]):
+        if level_done(lad, v, c, k) or is_live(ex, c, lad.level_id[c, k]):
+            continue
+        rest = lad.level_qty[c, k] - lad.level_filled[c, k]
+        if rest < v.min_size[c]:
+            continue
+        oid = place(ex, v, c, OrderKind.LIMIT, rest, lad.level_price[c, k], Tag.ADD.value, k, False, t)
+        if oid < 0:
+            # - not taken: tried again at the next decision
+            ex.changed[c] = 1
+            continue
+        size = ex.placed_size[0]
+        if ex.filled_now[0] == 1:
+            ex.counts[Rare.ADD_FILLED_AT_PLACEMENT.value] += 1
+            after_fill(ex, v, lad, r, c, ex.filled_qty[0], ex.filled_price[0], Tag.ADD.value, k, t)
+            cancel(ex, c, lad.take_id[c])
+        lad.level_id[c, k] = oid
+        lad.level_qty[c, k] = lad.level_filled[c, k] + size
+
+
+@njit(cache=True)
+def place_take(ex, v, lad, r, c, t):
+    # - when none rests: a sale of the whole position at the Take's price for the adds filled
+    q = ex.qty[c]
+    if len(r.take_by_adds) == 0 or is_live(ex, c, lad.take_id[c]) or q < v.min_size[c]:
+        return
+    n = min(adds_filled(lad, v, c), len(r.take_by_adds) - 1)
+    oid = place(ex, v, c, OrderKind.LIMIT, -q, ex.avg_price[c] * r.take_by_adds[n], Tag.TAKE.value, 0, False, t)
+    if oid < 0:
+        ex.changed[c] = 1
+        return
+    lad.take_id[c] = oid
+    if ex.filled_now[0] == 1:
+        ex.counts[Rare.TAKE_FILLED_AT_PLACEMENT.value] += 1
+        after_fill(ex, v, lad, r, c, ex.filled_qty[0], ex.filled_price[0], Tag.TAKE.value, 0, t)
+
+
+@njit(cache=True)
+def sell(ex, v, lad, r, c, amount, t):
+    oid = place(ex, v, c, OrderKind.MARKET, amount, 0.0, Tag.SELL.value, 0, False, t)
+    if oid >= 0 and ex.filled_now[0] == 1:
+        after_fill(ex, v, lad, r, c, ex.filled_qty[0], ex.filled_price[0], Tag.SELL.value, 0, t)
+
+
+@njit(cache=True)
+def close_all(ex, v, lad, r, c, t):
+    cancel_all(ex, c)
+    sell(ex, v, lad, r, c, -ex.qty[c], t)
+
+
+@njit(cache=True)
+def close_part(ex, v, lad, r, c, part, t):
+    # - part of the position sold at the market; what each level still has to buy shrinks by that part; the take and
+    # - the adds are cancelled, to be placed again
+    held = ex.qty[c]
+    for k in range(lad.level_qty.shape[1]):
+        if not level_done(lad, v, c, k):
+            filled = lad.level_filled[c, k]
+            lad.level_qty[c, k] = filled + (lad.level_qty[c, k] - filled) * (1 - part)
+    cancel(ex, c, lad.take_id[c])
+    for k in range(lad.level_id.shape[1]):
+        cancel(ex, c, lad.level_id[c, k])
+    sell(ex, v, lad, r, c, -held * part, t)
+
+
+@njit(cache=True)
+def on_fill(ex, v, lad, r, c, qty, price, tag, level, t):
+    """
+    A fill of a resting order (or a first bid filled when placed).
+    """
+    started = after_fill(ex, v, lad, r, c, qty, price, tag, level, t)
+    if qty <= 0:
+        return
+    if started:
+        opened = open_ladders(ex, lad)
+        if opened >= r.max_positions:
+            for o in range(len(lad.on)):
+                if ex.member[o] == 1 and lad.on[o] == 0:
+                    cancel(ex, o, lad.first_id[o])
+                    lad.entry_notional[o] = np.nan
+        if opened > r.max_positions:
+            lad.adds_allowed[c] = 0
+            for k in range(lad.level_id.shape[1]):
+                cancel(ex, c, lad.level_id[c, k])
+        else:
+            place_adds(ex, v, lad, r, c, t)
+    cancel(ex, c, lad.take_id[c])
+
+
+@njit(cache=True)
+def next_due(lad, r, c):
+    # - when the ladder's next TimeExit block acts: those closing part act once
+    due = np.iinfo(np.int64).max
+    for j in range(len(r.time_after)):
+        if r.time_part[j] >= 1.0 or lad.time_done[c, j] == 0:
+            due = min(due, lad.started[c] + r.time_after[j])
+    return due
+
+
+@njit(cache=True)
+def run_ladder(ex, v, lad, r, c, t):
+    age = t - lad.started[c]
+    for j in range(len(r.time_after)):
+        if r.time_part[j] < 1.0 and lad.time_done[c, j] == 0 and age >= r.time_after[j]:
+            lad.time_done[c, j] = 1
+            lad.due[c] = next_due(lad, r, c)
+            close_part(ex, v, lad, r, c, r.time_part[j], t)
+            if lad.on[c] == 0:
+                return
+    for j in range(len(r.time_after)):
+        if r.time_part[j] >= 1.0 and age >= r.time_after[j]:
+            close_all(ex, v, lad, r, c, t)
+            return
+    place_adds(ex, v, lad, r, c, t)
+    place_take(ex, v, lad, r, c, t)
+
+
+@njit(cache=True)
+def first_bid(ex, v, lad, r, c, price, notional, t):
+    """
+    A resting first bid: moved in place when one rests (Qubx 5.2.1 update_order: a cancel and a new order), else a
+    new one. True when one now rests (or filled).
+    """
+    if is_live(ex, c, lad.first_id[c]):
+        if adjust_size(ex, v, c, notional / price) < 0:
+            return False
+        cancel(ex, c, lad.first_id[c])
+        oid = place(ex, v, c, OrderKind.LIMIT, notional / price, price, Tag.FIRST.value, 0, False, t)
+        if oid < 0:
+            return False
+        if ex.filled_now[0] == 1:
+            on_fill(ex, v, lad, r, c, ex.filled_qty[0], ex.filled_price[0], Tag.FIRST.value, 0, t)
+        lad.first_id[c] = oid
+        lad.entry_notional[c] = notional
+        return True
+    lad.tag_filled[c, :] = 0.0
+    lad.entry_notional[c] = notional
+    lad.entry_made[c] = 1
+    oid = place(ex, v, c, OrderKind.LIMIT, notional / price, price, Tag.FIRST.value, 0, False, t)
+    if oid < 0:
+        lad.entry_notional[c] = np.nan
+        return False
+    lad.first_id[c] = oid
+    if ex.filled_now[0] == 1:
+        on_fill(ex, v, lad, r, c, ex.filled_qty[0], ex.filled_price[0], Tag.FIRST.value, 0, t)
+    return True
+
+
+@njit(cache=True)
+def decide(ex, v, lad, r, k, t):
+    set_quotes(ex, v)
+    # - the arrays the loops read, taken once: a struct's field is otherwise read again at every use
+    member, changed, on, entered, first_id, blocked, due = ex.member, ex.changed, lad.on, lad.entered, lad.first_id, lad.blocked_until, lad.due  # fmt: skip
+    entry, exit_when = r.entry, r.exit_when
+    n = len(on)
+    for c in range(n):
+        if member[c] == 0:
+            continue
+        for e in range(exit_when.shape[0]):
+            if exit_when[e, k, c]:
+                blocked[c] = t + r.exit_block[e]
+                if on[c] == 1:
+                    close_all(ex, v, lad, r, c, t)
+    for c in range(n):
+        # - a ladder whose orders have not changed since it was last run, with no TimeExit due, has nothing to place
+        if member[c] == 1 and on[c] == 1 and (changed[c] == 1 or t >= due[c]):
+            changed[c] = 0
+            run_ladder(ex, v, lad, r, c, t)
+    opened = open_ladders(ex, lad)
+    for c in range(n):
+        entered[c] = 0
+        if member[c] == 0 or not entry[k, c]:
+            continue
+        if opened >= r.max_positions or on[c] == 1 or blocked[c] >= t:
+            continue
+        if has_orders_besides(ex, c, Tag.FIRST.value):
+            continue
+        entered[c] = 1
+        first_bid(ex, v, lad, r, c, ex.last[c] * (1 - r.first_below), r.notional[k, c], t)
+        # - a first bid filled when placed opens a ladder
+        opened = open_ladders(ex, lad)
+    for c in range(n):
+        if first_id[c] < 0 or member[c] == 0 or entered[c] == 1 or on[c] == 1:
+            continue
+        if is_live(ex, c, first_id[c]):
+            cancel(ex, c, first_id[c])
+            lad.entry_notional[c] = np.nan
+        # - an id no longer live reads as none from here on
+        first_id[c] = -1
+
+
+@njit(cache=True)
+def on_join(ex, v, lad, r, c):
+    # - a coin joining the universe starts with no ladder and no first bid
+    lad.on[c] = 0
+    lad.entry_notional[c] = np.nan
+    lad.entry_made[c] = 0
+    lad.first_id[c] = -1
+    lad.take_id[c] = -1
+    lad.level_id[c, :] = -1
+    lad.tag_filled[c, :] = 0.0
+
+
+@njit(cache=True)
+def on_leave(ex, v, lad, r, c):
+    lad.on[c] = 0

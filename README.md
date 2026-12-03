@@ -1,0 +1,99 @@
+# Jet
+
+A strategy is written as a short scheme of expressions over (time, coin) and named blocks, evaluated into plain
+arrays, and run bar by bar by one numba engine that repeats Qubx's simulator: the same strategy gives the same fills
+as a Qubx simulation, in seconds.
+
+## How a run works
+
+1. **In Python**, a strategy's slots (`universe`, `entry`, `size`, `target`, `risk`, ...) are evaluated on the market
+   data into arrays per bar and coin (`jet.simulation.Simulator.inputs`). Values a Qubx strategy reads at its decisions
+   (`Ema`, `Highest`, `age`, a coin's taker imbalance) are replayed through Qubx's own series and indicators, rebuilt as
+   Qubx's context builds them, and kept on disk.
+2. **In numba**, one engine runs bar by bar over those arrays (`jet.engine.core`): Qubx's simulated exchange and
+   account (`jet.engine.exchange`) with a tactic placing and cancelling orders on it (`jet.engine.ladder`,
+   `jet.engine.market`, `jet.engine.limit`).
+
+The engine repeats Qubx's simulator:
+- each bar arrives as four updates (open; low then high, or high then low; close); quotes at +- half a tick;
+- resting limits fill at their own price as maker; a limit crossing the quote when placed and market orders fill at
+  the quote as taker; a fill at placement is booked before the order call returns, as Qubx delivers it;
+- `trade()`'s sizing on lot and tick grids with minimum size and notional; fees, funding (each record at its own
+  time) and position booking;
+- the universe: a coin asked to leave while holding a position stays until flat; updates at one time come in the
+  order of Qubx's data iterator, rebuilt when a coin joins (its warmup history first) or leaves; a scheduled event runs
+  once the iterator has handed out the next update.
+
+```python
+from jet import BySide, Ema, Fees, FixedRisk, Funding, Market, MarketCap, Stop, Strategy, Top, Where
+from jet import close, load, position, simulate
+
+# - the coins: every coin on one of the universe's daily lists over the period; their 1m bars and funding, the caps
+# - and daily bars the universe ranks on, read from Qubx storages (URIs as StorageRegistry takes them) once and kept
+# - in ~/.jet/cache (load(..., folder=...) for another place)
+top20 = Top(20, by=MarketCap(stamps=7), every="1d at 00:00:30")
+data = load(universe=top20, timeframe="1m", funding=True, storage="<bars and funding>", aux="<caps and daily bars>",
+            start="2023-01-01", stop="2024-01-01")
+
+# - moving averages crossing: +1 where the fast one crosses over the slow one, -1 where it crosses under, 0 elsewhere
+# - (no new target)
+fast, slow = Ema(close, "6h"), Ema(close, "48h")
+above, was_above = fast > slow, fast.lag("1m") > slow.lag("1m")
+cross = Where(above & ~was_above, 1, Where(~above & was_above, -1, 0))
+
+ma_cross = Strategy(
+    universe=top20,
+    target=cross * FixedRisk(0.01, per_symbol=True),  # - 1 % of equity lost at the stop, split over the coins
+    execution=Market(),
+    risk=BySide(long=Stop(price=position.open_price - 0.03 * close), short=Stop(price=position.open_price + 0.03 * close)),
+    costs=Fees(maker=0.0002, taker=0.0005) + Funding(),
+)
+runs = simulate(data, fast_slow=ma_cross, start="2023-01-02", capital=100_000, warmup="1d")
+runs["fast_slow"].figures()              # - and .fills, .equity, .curve()
+runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its metrics, reports, tearsheet (Qubx[viz])
+```
+
+## Built so far
+
+- Expressions: `Array`, numbers, `+ - * /`, comparisons, `& | ~`, `Where`; `close`, `high`, `low`; `Ema`, `Highest`,
+  `age`, `TakerImbalance` (replayed through Qubx); `x.lag(...)`, `Ret(...)`, `x.median(across="universe")`,
+  `x.true_within(...)`, `InUniverse()`, `Buckets(...)`, `strategy.entries`; `Bars(timeframe, coin)` with `ret`, `lag` and
+  `quantile` on their own grid.
+- Universe: `Top(n, by=MarketCap(stamps=...), every="1d at 00:00:30")` from market caps and a venue's daily bars.
+- Decisions at each bar's close, its last second (Qubx's schedule "1Min -1s"); `Strategy(schedule=...)` defaults to the
+  data's timeframe. Runs: `simulate(data, strategy, **settings)` gives a Result, `simulate(data, name=strategy, ...)` a Result
+  each by name, on one simulator.
+- Data: `load(universe=Top(...) or coins=..., timeframe=..., volumes=..., funding=..., series=[Bars(...)], storage=...,
+  aux=..., start=..., stop=..., folder=...)` (`jet.loading.Loader`): the coins on any of the universe's daily lists over
+  the period (each list from what was known before its day), the bars of the timeframe, volumes and funding when asked,
+  other bars from `series_history` before the start; read once and kept in `folder` (~/.jet/cache): one file per table
+  with the range it covers, a later load reading from storage only what is not there. Coins missing are read in
+  batches, a year per query. A strategy reading what the data
+  lacks raises an error naming the argument.
+- Execution: `Ladder` (with `entry` and `size`), `Market` (with a target sized by `FixedRisk`), `Limit` (with a
+  `Stagger` target). Risk: `Take`, `Stop`, `TimeExit`, `Exit`, `BySide`. Limits: `MaxPositions`. Costs: `Fees`,
+  `Funding`.
+
+## Install
+
+Jet runs on Qubx 5.2.1. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
+`v5.2.1` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
+extra: Qubx 5.2.1 imports ccxt when its data package loads.
+
+```bash
+uv sync
+```
+
+## Layout
+
+- `src/jet/`: the package; `src/jet/engine/` the engine. `tests/`.
+
+## Tests
+
+```bash
+uv sync
+uv run pytest
+```
+
+Each tactic has a small made-up strategy run on a synthetic panel both by Jet and by a Qubx simulation of the same
+strategy, compared fill by fill (time, coin, signed quantity, price, fee).

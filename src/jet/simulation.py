@@ -1,0 +1,419 @@
+"""
+Running a strategy: its expressions are evaluated on the data into plain arrays, then the engine runs bar by bar.
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from qubx.utils.time import convert_tf_str_td64
+
+from jet.data import MarketData
+from jet.engine.core import Engine, RunInputs
+from jet.engine.exchange import Bars, FundingRecords, Venue
+from jet.engine.ladder import LadderRules
+from jet.engine.limit import LimitRules
+from jet.engine.market import MarketRules
+from jet.execution import Ladder, Limit, Market
+from jet.evaluation import Evaluation
+from jet.expressions import Age, Binary, Const, Expr, PositionValue, QubxIndicator
+from jet.qx import QubxReplay
+from jet.result import Result
+from jet.risk import BySide, Exit, Stop, Take, TimeExit
+from jet.strategy import Strategy
+from jet.universe import Top
+
+
+@dataclass(frozen=True)
+class SimulationSettings:
+    """
+    - `start`, `stop`: the engine runs from the first bar opening at or after `start` and decides only on bars opening
+      before `stop` (UTC); None for the data's first bar and past its last. Bars before `start` are history only.
+    - `capital`: cash at the start; `size` is a share of it.
+    - `instruments`: the coins in the universe before its first change, which applies at the first record (Qubx's
+      simulate(instruments=...) and its fit at boot).
+    - `warmup`: the history a coin joining the universe gets (Qubx's subscription warmup); its stream starts with it.
+      None: Qubx's default, 5 bars under an hour's timeframe, 2 bars otherwise.
+    - `indent`: how far after a bar's open its first update comes and before its end its last (a Qubx simulation on
+      1m bars: 5 s).
+    """
+
+    start: str | None = None
+    stop: str | None = None
+    capital: float = 1_000_000.0
+    instruments: tuple[str, ...] = ()
+    warmup: str | None = None
+    indent: str = "5s"
+
+
+class Simulator:
+    """
+    Runs strategies on one MarketData. Values a strategy shares with an earlier run on this simulator (the same
+    expression objects, as `strategy.replace(...)` keeps them) are evaluated once.
+    """
+
+    SECOND = 1_000_000_000
+
+    def __init__(self, data: MarketData, settings: SimulationSettings | None = None) -> None:
+        self.data = data
+        self.settings = settings or SimulationSettings()
+        self.engine = Engine()
+        self._ev: Evaluation | None = None
+        self._cache: dict[tuple, tuple[tuple, np.ndarray]] = {}
+
+    def run(self, strategy: Strategy) -> Result:
+        x = self.inputs(strategy)
+        return Result(self.data, self.engine.run(x), x.capital, x.bars.first, x.venue.maker, x.venue.taker)
+
+    @classmethod
+    def simulate(
+        cls, data: MarketData, *strategies: Strategy, **named: Any
+    ) -> Result | list[Result] | dict[str, Result]:
+        """
+        Strategies run on the data's simulator for these settings (what they share is evaluated once, across calls
+        too): `simulate(data, strategy, **settings)` gives
+        its Result, `simulate(data, strategy, variant, ...)` a list of them, `simulate(data, a=strategy, b=variant, ...)`
+        a dict by name. The other arguments are SimulationSettings'.
+        """
+        by_name = {k: v for k, v in named.items() if isinstance(v, Strategy)}
+        if strategies and by_name:
+            raise TypeError("give the strategies either all by position or all by name")
+        settings = SimulationSettings(**{k: v for k, v in named.items() if k not in by_name})
+        # - one simulator per data and settings: a later call reuses what an earlier one evaluated
+        sim = data.simulators.get(settings)
+        if sim is None:
+            sim = data.simulators[settings] = cls(data, settings)
+        if by_name:
+            return {name: sim.run(s) for name, s in by_name.items()}
+        runs = [sim.run(s) for s in strategies]
+        return runs[0] if len(runs) == 1 else runs
+
+    def inputs(self, strategy: Strategy) -> RunInputs:
+        """
+        The strategy evaluated on the data into what the engine reads.
+        """
+        data, s = self.data, self.settings
+        if strategy.schedule is not None and self._length_ns(strategy.schedule) != data.bar_ns:
+            raise NotImplementedError(
+                f"schedule {strategy.schedule!r} differs from the data's bars; only equal is built"
+            )
+        offsets = np.array(QubxReplay("", self._length_ns(s.indent) // self.SECOND).update_offsets(data.bar_ns), dtype=np.int64)  # fmt: skip
+        first = 0 if s.start is None else data.position_of(self._time(s.start))
+        self._ev = self._evaluation(strategy, offsets, first)
+        if isinstance(strategy.execution, Ladder):
+            rules = self._ladder_rules(strategy)
+        elif isinstance(strategy.execution, Market):
+            rules = self._market_rules(strategy)
+        elif isinstance(strategy.execution, Limit):
+            rules = self._limit_rules(strategy)
+        else:
+            raise NotImplementedError(f"the engine runs Ladder, Market and Limit, not {type(strategy.execution).__name__}")  # fmt: skip
+        stop = data.grid[-1] + 1 if s.stop is None else self._time(s.stop)
+        costs = strategy.costs
+        if costs.funding and data.funding is None:
+            raise ValueError(
+                "costs include Funding but the data has no funding rates (load(..., funding=True) reads them)"
+            )
+        none = np.zeros(0, dtype=np.int64)
+        funding = self._funding() if costs.funding else FundingRecords(none, none, none, np.zeros(0))
+        return RunInputs(
+            bars=Bars(
+                data.grid, *(self._rows(k, getattr(data, k)) for k in ("open", "high", "low", "close")), offsets, first
+            ),  # fmt: skip
+            venue=Venue.of(data.tick, data.lot, data.min_size, data.min_notional, costs.fees.maker, costs.fees.taker),
+            funding=funding,
+            rules=rules,
+            capital=s.capital,
+            start_coins=np.array([data.coins.index(c) for c in s.instruments], dtype=np.int64),
+            universe_slot=int((offsets <= self._universe_at(strategy)).sum()),
+            universe_changes=np.concatenate([[True], (rules.universe[1:] != rules.universe[:-1]).any(axis=1)]),
+            warmup=self._warmup_ns(),
+            decide_at=self._decide_at(),
+            decide_on=(data.grid < stop) & self._acts_on(rules),
+        )
+
+    @staticmethod
+    def _acts_on(rules) -> np.ndarray | bool:
+        """
+        The bars the tactic can act on: Market's with a signal, Limit's with a leverage (on the others its decision
+        changes nothing); every bar for a Ladder.
+        """
+        if isinstance(rules, MarketRules):
+            return (rules.signal != 0).any(axis=1)
+        if isinstance(rules, LimitRules):
+            return np.isfinite(rules.leverage).any(axis=1)
+        return True
+
+    def _ladder_rules(self, strategy: Strategy) -> LadderRules:
+        data, s = self.data, self.settings
+        ladder = strategy.execution
+        if self._bars(ladder.first_lives) != 1:
+            raise NotImplementedError("Ladder(first_lives=...): a first bid living one bar is built so far")
+        takes = [b for b in strategy.risk.blocks if isinstance(b, Take)]
+        times = sorted((b for b in strategy.risk.blocks if isinstance(b, TimeExit)), key=lambda b: b.part >= 1.0)
+        exits = [b for b in strategy.risk.blocks if isinstance(b, Exit)]
+        if len(takes) + len(times) + len(exits) != len(strategy.risk.blocks):
+            raise NotImplementedError("a Ladder reads Take, TimeExit and Exit so far")
+        if len(takes) > 1 or any(b.part != 1.0 for b in takes + exits):
+            raise NotImplementedError("one Take, and Take and Exit closing all of the position, are built so far")
+        return LadderRules(
+            first_below=float(ladder.first_below),
+            add_levels=np.array(ladder.add_levels, dtype=np.float64),
+            add_sizes=np.array(ladder.add_sizes, dtype=np.float64),
+            take_by_adds=self._take_by_adds(takes[0], len(ladder.add_levels)) if takes else np.zeros(0),
+            time_after=np.array([self._length_ns(b.after) for b in times], dtype=np.int64),
+            time_part=np.array([b.part for b in times], dtype=np.float64),
+            exit_when=np.array([self._exit_condition(b) for b in exits], dtype=np.bool_).reshape(
+                len(exits), data.bars, data.n_coins
+            ),  # fmt: skip
+            exit_block=np.array(
+                [0 if b.block_entry is None else self._length_ns(b.block_entry) for b in exits], dtype=np.int64
+            ),  # fmt: skip
+            max_positions=strategy.limits.n if strategy.limits else data.n_coins,
+            entry=self._cached("entry", (strategy.entry,), lambda: self._full(strategy.entry, np.bool_).T.copy()),
+            notional=self._cached(
+                "size",
+                (strategy.size,),
+                lambda: self._full(self._times_capital(strategy.size, s.capital), np.float64).T.copy(),
+            ),
+            universe=self._universe_rows(strategy),
+            bar_ns=data.bar_ns,
+        )
+
+    def _market_rules(self, strategy: Strategy) -> MarketRules:
+        """
+        Market with a FixedRisk target and BySide Stop and Take blocks written as position.open_price -+ a number
+        times one volatility expression.
+        """
+        target = strategy.target
+        blocks = strategy.risk.blocks
+        if len(blocks) != 1 or not isinstance(blocks[0], BySide):
+            raise NotImplementedError("Market reads one BySide(long=..., short=...) of Stop and Take so far")
+        mults = {"stop": np.zeros(2), "take": np.zeros(2)}
+        vols = set()
+        for side, risk in enumerate((blocks[0].long, blocks[0].short)):
+            for block in risk.blocks:
+                kind = "stop" if isinstance(block, Stop) else "take" if isinstance(block, Take) else None
+                if kind is None or block.part != 1.0 or (kind == "take" and len(block.prices()) != 1):
+                    raise NotImplementedError("BySide reads Stop and Take closing all of the position so far")
+                price = block.price if kind == "stop" else block.prices()[0]
+                mults[kind][side], vol = self._open_price_offset(price, side, kind)
+                vols.add(vol)
+        if len(vols) != 1:
+            raise NotImplementedError("the stops and takes of Market must be measured in one volatility expression")
+        vol = vols.pop()
+        return MarketRules(
+            signal=self._cached("signal", (target.side,), lambda: self._full(target.side, np.float64).T.copy()),
+            vol=self._cached("vol", (vol,), lambda: self._full(vol, np.float64).T.copy()),
+            risk=target.sizer.risk,
+            split=self.data.n_coins if target.sizer.per_symbol else 1,
+            stop_mult=mults["stop"],
+            take_mult=mults["take"],
+            universe=self._universe_rows(strategy),
+        )
+
+    def _limit_rules(self, strategy: Strategy) -> LimitRules:
+        """
+        Limit at the last close with a Stagger target: the deciding book is the decision's hour, counted round the books.
+        """
+        data, target = self.data, strategy.target
+        decided_at = data.grid + self._decide_at()
+        return LimitRules(
+            leverage=self._cached(
+                "leverage", (target.leverage,), lambda: self._full(target.leverage, np.float64).T.copy()
+            ),  # fmt: skip
+            book=((decided_at // (3600 * self.SECOND)) % target.books).astype(np.int64),
+            books=target.books,
+            lag=self._length_ns(target.of_lag),
+            flat_band=target.flat_within,
+            max_leverage=target.max_leverage,
+            universe=self._universe_rows(strategy),
+        )
+
+    @staticmethod
+    def _open_price_offset(price: Expr, side: int, kind: str) -> tuple[float, Expr]:
+        """
+        A price written as position.open_price - or + a number times an expression: (the number, the expression). For
+        a long, a stop is below and a take above; for a short the reverse.
+        """
+        below = (side == 0) == (kind == "stop")
+        if isinstance(price, Binary) and price.symbol == ("-" if below else "+"):
+            value, offset = price.left, price.right
+            if isinstance(value, PositionValue) and value.name == "open_price" and isinstance(offset, Binary) and offset.symbol == "*":  # fmt: skip
+                for number, vol in ((offset.left, offset.right), (offset.right, offset.left)):
+                    if isinstance(number, Const):
+                        return float(number.value), vol
+        raise NotImplementedError(f"{kind}(price={price!r}): position.open_price {'-' if below else '+'} n * volatility is built so far")  # fmt: skip
+
+    def _universe_rows(self, strategy: Strategy) -> np.ndarray:
+        return self._cached("universe", (strategy.universe,), lambda: self._universe(strategy.universe).T.copy())
+
+    def _warmup_ns(self) -> int:
+        # - Qubx's default when none is given (qubx.backtester.utils._get_default_warmup_period)
+        w = self.settings.warmup
+        if w is not None:
+            return self._length_ns(w)
+        bar = self.data.bar_ns
+        return (5 if bar < 3600 * self.SECOND else 2) * bar
+
+    def _decide_at(self) -> int:
+        # - a decision falls at the last second of its bar, as Qubx's schedule "<timeframe> -1s" fires
+        return self.data.bar_ns - self.SECOND
+
+    def _universe_at(self, strategy: Strategy) -> int:
+        """
+        How far into a bar (ns) a change of the universe applies: a Top's lists change at its time of day.
+        """
+        if strategy.universe is None:
+            return 0
+        tops = {n.at_ns for n in strategy.universe.nodes() if isinstance(n, Top)}
+        if len(tops) > 1:
+            raise NotImplementedError("a universe of Tops rebuilt at different times of day is not built")
+        return tops.pop() % self.data.bar_ns if tops else 0
+
+    def _funding(self) -> FundingRecords:
+        """
+        The data's funding records with the bar each falls in (records before the first bar dropped).
+        """
+        f = self.data.funding
+        bar = np.searchsorted(self.data.grid, f.time, side="right") - 1
+        keep = bar >= 0
+        return FundingRecords(bar[keep].astype(np.int64), f.time[keep], f.coin[keep], f.rate[keep])
+
+    def _universe(self, universe: Expr | None) -> np.ndarray:
+        # - evaluated once, with the strategy's Evaluation
+        return self._ev.universe.astype(np.int8)
+
+    @staticmethod
+    def _times_capital(size: Expr, capital: float) -> Expr:
+        """
+        The first bid's notional: capital times the leftmost number of `size`, then the rest (first_buy * capital *
+        multiplier, as a Qubx strategy computes it, so the cash amounts are equal to the last bit).
+        """
+        if isinstance(size, Const):
+            return Const(capital * size.value)
+        if isinstance(size, Binary) and size.symbol == "*":
+            return Binary("*", Simulator._times_capital(size.left, capital), size.right)
+        return Binary("*", Const(capital), size)
+
+    def _exit_condition(self, block: Exit) -> np.ndarray:
+        """
+        An Exit's `when`, read only on the last bar of each `every` period.
+        """
+        if any(isinstance(n, PositionValue) for n in block.when.nodes()):
+            raise NotImplementedError(f"{block.label()}(when=...) over position values is not built in the engine yet")
+
+        def compute() -> np.ndarray:
+            cond = self._full(block.when, np.bool_)
+            if block.every is not None:
+                cond = cond & self.data.closes_of(self._length_ns(block.every))[None, :]
+            return np.ascontiguousarray(cond.T)
+
+        return self._cached("exit", (block,), compute)
+
+    def _take_by_adds(self, block: Take, n_adds: int) -> np.ndarray:
+        """
+        A Take written as position.avg_price times a number, one per number of adds filled; the last serves more adds.
+        """
+        prices = block.prices()
+        if len(prices) > n_adds + 1:
+            raise ValueError(f"Take has {len(prices)} prices, but a ladder with {n_adds} adds reads at most {n_adds + 1}")  # fmt: skip
+        table = np.ones(n_adds + 1)
+        for k in range(n_adds + 1):
+            value, factor = self._position_times(prices[min(k, len(prices) - 1)])
+            if value.name != "avg_price":
+                raise NotImplementedError(f"Take(price=position.{value.name} ...): position.avg_price is built so far")
+            table[k] = factor
+        return table
+
+    def _position_times(self, price: Expr) -> tuple[PositionValue, float]:
+        """
+        A price written as a position value, or a position value times a number: (the value, the number).
+        """
+        if isinstance(price, PositionValue):
+            return price, 1.0
+        if isinstance(price, Binary) and price.symbol == "*":
+            for value, factor in ((price.left, price.right), (price.right, price.left)):
+                if isinstance(value, PositionValue) and not any(isinstance(n, PositionValue) for n in factor.nodes()):
+                    v = factor.evaluate(self.data)
+                    if np.ndim(v) != 0:
+                        raise NotImplementedError(f"Take(price={price!r}): multipliers that vary by coin or bar are not built yet")  # fmt: skip
+                    return value, float(v)
+        raise NotImplementedError(f"Take(price={price!r}): only a position value times a number is built yet")
+
+    def _rows(self, name: str, a: np.ndarray) -> np.ndarray:
+        """
+        A (coins, bars) array of the data as the engine reads it: (bars, coins), a bar's coins side by side in memory.
+        """
+        return self._cached(name, (a,), lambda: np.ascontiguousarray(a.T))
+
+    def _evaluation(self, strategy: Strategy, offsets: np.ndarray, first: int) -> Evaluation:
+        """
+        What the strategy's expressions are evaluated on: one per universe and decision time, kept; a strategy on one
+        already made adds its indicators to it.
+        """
+        s = self.settings
+        indicators = tuple({id(n): n for e in strategy.expressions() for n in e.nodes() if isinstance(n, QubxIndicator)}.values())  # fmt: skip
+        if strategy.universe is not None and any(
+            isinstance(n, (QubxIndicator, Age)) for n in strategy.universe.nodes()
+        ):
+            raise NotImplementedError("a universe over values read at decisions is not built yet")
+        key = ("evaluation", id(strategy.universe))
+        if key in self._cache:
+            sources, ev = self._cache[key]
+            ev.need(indicators)
+            self._cache[key] = ((*sources, *indicators), ev)
+        else:
+            universe = np.ones((self.data.n_coins, self.data.bars), dtype=np.bool_)
+            if strategy.universe is not None:
+                universe = np.broadcast_to(np.asarray(strategy.universe.evaluate(self.data), dtype=np.bool_), universe.shape)  # fmt: skip
+            ev = Evaluation(
+                self.data, universe, first, tuple(self.data.coins.index(c) for c in s.instruments), offsets,
+                self._universe_at(strategy), self._warmup_ns(), self._decide_at(), indicators,
+            )  # fmt: skip
+            self._cache[key] = ((strategy.universe, *indicators), ev)
+        return self._cache[key][1]
+
+    def _cached(self, kind: str, sources: tuple, compute) -> np.ndarray:
+        # - keyed by the identity of the objects the value comes from and of what it is evaluated on; they are stored
+        # - with it, so no id is reused
+        key = (kind, id(self._ev), *(id(x) for x in sources))
+        if key not in self._cache:
+            self._cache[key] = (sources, compute())
+        return self._cache[key][1]
+
+    def _full(self, expr: Expr, dtype: Any) -> np.ndarray:
+        """
+        An expression evaluated as a (coins, bars) array of `dtype`.
+        """
+        value = np.asarray(self._ev.value(expr, keep=True))
+        if value.dtype != dtype:
+            if dtype == np.bool_ and value.dtype != np.bool_:
+                raise TypeError(f"{expr!r} gives {value.dtype}, a true / false value is needed")
+            value = value.astype(dtype)
+        shape = (self.data.n_coins, self.data.bars)
+        return np.ascontiguousarray(np.broadcast_to(value, shape))
+
+    def _bars(self, length: str) -> int:
+        """
+        A length of time as a whole number of the data's bars.
+        """
+        n, rest = divmod(self._length_ns(length), self.data.bar_ns)
+        if rest:
+            raise ValueError(f"{length!r} is not a whole number of the data's bars")
+        return int(n)
+
+    @staticmethod
+    def _length_ns(length: str) -> int:
+        """
+        A length of time in Qubx's timeframe notation ("5s", "1min", "72h", "5d"), in ns.
+        """
+        ns = int(convert_tf_str_td64(length) // np.timedelta64(1, "ns"))
+        if ns < 0 or (ns == 0 and not length.strip().startswith("0")):
+            raise ValueError(f"cannot read the length of time {length!r}: write it as Qubx does, e.g. '72h'")
+        return ns
+
+    @staticmethod
+    def _time(when: str) -> int:
+        return int(pd.Timestamp(when).value)

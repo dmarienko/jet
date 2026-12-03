@@ -1,0 +1,266 @@
+"""
+Ladder against Qubx: while a coin's entry holds, a first bid rests under the last close (moved each decision); once it
+fills, two adds rest under the first fill's price and a take over the average entry, its price set by the adds filled
+(a buy cancels the take until the next decision); after 40 minutes half the position is sold at the market (the adds
+still to come halve), after 90 minutes all of it. One ladder open at a time: when one opens, the other coin's first
+bid is cancelled. Decisions one second before a bar's end.
+"""
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+from panel import Panel
+from qubx.core.basics import DataType, Deal, Instrument, Order
+from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
+
+from jet import Array, Fees, Ladder, MaxPositions, Strategy, Take, TimeExit, position
+
+
+@dataclass
+class CoinLadder:
+    """
+    One coin's ladder: open or not, its first fill's bar, its first-bid notional, its levels (price, quantity to buy,
+    filled, resting order) and what was bought under add orders; the first bid and the take resting; whether the half
+    exit acted.
+    """
+
+    on: bool = False
+    started: int = 0
+    unit: float = 0.0
+    notional: float = np.nan
+    entry_made: bool = False
+    level_price: list[float] = field(default_factory=list)
+    level_qty: list[float] = field(default_factory=list)
+    level_filled: list[float] = field(default_factory=list)
+    level_order: list[Order | None] = field(default_factory=list)
+    add_filled: list[float] = field(default_factory=list)
+    first: Order | None = None
+    take: Order | None = None
+    half_done: bool = False
+
+
+class PlannedLadder(IStrategy):
+    """
+    The ladder above, with the first bid's notional a fixed share of the starting capital and the entry planned per
+    decision time and coin.
+    """
+
+    plan: set = set()
+    capital: float = 10_000.0
+    size: float = 0.1
+    first_below: float = 0.002
+    levels: tuple = (-0.004, -0.008)
+    sizes: tuple = (1.0, 2.0)
+    takes: tuple = (1.006, 1.008, 1.010)
+    half_after: str = "40min"
+    all_after: str = "90min"
+    max_positions: int = 1
+
+    def on_init(self, initializer: IStrategyInitializer) -> None:
+        initializer.set_base_subscription(DataType.OHLC["1Min"])
+        initializer.set_event_schedule("1Min -1s")
+
+    def on_start(self, ctx: IStrategyContext) -> None:
+        n = len(self.levels)
+        self._coins = {
+            i: CoinLadder(
+                level_price=[0.0] * n,
+                level_qty=[0.0] * n,
+                level_filled=[0.0] * n,
+                level_order=[None] * n,
+                add_filled=[0.0] * n,
+            )  # fmt: skip
+            for i in ctx.instruments
+        }
+        self._tags: dict[str, tuple[str, int]] = {}
+        self._placing: tuple[str, int] | None = None
+
+    def on_event(self, ctx: IStrategyContext, event) -> None:
+        now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
+        for i, x in self._coins.items():
+            if x.on:
+                self._run(ctx, i, x, now)
+        opened = self._opened()
+        entered = set()
+        for i, x in self._coins.items():
+            if (now, i.symbol) not in self.plan or opened >= self.max_positions or x.on:
+                continue
+            if any(self._tags.get(o.client_order_id, ("", 0))[0] != "first" for o in ctx.get_orders(i).values()):
+                continue
+            entered.add(i)
+            self._first_bid(ctx, i, x, ctx.ohlc(i, "1Min")[0].close * (1 - self.first_below), self.capital * self.size)
+            opened = self._opened()
+        for i, x in self._coins.items():
+            if x.first is None or i in entered or x.on:
+                continue
+            if self._live(ctx, i, x.first):
+                ctx.cancel_order(client_order_id=x.first.client_order_id)
+                x.notional = np.nan
+            x.first = None
+
+    def on_execution(self, ctx: IStrategyContext, instrument: Instrument, deal: Deal) -> None:
+        order = ctx.find_order_by_id(deal.order_id)
+        tag, level = self._placing if order is None or order.client_order_id not in self._tags else self._tags[order.client_order_id]  # fmt: skip
+        x = self._coins[instrument]
+        started = self._after_fill(ctx, instrument, x, deal, tag, level)
+        if deal.amount <= 0:
+            return
+        if started:
+            if self._opened() >= self.max_positions:
+                for o, y in self._coins.items():
+                    if not y.on:
+                        self._cancel(ctx, o, y.first)
+                        y.notional = np.nan
+            self._place_adds(ctx, instrument, x)
+        self._cancel(ctx, instrument, x.take)
+
+    def _after_fill(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder, deal: Deal, tag: str, level: int) -> bool:  # fmt: skip
+        if tag == "add":
+            x.add_filled[level] += deal.amount
+        started = False
+        if deal.amount > 0 and not x.on and x.entry_made:
+            self._start(x, deal)
+            started = True
+        if x.on:
+            x.level_filled = list(x.add_filled)
+            if deal.amount < 0 and abs(ctx.get_position(i).quantity) < i.min_size:
+                ctx.cancel_orders(i)
+                x.on = False
+        return started
+
+    def _start(self, x: CoinLadder, deal: Deal) -> None:
+        t = deal.time.astype("datetime64[ns]").astype(np.int64).item()
+        x.on, x.started, x.half_done = True, t - t % 60_000_000_000, False
+        x.unit = deal.amount * deal.price if np.isnan(x.notional) else x.notional
+        for k, (lv, size) in enumerate(zip(self.levels, self.sizes)):
+            x.level_price[k] = deal.price * (1 + lv)
+            x.level_qty[k] = x.unit * size / x.level_price[k]
+            x.level_filled[k] = 0.0
+
+    def _run(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder, now: int) -> None:
+        age = now - x.started
+        if not x.half_done and age >= pd.Timedelta(self.half_after).value:
+            x.half_done = True
+            held = ctx.get_position(i).quantity
+            for k in range(len(self.levels)):
+                if not self._done(i, x, k):
+                    x.level_qty[k] = x.level_filled[k] + (x.level_qty[k] - x.level_filled[k]) * 0.5
+            self._cancel(ctx, i, x.take)
+            for o in x.level_order:
+                self._cancel(ctx, i, o)
+            self._send(ctx, i, -held * 0.5, None, ("sell", 0))
+            if not x.on:
+                return
+        if age >= pd.Timedelta(self.all_after).value:
+            ctx.cancel_orders(i)
+            self._send(ctx, i, -ctx.get_position(i).quantity, None, ("sell", 0))
+            return
+        self._place_adds(ctx, i, x)
+        self._place_take(ctx, i, x)
+
+    def _place_adds(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder) -> None:
+        for k in range(len(self.levels)):
+            if self._done(i, x, k) or self._live(ctx, i, x.level_order[k]):
+                continue
+            rest = x.level_qty[k] - x.level_filled[k]
+            if rest < i.min_size:
+                continue
+            order = self._send(ctx, i, rest, x.level_price[k], ("add", k))
+            if order is None:
+                continue
+            x.level_order[k] = order
+            x.level_qty[k] = x.level_filled[k] + order.quantity
+
+    def _place_take(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder) -> None:
+        p = ctx.get_position(i)
+        if self._live(ctx, i, x.take) or p.quantity < i.min_size:
+            return
+        n = 0
+        while n < len(self.levels) and self._done(i, x, n):
+            n += 1
+        x.take = self._send(ctx, i, -p.quantity, p.position_avg_price * self.takes[min(n, len(self.takes) - 1)], ("take", 0))  # fmt: skip
+
+    def _first_bid(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder, price: float, notional: float) -> None:
+        if self._live(ctx, i, x.first):
+            ctx.cancel_order(client_order_id=x.first.client_order_id)
+            order = self._send(ctx, i, notional / price, price, ("first", 0))
+            if order is not None:
+                x.first, x.notional = order, notional
+            return
+        x.add_filled = [0.0] * len(self.levels)
+        x.notional, x.entry_made = notional, True
+        x.first = self._send(ctx, i, notional / price, price, ("first", 0))
+        if x.first is None:
+            x.notional = np.nan
+
+    def _send(self, ctx: IStrategyContext, i: Instrument, amount: float, price: float | None, tag: tuple[str, int]) -> Order | None:  # fmt: skip
+        # - a fill inside ctx.trade arrives before the order is returned: its tag is the one being placed
+        self._placing = tag
+        try:
+            order = ctx.trade(i, amount, price=price)
+        finally:
+            self._placing = None
+        if order is not None:
+            self._tags[order.client_order_id] = tag
+        return order
+
+    def _done(self, i: Instrument, x: CoinLadder, k: int) -> bool:
+        return x.level_qty[k] - x.level_filled[k] < i.lot_size / 2 or x.level_filled[k] >= x.level_qty[k]
+
+    def _opened(self) -> int:
+        return sum(x.on for x in self._coins.values())
+
+    @staticmethod
+    def _live(ctx: IStrategyContext, i: Instrument, order: Order | None) -> bool:
+        return order is not None and any(o.client_order_id == order.client_order_id for o in ctx.get_orders(i).values())  # fmt: skip
+
+    def _cancel(self, ctx: IStrategyContext, i: Instrument, order: Order | None) -> None:
+        if self._live(ctx, i, order):
+            ctx.cancel_order(client_order_id=order.client_order_id)
+
+
+class TestLadder:
+    panel = Panel(seed=5)
+    # - (coin, first decision, last decision) of each stretch the entry holds, as "hours:minutes" into the panel
+    entries = (
+        ("BTCUSDT", "2:00", "2:30"), ("ETHUSDT", "2:10", "2:40"), ("ETHUSDT", "6:00", "6:20"),
+        ("BTCUSDT", "6:05", "6:25"), ("BTCUSDT", "11:00", "11:20"), ("ETHUSDT", "15:00", "15:20"),
+        ("BTCUSDT", "19:30", "19:50"), ("ETHUSDT", "19:35", "19:55"), ("ETHUSDT", "25:00", "25:30"),
+        ("BTCUSDT", "29:00", "29:20"),
+    )  # fmt: skip
+
+    def decisions(self) -> set[tuple[int, str]]:
+        """
+        Decision times (ns, one second before a bar's end) and coins where the entry holds.
+        """
+        day = pd.Timestamp(self.panel.start)
+        at = lambda hm: day + pd.Timedelta(hours=int(hm.split(":")[0]), minutes=int(hm.split(":")[1]), seconds=59)  # noqa: E731
+        out = set()
+        for s, a, b in self.entries:
+            for t in pd.date_range(at(a), at(b), freq="1min"):
+                out.add((int(t.value), s))
+        return out
+
+    def jet_strategy(self) -> Strategy:
+        p = self.panel
+        grid = p.grid.values.astype(np.int64)
+        entry = np.zeros((len(p.symbols), len(grid)), dtype=bool)
+        for t, s in self.decisions():
+            entry[p.symbols.index(s), np.searchsorted(grid, t) - 1] = True
+        return Strategy(
+            entry=Array(entry, "entry"),
+            size=0.1,
+            execution=Ladder(first_below=0.002, add_levels=(-0.004, -0.008), add_sizes=(1.0, 2.0)),
+            risk=Take(price=[position.avg_price * x for x in (1.006, 1.008, 1.010)])
+            + TimeExit("40min", part=0.5)
+            + TimeExit("90min"),
+            limits=MaxPositions(1),
+            costs=Fees(maker=p.maker, taker=p.taker),
+        )
+
+    def test_fills_equal_to_qubx(self) -> None:
+        qubx = self.panel.qubx(PlannedLadder(plan=self.decisions(), capital=self.panel.capital))
+        jet = self.panel.jet(self.jet_strategy())
+        assert len(qubx) > 20
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)

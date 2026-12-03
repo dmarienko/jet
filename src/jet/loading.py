@@ -1,0 +1,363 @@
+"""
+Reading market data from storage into MarketData, told explicitly what to read, and kept on disk so a later session
+reads local files: `data = load(universe=Top(...), timeframe="1m", storage=..., aux=..., start=..., stop=...)`.
+"""
+
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from jet.data import Funding, MarketData
+from jet.expressions import Bars
+from jet.universe import Top
+
+
+@dataclass(frozen=True)
+class Kept:
+    """
+    A table kept on disk with the time range it covers, [since, stop), written in the parquet file's metadata: a read
+    inside the range is sliced from it, one past it reads only what is missing and widens the range.
+    """
+
+    path: Path
+
+    KEY = b"jet.range"
+
+    def range(self) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        if not self.path.exists():
+            return None
+        raw = (pq.read_schema(self.path).metadata or {}).get(self.KEY)
+        if raw is None:
+            return None
+        since, stop = raw.decode().split("/")
+        return pd.Timestamp(since), pd.Timestamp(stop)
+
+    def read(self) -> pd.DataFrame:
+        return pd.read_parquet(self.path)
+
+    def columns(self) -> list[str]:
+        return pq.read_schema(self.path).names
+
+    def write(self, frame: pd.DataFrame, since: pd.Timestamp, stop: pd.Timestamp) -> None:
+        table = pa.Table.from_pandas(frame)
+        meta = dict(table.schema.metadata or {})
+        meta[self.KEY] = f"{since.isoformat()}/{stop.isoformat()}".encode()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(table.replace_schema_metadata(meta), self.path)
+
+
+@dataclass(frozen=True)
+class Loader:
+    """
+    What to read:
+    - `universe`: a `Top`; its coins are those on any of its daily lists from `start` to `stop`, each list ranked on
+      the caps and daily bars known before its day. `coins`: coins read besides (the only ones without a universe).
+    - `timeframe`: the bars read for every coin ("1m"); `volumes`: their volume and taker buy volume too; `funding`: each
+      coin's funding records.
+    - `series`: other bars (`Bars("1d", coin="BTCUSDT")`), read from `series_history` before `start` (midnight).
+    - `start`, `stop`: the bars read, `stop` excluded (a run's warmup comes from bars after `start`).
+
+    Where from:
+    - `storage`: the coins' bars and funding and the series (a Qubx storage: a URI as StorageRegistry takes it, or an
+      IStorage); `aux`: a universe's market caps (`caps_source`) and the venue's daily bars.
+    - `exchange`, `market`: the venue (by default the universe's); `folder`: where read tables are kept and read back
+      (~/.jet/cache by default; None: nowhere); `batch`: coins read from storage in one query; `workers`: queries at once.
+    """
+
+    storage: Any
+    start: str
+    stop: str
+    universe: Top | None = None
+    coins: tuple[str, ...] = ()
+    timeframe: str = "1m"
+    volumes: bool = False
+    funding: bool = False
+    series: tuple[Bars, ...] = ()
+    series_history: str = "0d"
+    aux: Any = None
+    exchange: str | None = None
+    market: str = "SWAP"
+    folder: str | None = "~/.jet/cache"
+    workers: int = 1
+    batch: int = 50
+    caps_source: tuple[str, str] = ("COINGECKO", "FUNDAMENTAL")
+
+    VOLUMES = ("volume", "taker_buy_volume")
+    OHLC = ("open", "high", "low", "close")
+
+    @classmethod
+    def load(cls, **settings: Any) -> MarketData:
+        """
+        `Loader(**settings).data()`.
+        """
+        return cls(**settings).data()
+
+    def data(self) -> MarketData:
+        """
+        The bars of the timeframe for the coins, with volumes and funding when asked, the series, and a universe's tables.
+        """
+        from qubx.core.lookups import lookup
+
+        exchange = self._exchange()
+        start, stop = pd.Timestamp(self.start), pd.Timestamp(self.stop)
+        aux, coins = {}, set(self.coins)
+        if self.universe is not None:
+            if self.aux is None:
+                raise ValueError("a Top universe ranks on market caps and daily bars: give load(..., aux=<storage>)")
+            since = self.universe.reads_from(start.value)
+            aux = {"caps": self._caps(since), "daily_bars": self._daily_bars(exchange, since)}
+            lists = self.universe.day_lists(aux["caps"], aux["daily_bars"], start.value, stop.value - 1)
+            coins |= {s for chosen in lists.values() for s in chosen}
+        if not coins:
+            raise ValueError("no coins to load: give load(..., universe=Top(...)) or load(..., coins=...)")
+        coins = sorted(coins)
+        bar_ns = self._ns(self.timeframe)
+        columns = self.OHLC + (self.VOLUMES if self.volumes else ())
+        grid = np.arange(start.value, stop.value, bar_ns, dtype=np.int64)
+        rows = {c: np.full((len(coins), len(grid)), np.nan) for c in columns}
+        # - each coin's table is copied into the arrays as it comes and then dropped
+        for j, frame in self._each(exchange, self._ohlc(self.timeframe), coins, start, stop, columns):
+            k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns
+            inside = (k >= 0) & (k < len(grid))
+            for c in columns:
+                rows[c][j, k[inside]] = frame[c].to_numpy(np.float64)[inside]
+        funding = None
+        if self.funding:
+            records = self._each(exchange, "funding_payment", coins, start, stop, ("funding_rate",))
+            funding = Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy(np.float64)) for j, f in records])  # fmt: skip
+        since = (start - pd.Timedelta(self._ns(self.series_history))).normalize()
+        series = {(b.coin, b.timeframe): next(self._each(exchange, self._ohlc(b.timeframe), [b.coin], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
+        venue = [lookup.find_symbol(exchange, c) for c in coins]
+        if any(v is None for v in venue):
+            raise ValueError(f"no instrument in Qubx's lookup for {[c for c, v in zip(coins, venue) if v is None]} on {exchange}")  # fmt: skip
+        return MarketData(
+            grid, coins, rows["open"], rows["high"], rows["low"], rows["close"],
+            tick=np.array([v.tick_size for v in venue]), lot=np.array([v.lot_size for v in venue]),
+            min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
+            funding=funding, series=series, aux=aux,
+            volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"),
+        )  # fmt: skip
+
+    def _exchange(self) -> str:
+        venue = None if self.universe is None else self.universe.venue
+        if self.exchange is not None:
+            if venue is not None and venue != self.exchange:
+                raise ValueError(f"exchange {self.exchange!r} differs from the universe's {venue!r}")
+            return self.exchange
+        if venue is None:
+            raise ValueError("give load(..., exchange=...): there is no universe to name the venue")
+        return venue
+
+    def _each(self, exchange: str, dtype: str, coins: list[str], since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...]) -> Iterator[tuple[int, pd.DataFrame]]:  # fmt: skip
+        """
+        (index in `coins`, table of `dtype` from `since` to `stop`) per coin, one at a time: what a kept table covers
+        read back, the rest read from storage `batch` coins per query (those missing the same spans together), a year
+        per query, `workers` queries at once, then kept. A lake that stores all coins of a day in one file then reads
+        each file once for a batch.
+        """
+        place = f"{exchange}.{self.market}"
+        plans = {c: self._plan(self._path(place, dtype, c), since, stop, columns) for c in coins}
+        by_spans: dict[tuple, list[int]] = {}
+        for j, c in enumerate(coins):
+            reuse, spans, _ = plans[c]
+            if spans:
+                by_spans.setdefault(tuple(spans), []).append(j)
+            else:
+                yield j, self._slice(Kept(self._path(place, dtype, c)).read()[list(columns)], since, stop)
+        reader = self._storage(self.storage)[exchange, self.market] if by_spans else None
+        for spans, todo in by_spans.items():
+            for g in range(0, len(todo), self.batch):
+                group = todo[g : g + self.batch]
+                read = self._read_many(reader, [coins[j] for j in group], dtype, list(spans), columns)
+                for j in group:
+                    coin = coins[j]
+                    reuse, _, (lo, hi) = plans[coin]
+                    path = self._path(place, dtype, coin)
+                    frame = self._join(read.pop(coin), Kept(path).read() if reuse else None, spans)
+                    frame = self._columns(frame, columns, exchange, coin, dtype)
+                    self._keep(path, frame, lo, hi)
+                    yield j, self._slice(frame[list(columns)], since, stop)
+
+    def _read_many(self, reader: Any, group: list[str], dtype: str, spans: list[tuple], columns: tuple[str, ...]) -> dict[str, list[pd.DataFrame]]:  # fmt: skip
+        """
+        Per coin of `group`, its rows of each span (a list, one table per span, in the spans' order).
+        """
+        jobs = [(i, a, b) for i, span in enumerate(spans) for a, b in self._years(*span)]
+
+        def year(job: tuple) -> tuple[int, pd.DataFrame]:
+            i, a, b = job
+            t0 = time.perf_counter()
+            part = reader.read(group, dtype, str(a), str(b), columns=list(columns)).to_pd(True)
+            if len(part):
+                when = part.index.get_level_values(0)
+                part = part[(when >= a) & (when < b)]
+            print(f"{dtype} {a.date()} to {b.date()}: {len(group)} coins, {len(part):,} rows read in {time.perf_counter() - t0:.0f} s", flush=True)  # fmt: skip
+            return i, part
+
+        pieces: dict[str, list[list[pd.DataFrame]]] = {c: [[] for _ in spans] for c in group}
+        with ThreadPoolExecutor(max_workers=max(1, self.workers)) as pool:
+            for i, part in pool.map(year, jobs):
+                if len(part):
+                    for coin, piece in part.groupby(level=1, sort=False):
+                        if coin in pieces:
+                            pieces[coin][i].append(piece.droplevel(1))
+        return {c: [pd.concat(p) if p else pd.DataFrame(columns=list(columns)) for p in pieces[c]] for c in group}
+
+    def _plan(self, path: Path | None, since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...] = ()) -> tuple[bool, list[tuple], tuple]:  # fmt: skip
+        """
+        What a kept table gives for [since, stop), from its metadata alone: (whether its rows are used; the spans
+        still to read from storage, before and after it; the range it covers once they are added). A table without
+        one of `columns` is read again whole.
+        """
+        have = None if path is None else Kept(path).range()
+        if have is None:
+            return False, [(since, stop)], (since, stop)
+        lo, hi = min(since, have[0]), max(stop, have[1])
+        if not all(c in Kept(path).columns() for c in columns):
+            return False, [(lo, hi)], (lo, hi)
+        spans = ([(since, have[0])] if since < have[0] else []) + ([(have[1], stop)] if stop > have[1] else [])
+        return True, spans, (lo, hi)
+
+    @staticmethod
+    def _join(read: list[pd.DataFrame], old: pd.DataFrame | None, spans: tuple) -> pd.DataFrame:
+        """
+        The rows read for the spans and a kept table's, in time order (a span before the kept table comes first).
+        """
+        if old is None:
+            parts = list(read)
+        else:
+            old_at = old.index.get_level_values(0) if isinstance(old.index, pd.MultiIndex) else old.index
+            first = old_at.min() if len(old) else None
+            before = [r for r, (a, _) in zip(read, spans) if first is not None and a < first]
+            after = [r for r, (a, _) in zip(read, spans) if first is None or a >= first]
+            parts = before + [old] + after
+        parts = [p for p in parts if len(p)]
+        return pd.concat(parts) if parts else read[0]
+
+    def _columns(self, frame: pd.DataFrame, columns: tuple[str, ...], exchange: str, coin: str, dtype: str) -> pd.DataFrame:  # fmt: skip
+        missing = [c for c in columns if c not in frame.columns]
+        if missing and len(frame):
+            raise KeyError(f"{exchange} {coin} {dtype} has no {missing} in {self.storage}; it has {list(frame.columns)}")  # fmt: skip
+        return frame.reindex(columns=list(columns)) if missing else frame
+
+    @staticmethod
+    def _years(since: pd.Timestamp, stop: pd.Timestamp) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+        # - a year per query: a store can abort a query over years of 1m bars
+        edges = sorted({since, *pd.date_range(since, stop, freq="YS"), stop})
+        return list(zip(edges[:-1], edges[1:]))
+
+    @staticmethod
+    def _slice(frame: pd.DataFrame, since: pd.Timestamp, stop: pd.Timestamp, column: str | None = None) -> pd.DataFrame:
+        if column is not None:
+            when = frame[column]
+        elif isinstance(frame.index, pd.MultiIndex):
+            when = frame.index.get_level_values(0)
+        else:
+            when = frame.index
+        return frame[(when >= since) & (when < stop)]
+
+    def _caps(self, since: pd.Timestamp) -> pd.DataFrame:
+        """
+        The market caps (timestamp, asset, value) stamped from `since` to `stop`.
+        """
+        stop = pd.Timestamp(self.stop)
+        path = self._path(".".join(self.caps_source), "market_cap", "caps")
+        reuse, spans, (lo, hi) = self._plan(path, since, stop)
+        old = Kept(path).read() if reuse else None
+        if spans:
+            reader = self._storage(self.aux)[self.caps_source]
+            read = []
+            for a, b in spans:
+                part = self._read(reader, [], "fundamental", a, b, symbol_in_index=True).reset_index()
+                read.append(part[part["metric"] == "market_cap"] if len(part) else part)
+            old = self._join_rows(read, old, spans, "timestamp")
+            self._keep(path, old, lo, hi)
+        return self._slice(old, since, stop, "timestamp").reset_index(drop=True)
+
+    def _daily_bars(self, exchange: str, since: pd.Timestamp) -> pd.DataFrame:
+        """
+        Daily bars of every perpetual the venue lists in the universe's quote currency (Qubx's lookup), from `since` to
+        `stop`, indexed by (time, symbol).
+        """
+        from qubx.core.basics import MarketType
+        from qubx.core.lookups import lookup
+
+        stop = pd.Timestamp(self.stop)
+        quote = self.universe.quote
+        path = self._path(f"{exchange}.{self.market}", "ohlc(1d)", f"daily_bars.{quote}")
+        reuse, spans, (lo, hi) = self._plan(path, since, stop)
+        old = Kept(path).read() if reuse else None
+        if spans:
+            symbols = sorted({i.symbol for i in lookup.find_instruments(exchange, quote=quote, market_type=MarketType(self.market))})  # fmt: skip
+            reader = self._storage(self.aux)[exchange, self.market]
+            read = [self._read(reader, symbols, "ohlc(1d)", a, b, symbol_in_index=True) for a, b in spans]
+            old = self._join(read, old, tuple(spans))
+            self._keep(path, old, lo, hi)
+        return self._slice(old, since, stop)
+
+    @staticmethod
+    def _join_rows(read: list[pd.DataFrame], old: pd.DataFrame | None, spans: list[tuple], column: str) -> pd.DataFrame:
+        """
+        As _join, for tables whose time is the column `column`.
+        """
+        if old is None:
+            parts = list(read)
+        else:
+            first = old[column].min() if len(old) else None
+            before = [r for r, (a, _) in zip(read, spans) if first is not None and a < first]
+            after = [r for r, (a, _) in zip(read, spans) if first is None or a >= first]
+            parts = before + [old] + after
+        parts = [p for p in parts if len(p)]
+        return pd.concat(parts, ignore_index=True) if parts else read[0]
+
+    @staticmethod
+    def _read(reader: Any, symbols: Any, dtype: str, since: pd.Timestamp, stop: pd.Timestamp, symbol_in_index: bool = False) -> pd.DataFrame:  # fmt: skip
+        parts = []
+        for a, b in Loader._years(since, stop):
+            part = reader.read(symbols, dtype, str(a), str(b)).to_pd(symbol_in_index)
+            if len(part):
+                when = part.index.get_level_values(0) if symbol_in_index else part.index
+                parts.append(part[(when >= a) & (when < b)])
+        if not parts:
+            return pd.DataFrame()
+        # - the chunks do not overlap and come in time order: every row the store gives is kept, in its order (a
+        # - fundamental table has a row per metric at one time and asset)
+        return pd.concat(parts)
+
+    def _path(self, place: str, kind: str, name: str) -> Path | None:
+        if self.folder is None:
+            return None
+        return Path(self.folder).expanduser() / place / kind / f"{name}.parquet"
+
+    @staticmethod
+    def _keep(path: Path | None, frame: pd.DataFrame, since: pd.Timestamp, stop: pd.Timestamp) -> None:
+        if path is not None:
+            Kept(path).write(frame, since, stop)
+
+    @staticmethod
+    def _storage(storage: Any) -> Any:
+        from qubx.data.registry import StorageRegistry
+
+        return StorageRegistry.get(storage) if isinstance(storage, str) else storage
+
+    @staticmethod
+    def _ohlc(timeframe: str) -> str:
+        # - as Qubx's data pump names bars ("ohlc(1min)", "ohlc(1d)"), which every storage reads
+        from qubx.core.utils import time_delta_to_str
+        from qubx.utils.time import convert_tf_str_td64
+
+        return f"ohlc({time_delta_to_str(convert_tf_str_td64(timeframe).astype('timedelta64[ns]').item()).lower()})"
+
+    @staticmethod
+    def _ns(length: str) -> int:
+        from qubx.utils.time import convert_tf_str_td64
+
+        return int(convert_tf_str_td64(length) // np.timedelta64(1, "ns"))

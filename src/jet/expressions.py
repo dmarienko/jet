@@ -365,7 +365,6 @@ class AcrossMedian(Expr):
     x: Expr  # - value whose median is taken across symbols
 
     def evaluate(self, data: Any) -> np.ndarray:
-        from jet.across import median_by_bar
 
         v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
         return median_by_bar(np.ascontiguousarray(v.T), np.ascontiguousarray(data.universe.T))[None, :]
@@ -740,3 +739,32 @@ def put_buckets(v, day_of_bar, cuts, low, mid, high, default, out):
                 out[c, k] = low
             else:
                 out[c, k] = mid
+
+
+@njit(cache=True)
+def median_by_bar(rows, member):
+    """
+    Per bar, the median of the known values of the symbols where `member` holds (NaN when there is none).
+
+    `rows` and `member` are (bars, symbols), so a bar's symbols sit side by side in memory. The values are sorted in
+    place. The median is np.median's: the middle value, or the mean of the two middle ones.
+    """
+    bars, n = rows.shape
+    out = np.full(bars, np.nan)
+    buf = np.empty(n)
+    for k in range(bars):
+        m = 0
+        for c in range(n):
+            v = rows[k, c]
+            if member[k, c] and not np.isnan(v):
+                # - insertion sort: a bar holds a few dozen symbols
+                j = m
+                while j > 0 and buf[j - 1] > v:
+                    buf[j] = buf[j - 1]
+                    j -= 1
+                buf[j] = v
+                m += 1
+        if m == 0:
+            continue
+        out[k] = buf[m // 2] if m % 2 == 1 else (buf[m // 2 - 1] + buf[m // 2]) / 2
+    return out

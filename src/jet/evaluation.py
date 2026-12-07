@@ -7,9 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
+from numba import njit
 import pandas as pd
 
-from jet.across import forward_filled
 from jet.data import MarketData
 from jet.expressions import AcrossMedian, Buckets, Every, Expr, Lag, TrueWithin
 from jet.indicators import Qubx, QubxIndicator, QubxOutput, SeriesReplay
@@ -268,3 +268,19 @@ class Evaluation:
         if rest:
             raise ValueError(f"{length!r} is not a whole number of the data's bars")
         return int(n)
+
+
+@njit(cache=True)
+def forward_filled(x):
+    """
+    Each row of `x`, with a NaN replaced by the last known value before it in the row (NaN before the first).
+    """
+    out = np.empty_like(x)
+    for c in range(x.shape[0]):
+        last = np.nan
+        for k in range(x.shape[1]):
+            v = x[c, k]
+            if not np.isnan(v):
+                last = v
+            out[c, k] = last
+    return out

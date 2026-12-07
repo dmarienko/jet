@@ -8,7 +8,6 @@ import pandas as pd
 from jet.data import MarketData
 from jet.engine.core import EngineOutput
 from jet.engine.exchange import Fill, Rare
-from jet.stats import CurveStats
 
 
 class Result:
@@ -68,9 +67,9 @@ class Result:
     def to_qubx(self, **settings):
         """
         The run as a Qubx TradingSessionResult, for Qubx's metrics, tearsheets and reports. Settings go to
-        jet.qubx_result.QubxSession (name, exchange, freq, ...).
+        jet.metrics.QubxSession (name, exchange, freq, ...).
         """
-        from jet.qubx_result import QubxSession
+        from jet.metrics import QubxSession
 
         return QubxSession(**settings).of(self)
 
@@ -89,4 +88,6 @@ class Result:
         """
         CurveStats of the daily curve from `since`. Each half's Sharpe and drawdown are added when `mid` is given.
         """
+        from jet.metrics import CurveStats
+
         return CurveStats(self.curve(since), mid).figures()

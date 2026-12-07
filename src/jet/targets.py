@@ -9,6 +9,7 @@ from qubx.trackers.sizers import annual_factor_sqrt
 
 from jet.expressions import Expr, ohlc
 from jet.indicators import Qubx, ta
+from jet.lengths import Length
 
 
 @dataclass(frozen=True)
@@ -55,11 +56,11 @@ class InverseVolatility:
         Qubx.check_period(self.period, "InverseVolatility(period=...)")
         object.__setattr__(self, "atr", ta.atr(ohlc, self.period, self.smoother, percentage=True))
 
-    def volatility(self, timeframe: str) -> Expr:
+    def volatility(self, timeframe: Length) -> Expr:
         """
         The annualized volatility a decision sizes on, as a fraction, on bars of `timeframe`.
         """
-        return self.atr[1] * float(annual_factor_sqrt(timeframe)) / 100.0
+        return self.atr[1] * float(annual_factor_sqrt(timeframe.text)) / 100.0
 
     def __rmul__(self, side: Any) -> "SizedTarget":
         return SizedTarget(Expr.wrap(side), self)
@@ -92,8 +93,9 @@ class Stagger:
     books: int  # - number of books
     leverage: Any  # - leverage set by the deciding book at each decision (NaN leaves the books unchanged)
     flat_within: float = 0.0  # - absolute leverage at or below which the leverage is set to 0
-    of_lag: str = "0s"  # - how long before the decision the equity is measured, e.g. "7d"
+    of_lag: Length = "0s"  # - how long before the decision the equity is measured, e.g. "7d"
     max_leverage: float = 0.0  # - cap on absolute leverage (0 for no cap)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "leverage", Expr.wrap(self.leverage))
+        object.__setattr__(self, "of_lag", Length.of(self.of_lag))

@@ -15,7 +15,8 @@ from typing import Any
 
 import numpy as np
 from numba import njit
-from qubx.utils.time import convert_tf_str_td64
+
+from jet.lengths import Length
 
 
 class Expr:
@@ -52,7 +53,7 @@ class Expr:
             return value
         if isinstance(value, str):
             # - a length of time in Qubx's notation ("24h"), as ns
-            return Const(int(convert_tf_str_td64(value) // np.timedelta64(1, "ns")))
+            return Const(Length(value).ns)
         if isinstance(value, (bool, int, float, np.number, np.bool_)):
             return Const(value.item() if isinstance(value, np.generic) else value)
         raise TypeError(f"{type(value).__name__} is not an expression. Wrap numpy arrays in jet.Array")
@@ -344,12 +345,15 @@ class Lag(Expr):
     """
 
     x: Expr  # - value to shift back in time
-    length: str  # - time to shift back by, e.g. "1m" or "24h" (a whole number of bars)
+    length: Length  # - time to shift back by, e.g. "1m" or "24h" (a whole number of bars)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "length", Length.of(self.length))
 
     def evaluate(self, data: Any) -> np.ndarray:
         v = np.asarray(data.value(self.x), dtype=np.float64)
         v = np.broadcast_to(v, (v.shape[0] if v.ndim == 2 else 1, data.bars))
-        n = data.bars_in(self.length)
+        n = self.length.bars(data.bar_ns)
         out = np.full(v.shape, np.nan)
         if n < v.shape[1]:
             out[:, n:] = v[:, : v.shape[1] - n]
@@ -389,10 +393,13 @@ class Every(Expr):
     """
 
     x: Expr  # - condition, checked only on the last bar of each period
-    length: str  # - length of the period, e.g. "1h"
+    length: Length  # - length of the period, e.g. "1h"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "length", Length.of(self.length))
 
     def evaluate(self, data: Any) -> np.ndarray:
-        period = int(convert_tf_str_td64(self.length) // np.timedelta64(1, "ns"))
+        period = self.length.ns
         ends = (data.grid + data.data.bar_ns) % period == 0
         return np.asarray(data.value(self.x), dtype=np.bool_) & ends[None, :]
 
@@ -407,11 +414,14 @@ class TrueWithin(Expr):
     """
 
     x: Expr  # - condition that makes the result true
-    length: str  # - how long the result stays true after the condition held, e.g. "1h" (a whole number of bars)
+    length: Length  # - how long the result stays true after the condition held, e.g. "1h" (a whole number of bars)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "length", Length.of(self.length))
 
     def evaluate(self, data: Any) -> np.ndarray:
         flag = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.bool_), (data.n_symbols, data.bars))
-        n = data.bars_in(self.length)
+        n = self.length.bars(data.bar_ns)
         c = np.cumsum(flag, axis=1, dtype=np.int32)
         out = c.copy()
         out[:, n + 1 :] -= c[:, : -(n + 1)]
@@ -451,17 +461,20 @@ class Buckets(Expr):
 
     x: Expr  # - value to put in buckets
     among: Expr  # - condition marking the bars whose values are kept for the quantiles
-    over: str  # - period of kept values used for each day's quantiles, e.g. "30d"
+    over: Length  # - period of kept values used for each day's quantiles, e.g. "30d"
     at: tuple[float, ...]  # - quantile levels, e.g. (1/3, 2/3)
     values: tuple[float, ...]  # - bucket values, from the lowest bucket to the highest
     default: float = 1.0  # - value used before the first quantiles, or where the value is unknown
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "over", Length.of(self.over))
 
     def evaluate(self, data: Any) -> np.ndarray:
         day = 86_400 * 1_000_000_000
         v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
         kept = np.broadcast_to(np.asarray(data.value(self.among), dtype=np.bool_), v.shape) & ~np.isnan(v)
         days = (data.grid + data.decide_at) // day
-        over = int(convert_tf_str_td64(self.over) // np.timedelta64(1, "ns")) // day
+        over = self.over.ns // day
         out = np.full(v.shape, self.default)
         # - the kept values in time order (a bar's symbols in their order) and their days. A day's bars, and the values
         # - of the `over` days before the day, are slices of these arrays.
@@ -494,11 +507,11 @@ class Bars:
     Example: Bars("1d", symbol="BTCUSDT").close
     """
 
-    timeframe: str  # - timeframe of the bars, e.g. "1d"
+    timeframe: Length  # - timeframe of the bars, e.g. "1d"
     symbol: str  # - symbol whose bars are read
 
     def __init__(self, timeframe: str, symbol: str) -> None:
-        self.timeframe = timeframe
+        self.timeframe = Length(timeframe)
         self.symbol = symbol
 
     @property
@@ -569,14 +582,17 @@ class SeriesRet(SeriesExpr):
     """
 
     x: SeriesExpr  # - value whose return is taken
-    length: str  # - time to look back, a whole number of the series' bars
+    length: Length  # - time to look back, a whole number of the series' bars
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "length", Length.of(self.length))
 
     def series(self) -> Bars:
         return self.x.series()
 
     def on_grid(self, data: Any) -> np.ndarray:
         v = self.x.on_grid(data)
-        n = data.series_bars_in(self.series(), self.length)
+        n = self.length.bars(self.series().timeframe.ns)
         past = np.full(len(v), np.nan)
         past[n:] = v[: len(v) - n]
         return v / past - 1
@@ -595,14 +611,17 @@ class SeriesLag(SeriesExpr):
     """
 
     x: SeriesExpr  # - value to shift back in time
-    length: str  # - time to shift back by, a whole number of the series' bars
+    length: Length  # - time to shift back by, a whole number of the series' bars
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "length", Length.of(self.length))
 
     def series(self) -> Bars:
         return self.x.series()
 
     def on_grid(self, data: Any) -> np.ndarray:
         v = self.x.on_grid(data)
-        n = data.series_bars_in(self.series(), self.length)
+        n = self.length.bars(self.series().timeframe.ns)
         out = np.full(len(v), np.nan)
         out[n:] = v[: len(v) - n]
         return out
@@ -624,15 +643,18 @@ class SeriesQuantile(SeriesExpr):
 
     x: SeriesExpr  # - value whose quantile is taken
     q: float  # - quantile level, between 0 and 1
-    over: str  # - length of the rolling window, a whole number of the series' bars
+    over: Length  # - length of the rolling window, a whole number of the series' bars
     min_count: int  # - minimum number of known values in the window for a result (NaN with fewer)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "over", Length.of(self.over))
 
     def series(self) -> Bars:
         return self.x.series()
 
     def on_grid(self, data: Any) -> np.ndarray:
         v = self.x.on_grid(data)
-        n = data.series_bars_in(self.series(), self.over)
+        n = self.over.bars(self.series().timeframe.ns)
         out = np.full(len(v), np.nan)
         for i in range(len(v)):
             w = v[max(0, i - n + 1) : i + 1]

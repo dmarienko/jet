@@ -6,6 +6,8 @@ Each tactic takes plain numbers and is written once per engine.
 
 from dataclasses import dataclass
 
+from jet.lengths import Length
+
 
 @dataclass(frozen=True)
 class Ladder:
@@ -24,13 +26,14 @@ class Ladder:
     """
 
     first_below: float  # - distance of the first bid below the close, as a fraction of the close
-    first_lives: str = "1min"  # - how long the first bid rests, e.g. "1min"
+    first_lives: Length = "1min"  # - how long the first bid rests, e.g. "1min"
     # - levels of the adds: each add's price as a fraction from the first fill's price, e.g. -0.0225 for a price 2.25 %
     # - under the first fill's price
     add_levels: tuple[float, ...] = ()
     add_sizes: tuple[float, ...] = ()  # - size of each add, as a multiple of the first buy's notional
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "first_lives", Length.of(self.first_lives))
         object.__setattr__(self, "add_levels", tuple(float(x) for x in self.add_levels))
         object.__setattr__(self, "add_sizes", tuple(float(x) for x in self.add_sizes))
         if len(self.add_levels) != len(self.add_sizes):

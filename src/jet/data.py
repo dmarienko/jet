@@ -7,7 +7,8 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from qubx.utils.time import convert_tf_str_td64
+
+from jet.lengths import Length
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class MarketData:
     """
 
     start: Any  # - open time of the first bar (anything pd.Timestamp reads)
-    timeframe: str  # - bar length, e.g. "1m" or "1h"
+    timeframe: Length  # - bar length, e.g. "1m" or "1h"
     symbols: list[str]  # - symbols in the order of the array rows
     open: np.ndarray  # - (symbols, bars) open prices, NaN where a symbol has no bar (the engine then gets no update)
     high: np.ndarray  # - (symbols, bars) high prices
@@ -72,7 +73,8 @@ class MarketData:
     DAY_NS = 86_400 * 1_000_000_000  # - one day in ns
 
     def __post_init__(self) -> None:
-        self.bar_ns = int(convert_tf_str_td64(self.timeframe) // np.timedelta64(1, "ns"))
+        self.timeframe = Length.of(self.timeframe)
+        self.bar_ns = self.timeframe.ns
         self.symbols = list(self.symbols)
         self.grid = pd.Timestamp(self.start).value + np.arange(np.shape(self.open)[-1], dtype=np.int64) * self.bar_ns
         shape = (len(self.symbols), len(self.grid))

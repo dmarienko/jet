@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from jet.expressions import Expr
+from jet.lengths import Length
 
 
 _DEFAULT_BLACKLIST = (
@@ -244,9 +245,9 @@ class Top(Expr):
     quote: str = "USDT"  # - quote currency of the perpetuals
     # - when the list is rebuilt, e.g. "1d at 00:00:30", "2w on SUN at 00:00:30", "3mo at 00:00:30" (RebuildTimes)
     every: str = "1d at 00:00:30"
-    history: str = "5d"  # - period before the rebuild in which a symbol must have a daily bar
-    stale: str = "2d"  # - symbols whose daily bars over the last stale are all at one price are excluded
-    min_age: str = "30d"  # - minimal time since listing for a symbol to be included
+    history: Length = "5d"  # - period before the rebuild in which a symbol must have a daily bar
+    stale: Length = "2d"  # - symbols whose daily bars over the last stale are all at one price are excluded
+    min_age: Length = "30d"  # - minimal time since listing for a symbol to be included
     # - assets never included (stablecoins, wrapped and staked tokens by default)
     blacklist: tuple[str, ...] = _DEFAULT_BLACKLIST
     excluded_prefixes: tuple[str, ...] = ()  # - name prefixes of assets to exclude
@@ -258,6 +259,8 @@ class Top(Expr):
 
     def __post_init__(self) -> None:
         self.rebuilds
+        for name in ("history", "stale", "min_age"):
+            object.__setattr__(self, name, Length.of(getattr(self, name)))
 
     @cached_property
     def rebuilds(self) -> RebuildTimes:
@@ -296,20 +299,18 @@ class Top(Expr):
         The lists are kept in `lists` for these two tables. Asked again on the same tables (load, then a run), the kept
         lists are returned.
         """
-        from qubx.utils.time import convert_tf_str_td64
 
         times = self.rebuilds.times(first, last)
         if len(self.tables) == 2 and self.tables[0] is caps and self.tables[1] is daily_bars and all(t in self.lists for t in times):  # fmt: skip
             return {t: self.lists[t] for t in times}
         self.lists.clear()
         self.tables[:] = [caps, daily_bars]
-        ns = lambda x: int(convert_tf_str_td64(x) // np.timedelta64(1, "ns"))  # noqa: E731
         daily = self._daily(daily_bars)
         table = self.by.table(caps)
         out: dict[pd.Timestamp, list[str]] = {}
         chosen: list[str] = []
         for t in times:
-            picked = self.pick(table, daily, t.normalize(), t, ns)
+            picked = self.pick(table, daily, t.normalize(), t)
             if picked is not None:
                 chosen = picked
             out[t] = self.lists[t] = list(chosen)
@@ -321,9 +322,9 @@ class Top(Expr):
         rebuild day of the period `first` falls in.
         """
         day = self.rebuilds.times(first, first)[0].normalize()
-        return day - max(self.by.span, pd.Timedelta(self.history))
+        return day - max(self.by.span, pd.Timedelta(self.history.ns))
 
-    def pick(self, table: pd.DataFrame, daily: dict[str, tuple[np.ndarray, np.ndarray]], day: pd.Timestamp, now: pd.Timestamp, ns) -> list[str] | None:  # fmt: skip
+    def pick(self, table: pd.DataFrame, daily: dict[str, tuple[np.ndarray, np.ndarray]], day: pd.Timestamp, now: pd.Timestamp) -> list[str] | None:  # fmt: skip
         """
         List rebuilt at `now` on `day`, as symbols with the largest asset first. Returns None when no cap is recorded before
         the day.
@@ -345,9 +346,9 @@ class Top(Expr):
             if asset not in by_asset or asset.startswith(prefixes):
                 continue
             i = min(by_asset[asset], key=lambda x: (x.base != asset, x.symbol))
-            if not self._has_history(daily.get(i.symbol), now, ns):
+            if not self._has_history(daily.get(i.symbol), now):
                 continue
-            if i.listed_at is not None and pd.Timestamp(i.listed_at).tz_localize(None) > now - pd.Timedelta(ns(self.min_age)):  # fmt: skip
+            if i.listed_at is not None and pd.Timestamp(i.listed_at).tz_localize(None) > now - pd.Timedelta(self.min_age.ns):  # fmt: skip
                 continue
             if i.symbol.upper().count("USD") >= 2 or i.asset.upper() in self.blacklist:
                 continue
@@ -362,17 +363,17 @@ class Top(Expr):
             return base[len(p) :]
         return base
 
-    def _has_history(self, bars: tuple[np.ndarray, np.ndarray] | None, now: pd.Timestamp, ns) -> bool:
+    def _has_history(self, bars: tuple[np.ndarray, np.ndarray] | None, now: pd.Timestamp) -> bool:
         # - a symbol needs a daily bar in [now - history, now], and its daily bars since now - stale must not all be
         # - at one price
         if bars is None:
             return False
         times, ohlc = bars
         t = now.value
-        inside = (times >= t - ns(self.history)) & (times <= t)
+        inside = (times >= t - self.history.ns) & (times <= t)
         if not inside.any():
             return False
-        recent = ohlc[(times >= t - ns(self.stale)) & (times <= t)]
+        recent = ohlc[(times >= t - self.stale.ns) & (times <= t)]
         if len(recent) > 1 and (recent == recent[0, 0]).all():
             return False
         return True

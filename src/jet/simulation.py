@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from qubx.utils.time import convert_tf_str_td64
 
 from jet.data import MarketData
 from jet.engine.core import Engine, RunInputs
@@ -20,6 +19,7 @@ from jet.execution import Ladder, Limit, Market
 from jet.evaluation import Evaluation
 from jet.expressions import Age, Binary, Const, Expr, PositionValue, close
 from jet.indicators import Qubx, QubxOutput, TakerImbalance
+from jet.lengths import Length
 from jet.result import Result
 from jet.risk import BySide, Exit, Stop, Take, TimeExit
 from jet.targets import FixedRisk, InverseVolatility
@@ -45,9 +45,13 @@ class SimulationSettings:
     instruments: tuple[str, ...] = ()
     # - history a symbol's series starts with when the symbol joins the universe (None: Qubx's default, 5 bars below 1h,
     # - else 2)
-    warmup: str | None = None
+    warmup: Length | None = None
     # - delay of a bar's first update after its open, and of its last update before its end (Qubx uses 5s on 1m bars)
-    indent: str = "5s"
+    indent: Length = "5s"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "warmup", Length.of(self.warmup))
+        object.__setattr__(self, "indent", Length.of(self.indent))
 
 
 class Simulator:
@@ -107,11 +111,11 @@ class Simulator:
         Evaluates the strategy on the data into the inputs the engine reads.
         """
         data, s = self.data, self.settings
-        if strategy.schedule is not None and self._length_ns(strategy.schedule) != data.bar_ns:
+        if strategy.schedule is not None and strategy.schedule.ns != data.bar_ns:
             raise NotImplementedError(
                 f"schedule {strategy.schedule!r} differs from the data's bars; only equal is built"
             )
-        offsets = np.array(Bars.update_offsets(data.bar_ns, self._length_ns(s.indent) // self.SECOND), dtype=np.int64)
+        offsets = np.array(Bars.update_offsets(data.bar_ns, s.indent.ns // self.SECOND), dtype=np.int64)
         first = 0 if s.start is None else data.position_of(self._time(s.start))
         self._ev = self._evaluation(strategy, offsets, first)
         if isinstance(strategy.execution, Ladder):
@@ -168,7 +172,7 @@ class Simulator:
     def _ladder_rules(self, strategy: Strategy) -> LadderRules:
         data, s = self.data, self.settings
         ladder = strategy.execution
-        if self._bars(ladder.first_lives) != 1:
+        if ladder.first_lives.bars(data.bar_ns) != 1:
             raise NotImplementedError("Ladder(first_lives=...): a first bid living one bar is built so far")
         takes = [b for b in strategy.risk.blocks if isinstance(b, Take)]
         times = sorted((b for b in strategy.risk.blocks if isinstance(b, TimeExit)), key=lambda b: b.part >= 1.0)
@@ -182,13 +186,13 @@ class Simulator:
             add_levels=np.array(ladder.add_levels, dtype=np.float64),
             add_sizes=np.array(ladder.add_sizes, dtype=np.float64),
             take_by_adds=self._take_by_adds(takes[0], len(ladder.add_levels)) if takes else np.zeros(0),
-            time_after=np.array([self._length_ns(b.after) for b in times], dtype=np.int64),
+            time_after=np.array([b.after.ns for b in times], dtype=np.int64),
             time_part=np.array([b.part for b in times], dtype=np.float64),
             exit_when=np.array([self._exit_condition(b) for b in exits], dtype=np.bool_).reshape(
                 len(exits), data.bars, data.n_symbols
             ),  # fmt: skip
             exit_block=np.array(
-                [0 if b.block_entry is None else self._length_ns(b.block_entry) for b in exits], dtype=np.int64
+                [0 if b.block_entry is None else b.block_entry.ns for b in exits], dtype=np.int64
             ),  # fmt: skip
             max_positions=strategy.limits.n if strategy.limits else data.n_symbols,
             entry=self._cached("entry", (strategy.entry,), lambda: self._full(strategy.entry, np.bool_).T.copy()),
@@ -217,7 +221,7 @@ class Simulator:
             if block.part != 1.0:
                 raise NotImplementedError(f"{block.label()}: part= with Market is not built (Qubx's stop and take orders keep the whole position's quantity after a partial close)")  # fmt: skip
             if isinstance(block, TimeExit):
-                times.append((self._length_ns(block.after), sides))
+                times.append((block.after.ns, sides))
             elif isinstance(block, Exit):
                 exits.append((block, sides))
             elif isinstance(block, (Stop, Take)):
@@ -260,7 +264,7 @@ class Simulator:
                 len(exits), data.bars, data.n_symbols
             ),  # fmt: skip
             exit_block=np.array(
-                [0 if b.block_entry is None else self._length_ns(b.block_entry) for b, _ in exits], dtype=np.int64
+                [0 if b.block_entry is None else b.block_entry.ns for b, _ in exits], dtype=np.int64
             ),  # fmt: skip
             exit_side=np.array([sides for _, sides in exits], dtype=np.int64).reshape(len(exits), 2),
             universe=self._universe_rows(strategy),
@@ -296,7 +300,7 @@ class Simulator:
             ),  # fmt: skip
             book=((decided_at // (3600 * self.SECOND)) % target.books).astype(np.int64),
             books=target.books,
-            lag=self._length_ns(target.of_lag),
+            lag=target.of_lag.ns,
             flat_band=target.flat_within,
             max_leverage=target.max_leverage,
             universe=self._universe_rows(strategy),
@@ -324,7 +328,7 @@ class Simulator:
         # - Qubx's default when none is given (qubx.backtester.utils._get_default_warmup_period)
         w = self.settings.warmup
         if w is not None:
-            return self._length_ns(w)
+            return w.ns
         bar = self.data.bar_ns
         return (5 if bar < 3600 * self.SECOND else 2) * bar
 
@@ -378,7 +382,7 @@ class Simulator:
         def compute() -> np.ndarray:
             cond = self._full(block.when, np.bool_)
             if block.every is not None:
-                cond = cond & self.data.closes_of(self._length_ns(block.every))[None, :]
+                cond = cond & self.data.closes_of(block.every.ns)[None, :]
             return np.ascontiguousarray(cond.T)
 
         return self._cached("exit", (block,), compute)
@@ -467,25 +471,6 @@ class Simulator:
             value = value.astype(dtype)
         shape = (self.data.n_symbols, self.data.bars)
         return np.ascontiguousarray(np.broadcast_to(value, shape))
-
-    def _bars(self, length: str) -> int:
-        """
-        Converts a length of time into a whole number of the data's bars.
-        """
-        n, rest = divmod(self._length_ns(length), self.data.bar_ns)
-        if rest:
-            raise ValueError(f"{length!r} is not a whole number of the data's bars")
-        return int(n)
-
-    @staticmethod
-    def _length_ns(length: str) -> int:
-        """
-        Converts a length of time in Qubx's timeframe notation ("5s", "1min", "72h", "5d") into ns.
-        """
-        ns = int(convert_tf_str_td64(length) // np.timedelta64(1, "ns"))
-        if ns < 0 or (ns == 0 and not length.strip().startswith("0")):
-            raise ValueError(f"cannot read the length of time {length!r}: write it as Qubx does, e.g. '72h'")
-        return ns
 
     @staticmethod
     def _time(when: str) -> int:

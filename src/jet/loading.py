@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 
 from jet.data import Funding, MarketData
 from jet.expressions import Bars
+from jet.lengths import Length
 from jet.universe import Top
 
 
@@ -78,11 +79,11 @@ class Loader:
     stop: str  # - end of the period to read (excluded)
     universe: Top | None = None  # - Top universe whose symbols are read (None: only symbols)
     symbols: tuple[str, ...] = ()  # - symbols to read besides the universe's
-    timeframe: str = "1m"  # - timeframe of the bars
+    timeframe: Length = "1m"  # - timeframe of the bars
     volumes: bool = False  # - True to read volume and taker buy volume too
     funding: bool = False  # - True to read funding payments too
     series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
-    series_history: str = "0d"  # - history to read for series, counted back from the midnight of start
+    series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
     aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
     exchange: str | None = None  # - exchange as named in Qubx's lookup (None: the universe's)
     market: str = "SWAP"  # - market type, e.g. "SWAP"
@@ -93,6 +94,10 @@ class Loader:
 
     VOLUMES = ("volume", "taker_buy_volume")  # - volume columns read when volumes is True
     OHLC = ("open", "high", "low", "close")  # - price columns read for every bar
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "timeframe", Length.of(self.timeframe))
+        object.__setattr__(self, "series_history", Length.of(self.series_history))
 
     @classmethod
     def load(cls, **settings: Any) -> MarketData:
@@ -121,7 +126,7 @@ class Loader:
         if not symbols:
             raise ValueError("no symbols to load: give load(..., universe=Top(...)) or load(..., symbols=...)")
         symbols = sorted(symbols)
-        bar_ns = self._ns(self.timeframe)
+        bar_ns = self.timeframe.ns
         columns = self.OHLC + (self.VOLUMES if self.volumes else ())
         grid = np.arange(start.value, stop.value, bar_ns, dtype=np.int64)
         rows = {c: np.full((len(symbols), len(grid)), np.nan) for c in columns}
@@ -135,8 +140,8 @@ class Loader:
         if self.funding:
             records = self._each(exchange, "funding_payment", symbols, start, stop, ("funding_rate",))
             funding = Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy(np.float64)) for j, f in records])  # fmt: skip
-        since = (start - pd.Timedelta(self._ns(self.series_history))).normalize()
-        series = {(b.symbol, b.timeframe): next(self._each(exchange, self._ohlc(b.timeframe), [b.symbol], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
+        since = (start - pd.Timedelta(self.series_history.ns)).normalize()
+        series = {(b.symbol, b.timeframe.text): next(self._each(exchange, self._ohlc(b.timeframe), [b.symbol], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
         venue = [lookup.find_symbol(exchange, c) for c in symbols]
         if any(v is None for v in venue):
             raise ValueError(f"no instrument in Qubx's lookup for {[c for c, v in zip(symbols, venue) if v is None]} on {exchange}")  # fmt: skip
@@ -361,15 +366,8 @@ class Loader:
         return StorageRegistry.get(storage) if isinstance(storage, str) else storage
 
     @staticmethod
-    def _ohlc(timeframe: str) -> str:
+    def _ohlc(timeframe: Length) -> str:
         # - as Qubx's data pump names bars ("ohlc(1min)", "ohlc(1d)"), which every storage reads
         from qubx.core.utils import time_delta_to_str
-        from qubx.utils.time import convert_tf_str_td64
 
-        return f"ohlc({time_delta_to_str(convert_tf_str_td64(timeframe).astype('timedelta64[ns]').item()).lower()})"
-
-    @staticmethod
-    def _ns(length: str) -> int:
-        from qubx.utils.time import convert_tf_str_td64
-
-        return int(convert_tf_str_td64(length) // np.timedelta64(1, "ns"))
+        return f"ohlc({time_delta_to_str(timeframe.ns).lower()})"

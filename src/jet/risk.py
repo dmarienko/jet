@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from jet.expressions import Expr
+from jet.lengths import Length
 
 
 class RiskBlock:
@@ -116,10 +117,11 @@ class TimeExit(RiskBlock):
     Example: TimeExit("5d")
     """
 
-    after: str  # - age at which the position is sold, e.g. "5d"
+    after: Length  # - age at which the position is sold, e.g. "5d"
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "after", Length.of(self.after))
         self.check_part()
 
     def label(self) -> str:
@@ -135,13 +137,15 @@ class Exit(RiskBlock):
     """
 
     when: Any  # - condition on which the position is sold
-    every: str | None = None  # - period at whose end the condition is checked, e.g. "1h" (None for every bar)
+    every: Length | None = None  # - period at whose end the condition is checked, e.g. "1h" (None for every bar)
     # - time after the condition held during which no new position is opened on the symbol (None for no wait)
-    block_entry: str | None = None
+    block_entry: Length | None = None
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "when", Expr.wrap(self.when))
+        object.__setattr__(self, "every", Length.of(self.every))
+        object.__setattr__(self, "block_entry", Length.of(self.block_entry))
         self.check_part()
 
 

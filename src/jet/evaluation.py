@@ -40,7 +40,9 @@ class Evaluation:
     decide_at: int  # - time of a bar's decision, ns from its open
     indicators: tuple[Expr, ...]  # - indicator expressions the strategies read (Qubx, QubxOutput, TakerImbalance)
     _columns: dict[str, np.ndarray]  # - forward-filled data columns, by name
-    _values: dict[int, np.ndarray]  # - (symbols, bars) values of each indicator a numba kernel computes, by expression id
+    _values: dict[
+        int, np.ndarray
+    ]  # - (symbols, bars) values of each indicator a numba kernel computes, by expression id
     # - values of each Qubx indicator by id: the indicator and its outputs by (name, index), None naming the main output
     _qubx: dict[int, tuple[Qubx, dict[tuple[str | None, int], np.ndarray]]]
     # - kept expression values by id, stored with the expression so the id is not reused
@@ -88,6 +90,10 @@ class Evaluation:
         return self.data.grid
 
     @property
+    def bar_ns(self) -> int:
+        return self.data.bar_ns
+
+    @property
     def symbols(self) -> list[str]:
         return self.data.symbols
 
@@ -96,35 +102,21 @@ class Evaluation:
             self._columns[name] = forward_filled(np.ascontiguousarray(getattr(self.data, name)))
         return self._columns[name]
 
-    def bars_in(self, length: str) -> int:
-        return self._periods(length)
-
     def series_frame(self, bars) -> pd.DataFrame:
-        key = (bars.symbol, bars.timeframe)
+        key = (bars.symbol, bars.timeframe.text)
         if key not in self.data.series:
             raise KeyError(
                 f"the data has no {bars.timeframe} bars of {bars.symbol} (load(..., series=[Bars(...)]) reads it)"
             )
         return self.data.series[key]
 
-    def series_bars_in(self, bars, length: str) -> int:
-        from qubx.utils.time import convert_tf_str_td64
-
-        ns = lambda x: int(convert_tf_str_td64(x) // np.timedelta64(1, "ns"))  # noqa: E731
-        n, rest = divmod(ns(length), ns(bars.timeframe))
-        if rest:
-            raise ValueError(f"{length!r} is not a whole number of {bars.timeframe} bars")
-        return int(n)
-
     def as_of(self, bars, values: np.ndarray) -> np.ndarray:
         """
         Reads a value per bar of `bars`' grid at each decision of the data's grid. The value read is that of the last
         bar finished by then, whose open plus length is at or before the decision. NaN before the first such bar.
         """
-        from qubx.utils.time import convert_tf_str_td64
-
         opens = self.series_frame(bars).index.values.astype("datetime64[ns]").astype(np.int64)
-        closes = opens + int(convert_tf_str_td64(bars.timeframe) // np.timedelta64(1, "ns"))
+        closes = opens + bars.timeframe.ns
         i = np.searchsorted(closes, self.data.grid + self.decide_at, side="right") - 1
         out = np.where(i >= 0, values[np.maximum(i, 0)], np.nan)
         return out[None, :]
@@ -272,14 +264,6 @@ class Evaluation:
                 k = (r["time"] - self.decide_at - data.grid[0]) // data.bar_ns
                 values[:, c, k] = r["values"].T
         return dict(zip(names, values))
-
-    def _periods(self, length: str) -> int:
-        from qubx.utils.time import convert_tf_str_td64
-
-        n, rest = divmod(int(convert_tf_str_td64(length) // np.timedelta64(1, "ns")), self.data.bar_ns)
-        if rest:
-            raise ValueError(f"{length!r} is not a whole number of the data's bars")
-        return int(n)
 
 
 @njit(cache=True)

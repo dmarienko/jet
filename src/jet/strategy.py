@@ -9,6 +9,7 @@ from typing import Any
 
 from jet.execution import Ladder, Limit, Market
 from jet.expressions import Every, Expr, InUniverse, PositionValue, TrueWithin
+from jet.lengths import Length
 from jet.portfolio import Costs, MaxPositions
 from jet.risk import BySide, Exit, Risk, RiskBlock, Stop, Take
 from jet.targets import SizedTarget, Stagger
@@ -25,7 +26,7 @@ class Strategy:
     Example: strategy.replace(size=...) returns a variant.
     """
 
-    schedule: str | None = None  # - timeframe of decisions, e.g. "1h" (None for the data's timeframe)
+    schedule: Length | None = None  # - timeframe of decisions, e.g. "1h" (None for the data's timeframe)
     universe: Any = None  # - symbols that may be traded at each time, e.g. a Top (None for all symbols of the data)
     entry: Any = None  # - condition for opening a position (with a Ladder)
     size: Any = None  # - size of a new position as a fraction of an equity of 1 (with a Ladder)
@@ -36,6 +37,7 @@ class Strategy:
     costs: Any = None  # - fees and funding: Fees, Funding or both added
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "schedule", Length.of(self.schedule))
         for name in ("universe", "entry", "size", "target"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, (SizedTarget, Stagger)):

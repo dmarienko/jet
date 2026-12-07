@@ -280,42 +280,17 @@ class Column(Expr):
 
 
 @dataclass(frozen=True, eq=False)
-class QubxIndicator(Expr):
+class Ohlc(Expr):
     """
-    A Qubx streaming indicator (`function` of qubx.ta.indicators) over `length` of a column of the symbol's series, as a
-    Qubx strategy reads it at its decisions: the series is rebuilt as Qubx's context builds it (jet.qx.SeriesReplay).
+    A symbol's whole bars (open, high, low, close, volumes) as a Qubx strategy's series holds them: read by indicators
+    over bars, e.g. `Qubx(ta.atr, ohlc, 14)`, not a value of its own.
     """
 
-    function: str
-    source: Column
-    length: str
-
-    def evaluate(self, data: Any) -> np.ndarray:
-        return data.indicator(self)
-
-    def children(self) -> tuple[Expr, ...]:
-        return (self.source,)
+    def evaluate(self, data: Any) -> Any:
+        raise TypeError("ohlc is read by indicators over whole bars, e.g. Qubx(ta.atr, ohlc, 14); it has no value of its own")  # fmt: skip
 
     def __repr__(self) -> str:
-        return f"{self.function}({self.source!r}, {self.length!r})"
-
-
-class Ema:
-    """
-    Qubx's ema over `length` of `source`, e.g. `Ema(close, "24h")`.
-    """
-
-    def __new__(cls, source: Column, length: str) -> QubxIndicator:
-        return QubxIndicator("ema", source, length)
-
-
-class Highest:
-    """
-    Qubx's highest over `length` of `source`, e.g. `Highest(high, "24h")`.
-    """
-
-    def __new__(cls, source: Column, length: str) -> QubxIndicator:
-        return QubxIndicator("highest", source, length)
+        return "ohlc"
 
 
 @dataclass(frozen=True, eq=False)
@@ -464,25 +439,6 @@ class Buckets(Expr):
 
     def children(self) -> tuple[Expr, ...]:
         return (self.x, self.among)
-
-
-class TakerImbalance:
-    """
-    The symbol's taker imbalance over `length`: (taker buy volume - taker sell volume) / volume of its last bars, the bar
-    at the decision included, e.g. `TakerImbalance("15m")`.
-    """
-
-    def __new__(cls, length: str) -> QubxIndicator:
-        return QubxIndicator("taker_imbalance", Column("volume"), length)
-
-
-class Ret:
-    """
-    The symbol's return over `length`: its close over its close `length` earlier, minus 1, e.g. `Ret("24h")`.
-    """
-
-    def __new__(cls, length: str) -> Expr:
-        return close / Lag(close, length) - 1
 
 
 class Bars:
@@ -646,6 +602,7 @@ position = PositionValues()
 close = Column("close")
 high = Column("high")
 low = Column("low")
+ohlc = Ohlc()
 age = Age()
 
 

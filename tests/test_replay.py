@@ -21,6 +21,17 @@ class PerUpdate:
         self.r = replay
 
     def span(self, times, values, joined, history_from, left, indicators):
+        def make(ohlc):
+            made = [None if fn == "taker_imbalance" else getattr(ta, fn)(getattr(ohlc, src), n) for fn, src, n in indicators]  # fmt: skip
+            return lambda: [self.imbalance(ohlc, n) if m is None else m[0] for m, (_, _, n) in zip(made, indicators)]
+
+        return self.run(times, values, joined, history_from, left, make)
+
+    def run(self, times, values, joined, history_from, left, make):
+        """
+        Per decision: its time, the series' close, its oldest bar's time and what `read()` gives then, `read =
+        make(series)` called at the first decision.
+        """
         r, off = self.r, self.r.offsets
         ohlc = OHLCV("replay", r.timeframe)
         lo, hi = np.searchsorted(times, history_from), np.searchsorted(times, left)
@@ -28,7 +39,7 @@ class PerUpdate:
         if first_decision < joined:
             first_decision += r.bar_ns
         start_bar = times[lo] - times[lo] % r.bar_ns if lo < hi else first_decision - r.decide_at
-        t_dec, i, made, rows = max(first_decision, start_bar + r.decide_at), lo, None, []
+        t_dec, i, read, rows = max(first_decision, start_bar + r.decide_at), lo, None, []
         while t_dec < left:
             while i < hi and times[i] + off[0] < t_dec:
                 o, h, low, c, vol, bought = values[i]
@@ -45,10 +56,9 @@ class PerUpdate:
                 px = ohlc[0].close
                 ohlc.update_by_bar(int(bar_open), px, px, px, px, 0.0, 0.0, 0.0, 0.0, 0)
             if len(ohlc) > 0:
-                if made is None:
-                    made = [None if fn == "taker_imbalance" else getattr(ta, fn)(getattr(ohlc, src), n) for fn, src, n in indicators]  # fmt: skip
-                vals = [self.imbalance(ohlc, n) if m is None else m[0] for m, (_, _, n) in zip(made, indicators)]
-                rows.append((t_dec, ohlc[0].close, ohlc[len(ohlc) - 1].time, vals))
+                if read is None:
+                    read = make(ohlc)
+                rows.append((t_dec, ohlc[0].close, ohlc[len(ohlc) - 1].time, read()))
             t_dec += r.bar_ns
         return rows
 

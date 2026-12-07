@@ -37,7 +37,8 @@ data = load(universe=top20, timeframe="1m", funding=True, storage="<bars and fun
 
 # - moving averages crossing: +1 where the fast one crosses over the slow one, -1 where it crosses under, 0 elsewhere
 # - (no new target)
-fast, slow = Ema(close, "6h"), Ema(close, "48h")
+# - periods in bars of the data, as Qubx takes them: 6h and 48h of 1m bars
+fast, slow = Ema(close, 360), Ema(close, 2880)
 above, was_above = fast > slow, fast.lag("1m") > slow.lag("1m")
 cross = Where(above & ~was_above, 1, Where(~above & was_above, -1, 0))
 
@@ -55,10 +56,15 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
 
 ## Built so far
 
-- Expressions: `Array`, numbers, `+ - * /`, comparisons, `& | ~`, `Where`; `close`, `high`, `low`; `Ema`, `Highest`,
-  `age`, `TakerImbalance` (replayed through Qubx); `x.lag(...)`, `Ret(...)`, `x.median(across="universe")`,
-  `x.true_within(...)`, `InUniverse()`, `Buckets(...)`, `strategy.entries`; `Bars(timeframe, symbol)` with `ret`, `lag` and
-  `quantile` on their own grid.
+- Expressions (`jet.expressions`): `Array`, numbers, `+ - * /`, comparisons, `& | ~`, `Where`; `close`, `high`, `low`,
+  `ohlc`, `age`; `x.lag(...)`, `x.median(across="universe")`, `x.true_within(...)`, `InUniverse()`, `Buckets(...)`,
+  `strategy.entries`; `Bars(timeframe, symbol)` with `ret`, `lag` and `quantile` on their own grid.
+- Indicators (`jet.indicators`), as a Qubx strategy reads them at its decisions, periods in bars as Qubx takes them:
+  - `Qubx(function, source, *args, **kwargs)`: any indicator of `qubx.ta.indicators`, e.g. `Qubx(ta.rsi, close, 14)`,
+    `Qubx(ta.super_trend, ohlc, 22, 3.0).utl`, `Qubx(ta.ema, Qubx(ta.rsi, close, 14), 9)`. Qubx's own code, made at a
+    symbol's first decision; later bars added whole (swings and pivots: the four updates of a Qubx run).
+  - `Ema`, `Highest`, `TakerImbalance`: numba kernels equal to Qubx's code, faster.
+  - `Ret(length)`: the return over a length of time.
 - Universe: `Top(n, by=MarketCap(stamps=...), every=...)` from market caps and a venue's daily bars, rebuilt each day
   (`"1d at 00:00:30"`), week (`"1w on SUN at 00:00:30"`) or month (`"1mo at 00:00:30"`, the first day); other spellings raise.
 - Decisions at each bar's close, its last second (Qubx's schedule "1Min -1s"); `Strategy(schedule=...)` defaults to the

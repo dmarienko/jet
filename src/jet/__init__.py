@@ -4,8 +4,9 @@ Jet: strategies written as expressions over (time, symbol) and named blocks, sim
 
 from jet.data import MarketData
 from jet.execution import Ladder, Limit, Market
-from jet.expressions import Array, Bars, Buckets, Ema, Highest, InUniverse, Ret, TakerImbalance, Where
-from jet.expressions import age, close, high, low, position
+from jet.expressions import Array, Bars, Buckets, InUniverse, Where
+from jet.expressions import age, close, high, low, ohlc, position
+from jet.indicators import Ema, Highest, Qubx, Ret, TakerImbalance
 from jet.loading import Loader
 from jet.portfolio import Fees, Funding, MaxPositions
 from jet.result import Result
@@ -39,6 +40,7 @@ __all__ = [
     "MarketData",
     "MaxPositions",
     "Result",
+    "Qubx",
     "Ret",
     "SimulationSettings",
     "Simulator",
@@ -55,6 +57,7 @@ __all__ = [
     "close",
     "high",
     "low",
+    "ohlc",
     "load",
     "simulate",
 ]

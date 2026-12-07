@@ -7,10 +7,12 @@ higher timeframes included, is updated by each of them. Indicators that keep run
 one) end a bar with values that depend on those updates, so they are replayed here the same way.
 """
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 from numba import njit
-from qubx.core.series import OHLCV
+from qubx.core.series import OHLCV, TimeSeries
 
 
 class QubxReplay:
@@ -119,25 +121,14 @@ class SeriesReplay:
         bars is (2 x bought - volume) / volume of the series' last bars, NaN with fewer bars, a gap among them or no
         volume.
         """
-        bar = self.bar_ns
         empty = dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(indicators))))  # fmt: skip
-        lo = int(np.searchsorted(times, history_from, side="left"))
-        hi = int(np.searchsorted(times, left, side="left"))
-        t, v = times[lo:hi], values[lo:hi]
-        first_decision = joined - joined % bar + self.decide_at
-        if first_decision < joined:
-            first_decision += bar
-        start_bar = t[0] - t[0] % bar if len(t) else first_decision - self.decide_at
-        first = max(first_decision, start_bar + self.decide_at) - self.decide_at
-        # - the minutes of the decisions (a bar arrives before the decision of its own minute) and the columns read
-        n_minutes = max(0, -(-(left - self.decide_at - first) // bar))
         needed = ["close"] + sorted({source for _, source, _ in indicators} - {"close"})
         if any(fn == "taker_imbalance" for fn, _, _ in indicators):
             needed += [c for c in ("volume", "bought_volume") if c not in needed]
-        cols = np.array([self.COLUMNS.index(c) for c in needed], dtype=np.int64)
-        series_t, series_v, n_hist = series_after_qubx(t, np.ascontiguousarray(v), cols, first, n_minutes, bar)
+        series_t, series_v, n_hist = self.series(times, values, joined, history_from, left, needed)
         if len(series_t) == 0:
             return empty
+        bar = self.bar_ns
         series = {name: series_v[:, j] for j, name in enumerate(needed)}
         at = np.arange(n_hist, len(series_t))
         out = np.full((len(at), len(indicators)), np.nan)
@@ -151,6 +142,78 @@ class SeriesReplay:
             else:
                 raise NotImplementedError(f"{fn}: ema, highest and taker_imbalance are written so far")
         return dict(time=series_t[at] + self.decide_at, close=series["close"][at], oldest=np.full(len(at), series_t[0], dtype=np.int64), values=out)  # fmt: skip
+
+    def qubx_span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, made: list[tuple[Any, list[str | None]]]) -> dict[str, np.ndarray]:  # fmt: skip
+        """
+        As `span`, for indicators of Qubx's own code: per decision its time and, for each (indicator, names) of `made`,
+        the value of each output named (None: its main one) after the bars up to the decision. The indicator is made
+        (`indicator.make(series)`) on the bars held at the symbol's first decision; each bar after is added whole, or,
+        when an indicator of `made` keeps what a bar's first updates showed (`indicator.per_update`), as the four
+        updates of a Qubx run (a flat bar added at a decision as its one update). `values`: open, high, low, close,
+        volume, taker buy volume per bar (volumes 0 when not loaded).
+        """
+        n_out = sum(len(names) for _, names in made)
+        series_t, v, n_hist = self.series(times, values, joined, history_from, left, list(self.COLUMNS))
+        if len(series_t) == 0:
+            return dict(time=np.zeros(0, dtype=np.int64), values=np.zeros((0, n_out)))
+        o, h, lo, c, vol, bought = (np.ascontiguousarray(v[:, j]) for j in range(6))
+        none = np.zeros(0)
+        held = n_hist + 1
+        ohlc = OHLCV("jet", self.timeframe)
+        ohlc.append_data(series_t[:held], o[:held], h[:held], lo[:held], c[:held], vol[:held], bought[:held], none, none, none)  # fmt: skip
+        outputs = [self._output(ind, ind.make(ohlc), name) for ind, names in made for name in names]
+        out = np.full((len(series_t) - n_hist, n_out), np.nan)
+        update = ohlc.update_by_bar
+        per_update = any(ind.per_update for ind, _ in made)
+        real = np.isin(series_t, times)
+        off = self.offsets
+        for i in range(n_hist, len(series_t)):
+            if i >= held:
+                t, oi, hi, li, ci = int(series_t[i]), float(o[i]), float(h[i]), float(lo[i]), float(c[i])
+                if per_update and real[i]:
+                    update(t + off[0], oi, oi, oi, oi, 0.0, 0.0, 0.0, 0.0, 0)
+                    if ci >= oi:
+                        update(t + off[1], oi, oi, li, li, 0.0, 0.0, 0.0, 0.0, 0)
+                        update(t + off[2], oi, hi, li, hi, 0.0, 0.0, 0.0, 0.0, 0)
+                    else:
+                        update(t + off[1], oi, hi, oi, hi, 0.0, 0.0, 0.0, 0.0, 0)
+                        update(t + off[2], oi, hi, li, li, 0.0, 0.0, 0.0, 0.0, 0)
+                    update(t + off[3], oi, hi, li, ci, float(vol[i]), float(bought[i]), 0.0, 0.0, 0)
+                else:
+                    update(t, oi, hi, li, ci, float(vol[i]), float(bought[i]), 0.0, 0.0, 0)
+            row = out[i - n_hist]
+            for j, x in enumerate(outputs):
+                if len(x):
+                    row[j] = x[0]
+        return dict(time=series_t[n_hist:] + self.decide_at, values=out)
+
+    @staticmethod
+    def _output(expr: Any, indicator: Any, name: str | None) -> Any:
+        if name is None:
+            return indicator
+        x = getattr(indicator, name, None)
+        if not isinstance(x, TimeSeries) or name in ("parent", "series"):
+            raise AttributeError(f"{expr!r} has no output {name!r}")
+        return x
+
+    def series(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, columns: list[str]) -> tuple[np.ndarray, np.ndarray, int]:  # fmt: skip
+        """
+        The symbol's series over one span in the universe (`span`), as whole bars: their open times, the `columns`
+        asked, and how many bars come before the first decision's.
+        """
+        bar = self.bar_ns
+        lo = int(np.searchsorted(times, history_from, side="left"))
+        hi = int(np.searchsorted(times, left, side="left"))
+        t, v = times[lo:hi], values[lo:hi]
+        first_decision = joined - joined % bar + self.decide_at
+        if first_decision < joined:
+            first_decision += bar
+        start_bar = t[0] - t[0] % bar if len(t) else first_decision - self.decide_at
+        first = max(first_decision, start_bar + self.decide_at) - self.decide_at
+        # - the minutes of the decisions (a bar arrives before the decision of its own minute) and the columns read
+        n_minutes = max(0, -(-(left - self.decide_at - first) // bar))
+        cols = np.array([self.COLUMNS.index(c) for c in columns], dtype=np.int64)
+        return series_after_qubx(t, np.ascontiguousarray(v), cols, first, n_minutes, bar)
 
     @staticmethod
     def ema(x: np.ndarray, period: int) -> np.ndarray:

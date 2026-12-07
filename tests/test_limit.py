@@ -9,11 +9,12 @@ import bisect
 
 import numpy as np
 import pandas as pd
+import pytest
 from panel import Panel
 from qubx.core.basics import DataType
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
-from jet import Array, Fees, Limit, Stagger, Strategy
+from jet import Array, Fees, Limit, Stagger, Strategy, TimeExit
 
 
 class PlannedBooks(IStrategy):
@@ -105,3 +106,7 @@ class TestLimit:
         jet = self.panel.jet(self.jet_strategy())
         assert len(qubx) > 50
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+    def test_risk_blocks_named_in_the_error(self) -> None:
+        with pytest.raises(NotImplementedError, match="Limit reads no risk blocks so far, not TimeExit"):
+            self.panel.jet_result(self.jet_strategy().replace(risk=TimeExit("5d")))

@@ -11,6 +11,11 @@ is sent as a market order in turn. The target is the capital at risk over the st
 A side's Stop and Take are placed once the position reaches that side's target (to within the minimum size), as a
 stop order filled at its own price and a limit; a fill that leaves the position under the minimum size ends that
 side's tracking and cancels its other order.
+
+Before the signals, on each coin of the universe: the Exit blocks whose condition holds keep new positions of their
+sides off for their `block_entry` and close a position of their side at the market; then the TimeExit blocks of the
+position's side close it at the market once it is `after` old (its age counted from the bar of the deal that opened
+it, Qubx's episode start). A coin closed this way can open again on a signal of the same decision.
 """
 
 from enum import IntEnum
@@ -26,6 +31,7 @@ class Tag(IntEnum):
     ENTRY = 0
     STOP = 1
     TAKE = 2
+    EXIT = 3
 
 
 @structref.register
@@ -44,23 +50,35 @@ class MarketRules(structref.StructRefProxy):
       volatility the stop and take are measured in at that decision.
     - `risk`: share of equity lost at the stop; `split`: the target divided by this (Qubx's divide_by_symbols).
     - `stop_mult`, `take_mult`: per side (long, short), volatilities from the entry; NaN or 0 for none.
-    - `universe` (bars x coins, 1: in it).
+    - `time_after` (ns): the TimeExit blocks; `time_side` (blocks x 2, 1: the block applies to longs, shorts).
+    - `exit_when` (blocks x bars x coins): the Exit blocks' conditions, already read only at their `every`;
+      `exit_block` (ns): how long each keeps new positions off; `exit_side` (blocks x 2) as `time_side`.
+    - `universe` (bars x coins, 1: in it); `bar_ns`: the bar a position's age counts from.
     """
 
-    FIELDS = ("signal", "vol", "risk", "split", "stop_mult", "take_mult", "universe")
+    FIELDS = (
+        "signal", "vol", "risk", "split", "stop_mult", "take_mult", "time_after", "time_side", "exit_when", "exit_block",
+        "exit_side", "universe", "bar_ns",
+    )  # fmt: skip
 
-    def __new__(cls, signal, vol, risk, split, stop_mult, take_mult, universe):
-        return structref.StructRefProxy.__new__(cls, signal, vol, float(risk), int(split), stop_mult, take_mult, universe)  # fmt: skip
+    def __new__(cls, signal, vol, risk, split, stop_mult, take_mult, time_after, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
+        return structref.StructRefProxy.__new__(
+            cls, signal, vol, float(risk), int(split), stop_mult, take_mult, time_after, time_side, exit_when,
+            exit_block, exit_side, universe, int(bar_ns),
+        )  # fmt: skip
 
 
 class Trackers(structref.StructRefProxy):
     """
     Per coin and side (long, short): waiting for the position to reach `target`; tracked; `status` (0 open, 1 closed
-    by its stop or take, 2 closed otherwise); the ids of its stop and take and their prices. Per coin: whether this
-    decision trades it and to what.
+    by its stop or take, 2 closed otherwise); the ids of its stop and take and their prices; until when an Exit keeps
+    new positions of the side off. Per coin: whether this decision trades it and to what.
     """
 
-    FIELDS = ("waiting", "tracked", "status", "stop_id", "take_id", "target", "stop", "take", "act", "act_target")
+    FIELDS = (
+        "waiting", "tracked", "status", "stop_id", "take_id", "target", "stop", "take", "blocked_until", "act",
+        "act_target",
+    )  # fmt: skip
 
     @classmethod
     def empty(cls, n: int) -> "Trackers":
@@ -68,7 +86,7 @@ class Trackers(structref.StructRefProxy):
         values = ints | dict(
             stop_id=np.full((n, 2), -1, dtype=np.int64), take_id=np.full((n, 2), -1, dtype=np.int64),
             target=np.zeros((n, 2)), stop=np.full((n, 2), np.nan), take=np.full((n, 2), np.nan),
-            act=np.zeros(n, dtype=np.int64), act_target=np.zeros(n),
+            blocked_until=np.full((n, 2), np.iinfo(np.int64).min), act=np.zeros(n, dtype=np.int64), act_target=np.zeros(n),
         )  # fmt: skip
         return structref.StructRefProxy.__new__(cls, *(values[f] for f in cls.FIELDS))
 
@@ -138,8 +156,58 @@ def on_leave(ex, v, tr, r, c):
 
 
 @njit(cache=True)
+def close(ex, v, tr, r, c, t):
+    # - the whole position back at the market (Qubx's ctx.trade(instrument, -position)); the trackers then end and
+    # - cancel its stop and take
+    to_trade = on_grid(-ex.qty[c], v.lot_scale[c], False)
+    if abs(to_trade) < least_size(ex, v, c, to_trade):
+        ex.counts[Rare.UNDER_MINIMUM_BEFORE_TRADE.value] += 1
+        return
+    place(ex, v, c, OrderKind.MARKET, to_trade, 0.0, Tag.EXIT.value, 0, False, t)
+    if ex.filled_now[0] == 1:
+        tracker_fill(ex, v, tr, r, c, Tag.EXIT.value, 0, t)
+
+
+@njit(cache=True)
+def held_side(ex, v, c):
+    # - 0 long, 1 short, -1 none (under the minimum size)
+    q = ex.qty[c]
+    if abs(q) < v.min_size[c]:
+        return -1
+    return 0 if q > 0 else 1
+
+
+@njit(cache=True)
+def exits(ex, v, tr, r, k, t):
+    exit_when, n_time = r.exit_when, len(r.time_after)
+    for c in range(len(ex.qty)):
+        if ex.member[c] == 0:
+            continue
+        side = held_side(ex, v, c)
+        for e in range(exit_when.shape[0]):
+            if exit_when[e, k, c]:
+                for x in range(2):
+                    if r.exit_side[e, x] == 1:
+                        tr.blocked_until[c, x] = max(tr.blocked_until[c, x], t + r.exit_block[e])
+                if side >= 0 and r.exit_side[e, side] == 1:
+                    close(ex, v, tr, r, c, t)
+                    side = held_side(ex, v, c)
+        if side < 0 or n_time == 0:
+            continue
+        start = ex.episode_start[c]
+        age = t - (start - start % r.bar_ns)
+        for j in range(n_time):
+            if r.time_side[j, side] == 1 and age >= r.time_after[j]:
+                close(ex, v, tr, r, c, t)
+                break
+
+
+@njit(cache=True)
 def decide(ex, v, tr, r, k, t):
     set_quotes(ex, v)
+    if r.exit_when.shape[0] > 0 or len(r.time_after) > 0:
+        exits(ex, v, tr, r, k, t)
+    # - read after the exits, as Qubx's sizer reads the capital once the strategy's trades are booked
     cap_now = max(equity(ex), 0.0)
     n = len(ex.qty)
     for c in range(n):
@@ -148,6 +216,8 @@ def decide(ex, v, tr, r, k, t):
         if ex.member[c] == 0 or s == 0 or not (np.isfinite(a) and a > 0):
             continue
         side = 0 if s > 0 else 1
+        if tr.blocked_until[c, side] >= t:
+            continue
         entry = ex.ask[c] if s > 0 else ex.bid[c]
         m_stop, m_take = r.stop_mult[side], r.take_mult[side]
         if side == 0:

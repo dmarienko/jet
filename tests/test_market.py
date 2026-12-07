@@ -6,6 +6,7 @@ measured in is a fixed number per coin.
 
 import numpy as np
 import pandas as pd
+import pytest
 from panel import Panel
 from qubx.core.basics import DataType, Instrument
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
@@ -13,7 +14,7 @@ from qubx.trackers.composite import CompositeTrackerPerSide
 from qubx.trackers.riskctrl import AtrRiskTracker
 from qubx.trackers.sizers import FixedRiskSizer
 
-from jet import Array, BySide, Fees, FixedRisk, Market, Stop, Strategy, Take, position
+from jet import Array, BySide, Exit, Fees, FixedRisk, Market, Stop, Strategy, Take, TimeExit, close, position
 
 
 class FixedVolatility(AtrRiskTracker):
@@ -105,3 +106,127 @@ class TestMarket:
         jet = self.panel.jet(self.jet_strategy())
         assert len(qubx) > 20
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+
+class PlannedWithExits(PlannedSignals):
+    """
+    PlannedSignals with exits the strategy makes at its decisions, before its signals: on a planned exit of a coin,
+    new positions of the exit's sides are kept off for `block` (ns) and a position of those sides is traded out at the
+    market; a position of a side in `hold` is traded out once that old (ns, counted from the bar of its opening deal).
+    """
+
+    hold: dict = {}
+    exits: dict = {}
+    block: int = 0
+
+    def on_start(self, ctx: IStrategyContext) -> None:
+        self._blocked = {}
+
+    def on_event(self, ctx: IStrategyContext, event):
+        now = int(ctx.time().astype("datetime64[ns]").astype(np.int64))
+        for i in ctx.instruments:
+            p = ctx.positions[i]
+            side = None if abs(p.quantity) < i.min_size else (0 if p.quantity > 0 else 1)
+            for x, on in enumerate(self.exits.get((now, i.symbol), (0, 0))):
+                if on:
+                    self._blocked[(i.symbol, x)] = now + self.block
+            if side is not None and self.exits.get((now, i.symbol), (0, 0))[side]:
+                ctx.trade(i, -p.quantity)
+                side = None
+            if side is not None and side in self.hold:
+                start = int(p.episode_start_time.astype("datetime64[ns]").astype(np.int64))
+                if now - (start - start % 60_000_000_000) >= self.hold[side]:
+                    ctx.trade(i, -p.quantity)
+        out = []
+        for i in ctx.instruments:
+            s = self.plan.get((now, i.symbol))
+            if s and self._blocked.get((i.symbol, 0 if s > 0 else 1), -1) < now:
+                out.append(i.signal(ctx.time(), s))
+        return out
+
+
+class TestMarketExits:
+    """
+    Market with a TimeExit per side (3h for longs, 2h for shorts), an Exit for both sides and one for longs only, each
+    keeping new positions off for 1h, beside the stops and takes. At this capital a size read before the exits of
+    its decision differs from one read after them.
+    """
+
+    panel = Panel(capital=100_000.0)
+    volatility = {"BTCUSDT": 150.0, "ETHUSDT": 10.0}
+    hour = 3_600_000_000_000
+    # - (hour, minute, symbol, side); BTC's long of 2:10 is 3h old at 5:10, where a new long comes
+    plan = (
+        (2, 10, "BTCUSDT", 1), (2, 10, "ETHUSDT", -1), (5, 10, "BTCUSDT", 1), (6, 0, "ETHUSDT", -1),
+        (9, 0, "ETHUSDT", 1), (9, 30, "ETHUSDT", -1), (10, 30, "ETHUSDT", 1), (12, 0, "BTCUSDT", -1),
+        (13, 0, "BTCUSDT", 1), (13, 20, "BTCUSDT", -1), (16, 0, "BTCUSDT", 1), (16, 0, "ETHUSDT", 1),
+        (20, 0, "ETHUSDT", -1), (25, 0, "BTCUSDT", -1), (28, 0, "ETHUSDT", 1),
+    )  # fmt: skip
+    # - (hour, minute, symbol, sides): ETH's long closed at 9:15 and its short of 9:30 kept off; BTC's short of 12:00
+    # - not closed by an exit for longs, its long of 13:00 kept off and its short of 13:20 taken
+    exits = ((9, 15, "ETHUSDT", (1, 1)), (12, 30, "BTCUSDT", (1, 0)), (17, 0, "ETHUSDT", (1, 1)))
+
+    def at(self, h: int, m: int) -> int:
+        return int((pd.Timestamp(self.panel.start) + pd.Timedelta(hours=h, minutes=m, seconds=59)).value)
+
+    def qubx_strategy(self) -> PlannedWithExits:
+        return PlannedWithExits(
+            plan={(self.at(h, m), s): x for h, m, s, x in self.plan}, volatility=self.volatility, stops=(4.0, 4.0),
+            takes=(6.0, 6.0), hold={0: 3 * self.hour, 1: 2 * self.hour}, block=self.hour,
+            exits={(self.at(h, m), s): sides for h, m, s, sides in self.exits},
+        )  # fmt: skip
+
+    def jet_strategy(self) -> Strategy:
+        p = self.panel
+        grid = p.grid.values.astype(np.int64)
+        bar = lambda h, m: np.searchsorted(grid, self.at(h, m)) - 1  # noqa: E731
+        signal = np.zeros((len(p.symbols), len(grid)))
+        for h, m, s, x in self.plan:
+            signal[p.symbols.index(s), bar(h, m)] = x
+        both, longs = np.zeros(signal.shape, dtype=bool), np.zeros(signal.shape, dtype=bool)
+        for h, m, s, sides in self.exits:
+            (both if sides == (1, 1) else longs)[p.symbols.index(s), bar(h, m)] = True
+        vol = Array(np.array([[self.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
+        return Strategy(
+            target=Array(signal, "signal") * FixedRisk(0.04, per_symbol=True),
+            execution=Market(),
+            risk=BySide(
+                long=Stop(price=position.open_price - 4.0 * vol) + Take(price=position.open_price + 6.0 * vol)
+                + TimeExit("3h") + Exit(when=Array(longs, "long exit"), block_entry="1h"),
+                short=Stop(price=position.open_price + 4.0 * vol) + Take(price=position.open_price - 6.0 * vol)
+                + TimeExit("2h"),
+            ) + Exit(when=Array(both, "exit"), block_entry="1h"),
+            costs=Fees(maker=p.maker, taker=p.taker),
+        )  # fmt: skip
+
+    def test_fills_equal_to_qubx(self) -> None:
+        qubx = self.panel.qubx(self.qubx_strategy())
+        jet = self.panel.jet(self.jet_strategy())
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+
+class TestMarketRefuses:
+    """
+    Risk blocks Market does not run raise an error naming them, rather than being left out of the run.
+    """
+
+    panel = Panel(hours=4, run_from="2024-03-01 01:00")
+
+    def run(self, risk) -> None:
+        p = self.panel
+        bars = len(p.grid)
+        side = Array(np.zeros((len(p.symbols), bars)), "signal")
+        p.jet_result(Strategy(target=side * FixedRisk(0.04), execution=Market(), risk=risk))
+
+    @pytest.mark.parametrize(
+        "risk, says",
+        [
+            (BySide(long=Stop(price=position.open_price - 3.0 * close) + TimeExit("1h", part=0.5)), "part="),
+            (BySide(long=Stop(price=position.open_price - 3.0 * close, part=0.5)), "part="),
+            (Stop(price=position.open_price - 3.0 * close), "inside BySide"),
+            (TimeExit("1h"), "stop's distance"),
+        ],
+    )
+    def test_named_in_the_error(self, risk, says: str) -> None:
+        with pytest.raises(NotImplementedError, match=says):
+            self.run(risk)

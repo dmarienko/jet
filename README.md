@@ -72,8 +72,13 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
   batches, a year per query. A strategy reading what the data
   lacks raises an error naming the argument.
 - Execution: `Ladder` (with `entry` and `size`), `Market` (with a target sized by `FixedRisk`), `Limit` (with a
-  `Stagger` target). Risk: `Take`, `Stop`, `TimeExit`, `Exit`, `BySide`. Limits: `MaxPositions`. Costs: `Fees`,
-  `Funding`.
+  `Stagger` target). Limits: `MaxPositions`. Costs: `Fees`, `Funding`.
+- Risk: `Take`, `Stop`, `TimeExit`, `Exit`, in `BySide(long=..., short=...)` or outside it (both sides).
+  - `Ladder`: `Take` (a price per number of adds), `TimeExit` (with `part=`), `Exit`.
+  - `Market`: per side one `Stop` and one `Take` in `BySide` (`position.open_price` -+ a number times one
+    volatility expression), `TimeExit`, `Exit`, all closing the whole position.
+  - `Limit`: none yet.
+  - Anything else raises an error naming it.
 
 ## Install
 

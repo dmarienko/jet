@@ -136,10 +136,12 @@ class Simulator:
     @staticmethod
     def _acts_on(rules) -> np.ndarray | bool:
         """
-        The bars the tactic can act on: Market's with a signal, Limit's with a leverage (on the others its decision
-        changes nothing); every bar for a Ladder.
+        The bars the tactic can act on: Market's with a signal (every bar with a TimeExit or an Exit), Limit's with a
+        leverage (on the others its decision changes nothing); every bar for a Ladder.
         """
         if isinstance(rules, MarketRules):
+            if len(rules.time_after) or rules.exit_when.shape[0]:
+                return True
             return (rules.signal != 0).any(axis=1)
         if isinstance(rules, LimitRules):
             return np.isfinite(rules.leverage).any(axis=1)
@@ -183,41 +185,76 @@ class Simulator:
 
     def _market_rules(self, strategy: Strategy) -> MarketRules:
         """
-        Market with a FixedRisk target and BySide Stop and Take blocks written as position.open_price -+ a number
-        times one volatility expression.
+        Market with a FixedRisk target. Per side: at most one Stop and one Take, written in BySide as
+        position.open_price -+ a number times one volatility expression; TimeExit and Exit blocks, in BySide or
+        outside it (then for both sides); every block closing all of the position.
         """
-        target = strategy.target
-        blocks = strategy.risk.blocks
-        if len(blocks) != 1 or not isinstance(blocks[0], BySide):
-            raise NotImplementedError("Market reads one BySide(long=..., short=...) of Stop and Take so far")
+        data, target = self.data, strategy.target
         mults = {"stop": np.zeros(2), "take": np.zeros(2)}
-        vols = set()
-        for side, risk in enumerate((blocks[0].long, blocks[0].short)):
-            for block in risk.blocks:
-                kind = "stop" if isinstance(block, Stop) else "take" if isinstance(block, Take) else None
-                if kind is None or block.part != 1.0 or (kind == "take" and len(block.prices()) != 1):
-                    raise NotImplementedError("BySide reads Stop and Take closing all of the position so far")
+        vols, times, exits = set(), [], []
+        for block, sides in self._by_side(strategy.risk.blocks):
+            if block.part != 1.0:
+                raise NotImplementedError(f"{block.label()}: part= with Market is not built (Qubx's stop and take orders keep the whole position's quantity after a partial close)")  # fmt: skip
+            if isinstance(block, TimeExit):
+                times.append((self._length_ns(block.after), sides))
+            elif isinstance(block, Exit):
+                exits.append((block, sides))
+            elif isinstance(block, (Stop, Take)):
+                kind = "stop" if isinstance(block, Stop) else "take"
+                if sides == (1, 1):
+                    raise NotImplementedError(f"Market reads {block.label()} inside BySide(long=..., short=...) so far: its price is below a long's entry and above a short's, or the reverse")  # fmt: skip
+                side = sides.index(1)
+                if mults[kind][side] != 0 or (kind == "take" and len(block.prices()) != 1):
+                    raise NotImplementedError(f"Market reads one {block.label()} with one price per side so far")
                 price = block.price if kind == "stop" else block.prices()[0]
                 mults[kind][side], vol = self._open_price_offset(price, side, kind)
                 vols.add(vol)
+            else:
+                raise NotImplementedError(f"Market reads Stop, Take, TimeExit and Exit so far, not {block.label()}")
         if len(vols) != 1:
-            raise NotImplementedError("the stops and takes of Market must be measured in one volatility expression")
+            raise NotImplementedError("FixedRisk sizes by the stop's distance: Market reads a Stop (and a Take) measured in one volatility expression")  # fmt: skip
         vol = vols.pop()
         return MarketRules(
             signal=self._cached("signal", (target.side,), lambda: self._full(target.side, np.float64).T.copy()),
             vol=self._cached("vol", (vol,), lambda: self._full(vol, np.float64).T.copy()),
             risk=target.sizer.risk,
-            split=self.data.n_coins if target.sizer.per_symbol else 1,
+            split=data.n_coins if target.sizer.per_symbol else 1,
             stop_mult=mults["stop"],
             take_mult=mults["take"],
+            time_after=np.array([after for after, _ in times], dtype=np.int64),
+            time_side=np.array([sides for _, sides in times], dtype=np.int64).reshape(len(times), 2),
+            exit_when=np.array([self._exit_condition(b) for b, _ in exits], dtype=np.bool_).reshape(
+                len(exits), data.bars, data.n_coins
+            ),  # fmt: skip
+            exit_block=np.array(
+                [0 if b.block_entry is None else self._length_ns(b.block_entry) for b, _ in exits], dtype=np.int64
+            ),  # fmt: skip
+            exit_side=np.array([sides for _, sides in exits], dtype=np.int64).reshape(len(exits), 2),
             universe=self._universe_rows(strategy),
+            bar_ns=data.bar_ns,
         )
+
+    @staticmethod
+    def _by_side(blocks: tuple) -> list[tuple[Any, tuple[int, int]]]:
+        """
+        The risk blocks in the order written, each with the sides it applies to (long, short): a BySide's long blocks
+        (1, 0), its short ones (0, 1), the others (1, 1).
+        """
+        out = []
+        for block in blocks:
+            if isinstance(block, BySide):
+                out += [(b, (1, 0)) for b in block.long.blocks] + [(b, (0, 1)) for b in block.short.blocks]
+            else:
+                out.append((block, (1, 1)))
+        return out
 
     def _limit_rules(self, strategy: Strategy) -> LimitRules:
         """
         Limit at the last close with a Stagger target: the deciding book is the decision's hour, counted round the books.
         """
         data, target = self.data, strategy.target
+        if strategy.risk.blocks:
+            raise NotImplementedError(f"Limit reads no risk blocks so far, not {', '.join(b.label() for b in strategy.risk.blocks)}")  # fmt: skip
         decided_at = data.grid + self._decide_at()
         return LimitRules(
             leverage=self._cached(

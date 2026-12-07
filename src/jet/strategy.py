@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
 
-from jet.execution import Ladder, Limit, Market
+from jet.execution import Tactic
 from jet.expressions import Every, Expr, InUniverse, PositionValue, TrueWithin
 from jet.lengths import Length
 from jet.portfolio import Costs, MaxPositions
@@ -70,14 +70,10 @@ class Strategy:
         """
         Every expression the strategy holds: those of its slots and of its risk blocks.
         """
-        target = self.target
-        roots = [self.universe, self.entry, self.size]
-        if isinstance(target, SizedTarget):
-            roots.append(target.side)
-        elif isinstance(target, Stagger):
-            roots.append(target.leverage)
-        elif target is not None:
-            roots.append(target)
+        if self.execution is not None:
+            roots = [self.universe, *self.execution.expressions(self)]
+        else:
+            roots = [self.universe, self.entry, self.size, self.target if isinstance(self.target, Expr) else None]
         blocks = list(self.risk.blocks)
         while blocks:
             b = blocks.pop()
@@ -112,21 +108,13 @@ class Strategy:
                 raise ValueError(f"{node!r} is used in `{where}`. Position values are allowed only in risk")
 
     def _check_slots(self) -> None:
-        if isinstance(self.execution, Ladder):
-            if self.entry is None or self.size is None:
-                raise ValueError("a Ladder needs the `entry` and `size` slots")
-            if self.target is not None:
-                raise ValueError("a Ladder reads `entry` and `size`. `target` is for the other tactics")
-        elif isinstance(self.execution, Market):
-            if not isinstance(self.target, SizedTarget):
-                raise ValueError("Market reads a sized `target`, e.g. side * FixedRisk(0.04)")
-        elif isinstance(self.execution, Limit):
-            if not isinstance(self.target, Stagger):
-                raise NotImplementedError("Limit reads a Stagger target so far")
-        elif self.execution is not None:
-            raise NotImplementedError(
-                f"{type(self.execution).__name__} is not built yet; the engine has Ladder, Market and Limit"
-            )
+        match self.execution:
+            case None:
+                pass
+            case Tactic():
+                self.execution.check(self)
+            case _:
+                raise TypeError(f"{type(self.execution).__name__} is not an execution tactic: Ladder, Market or Limit")
         for block in self.risk.blocks:
             if not isinstance(block, RiskBlock):
                 raise TypeError(f"{type(block).__name__} is not a risk block")

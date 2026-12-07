@@ -16,11 +16,11 @@ Each bar, from `bars.first`:
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from numba import njit
 
-from jet.engine import ladder, limit, market
 from jet.engine.exchange import (
     Bars,
     FundingRecords,
@@ -35,9 +35,6 @@ from jet.engine.exchange import (
     match,
     reorder,
 )
-from jet.engine.ladder import LadderRules, Ladders
-from jet.engine.limit import Books, LimitRules
-from jet.engine.market import MarketRules, Trackers
 
 
 @njit(cache=True)
@@ -269,7 +266,8 @@ class RunInputs:
     bars: Bars  # - bar prices and update offsets
     venue: Venue  # - trading rules of the symbols and fee rates
     funding: FundingRecords  # - funding records
-    rules: LadderRules | MarketRules | LimitRules  # - tactic rules, whose type selects the tactic
+    tactic: Any  # - execution tactic (jet.execution.Tactic): its numba module and its empty state
+    rules: Any  # - the tactic's rules (LadderRules, MarketRules, LimitRules)
     capital: float  # - starting cash
     start_symbols: np.ndarray  # - symbols in the universe before its first change (Qubx's simulate(instruments=...))
     universe_slot: int  # - index (0-3) of the bar update before which a universe change applies
@@ -294,14 +292,14 @@ class EngineOutput:
 
 class Engine:
     """
-    Runs RunInputs with the tactic their rules are for.
+    Runs RunInputs with their tactic's numba module.
     """
 
     ORDER_SLOTS = 8  # - max resting orders per symbol
 
     def run(self, x: RunInputs) -> EngineOutput:
         n = x.bars.close.shape[1]
-        tactic, state = self.tactic(x.rules, n)
+        tactic, state = x.tactic.module, x.tactic.state(x.rules, n)
         ex = Exchange.empty(n, x.capital, self.ORDER_SLOTS, 1024)
         for c in x.start_symbols:
             ex.member[c] = 1
@@ -314,16 +312,3 @@ class Engine:
         )  # fmt: skip
         tags = {t.value: t.name.lower() for t in tactic.Tag}
         return EngineOutput(ex.fills[: int(ex.n_fills[0])], out_equity, ex.counts, tags, ex.paid[: int(ex.n_paid[0])])
-
-    @staticmethod
-    def tactic(rules, n: int):
-        """
-        The tactic's module, with its numba functions, and its empty state.
-        """
-        if isinstance(rules, LadderRules):
-            return ladder, Ladders.empty(n, len(rules.add_levels), len(rules.time_after))
-        if isinstance(rules, MarketRules):
-            return market, Trackers.empty(n, len(rules.time_after))
-        if isinstance(rules, LimitRules):
-            return limit, Books.empty(n, rules.books, int(np.isfinite(rules.leverage).sum()))
-        raise TypeError(f"no tactic reads {type(rules).__name__}")

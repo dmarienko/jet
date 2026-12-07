@@ -28,3 +28,38 @@ class TestPositionValues:
         value = (position.age > 60) if slot != "size" else 0.01 * position.qty
         with pytest.raises(ValueError, match="allowed only in risk"):
             self.ladder(**{slot: value})
+
+
+class TestTactics:
+    """
+    Strategy and Simulator read the tactic through its own methods (jet.execution.Tactic), with no list of tactics.
+    """
+
+    def strategy(self, execution) -> Strategy:
+        import numpy as np
+        from panel import Panel
+
+        from jet import Array, BySide, FixedRisk, Stop
+
+        p = Panel()
+        side = np.zeros((len(p.symbols), len(p.grid)))
+        side[:, 200::60] = 1.0
+        vol = Array(np.full(side.shape, 50.0), "volatility")
+        return Strategy(target=Array(side, "side") * FixedRisk(0.01), execution=execution, risk=BySide(long=Stop(price=position.open_price - 3.0 * vol)))  # fmt: skip
+
+    def test_an_execution_that_is_not_a_tactic_raises(self) -> None:
+        with pytest.raises(TypeError, match="not an execution tactic"):
+            self.strategy(object())
+
+    def test_the_simulator_reads_the_bars_the_tactic_acts_on(self) -> None:
+        from panel import Panel
+
+        from jet import Market
+
+        class Silent(Market):
+            def acts_on(self, rules):
+                return False
+
+        p = Panel()
+        assert len(p.jet(self.strategy(Market()))) > 0
+        assert len(p.jet(self.strategy(Silent()))) == 0

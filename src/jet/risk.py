@@ -164,6 +164,21 @@ class Risk:
                 raise TypeError(f"{type(b).__name__} is not a risk block")
         return Risk(self.blocks + more)
 
+    def sides(self) -> list[tuple[RiskBlock, tuple[int, int]]]:
+        """
+        Blocks in the order written, each with the sides it applies to as (long, short).
+
+        A BySide's long blocks get (1, 0), its short blocks (0, 1), and the other blocks (1, 1).
+        """
+        out = []
+        for block in self.blocks:
+            match block:
+                case BySide():
+                    out += [(b, (1, 0)) for b in block.long.blocks] + [(b, (0, 1)) for b in block.short.blocks]
+                case _:
+                    out.append((block, (1, 1)))
+        return out
+
     @staticmethod
     def of(value: "RiskBlock | Risk | None") -> "Risk":
         if value is None:

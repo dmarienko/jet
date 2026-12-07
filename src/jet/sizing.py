@@ -15,13 +15,13 @@ from jet.indicators import Qubx
 @dataclass(frozen=True)
 class FixedRisk:
     """
-    The share `risk` of equity lost if the position's stop is hit: equity x risk / the stop's distance from the entry,
-    divided by the number of symbols in the universe at the decision when `per_symbol` (Qubx's FixedRiskSizer with
-    divide_by_symbols: len(ctx.instruments), those waiting to close a position included). Written as
-    `side * FixedRisk(0.04, per_symbol=True)`.
+    A size that loses a set share of equity if the position's stop is hit, as Qubx's FixedRiskSizer computes it.
+
+    Example: side * FixedRisk(0.04, per_symbol=True)
     """
 
-    risk: float
+    risk: float  # - share of equity lost if the stop is hit
+    # - divide the size by the number of symbols in the universe at each decision (Qubx's divide_by_symbols)
     per_symbol: bool = False
 
     def __rmul__(self, side: Any) -> "SizedTarget":
@@ -31,22 +31,26 @@ class FixedRisk:
 @dataclass(frozen=True)
 class InverseVolatility:
     """
-    A size inverse to the symbol's volatility (Qubx's InverseVolatilitySizer): equity x `target_risk` / the annualized
-    volatility x side / the close, divided by the number of symbols in the universe at the decision when
-    `per_universe` (its divide_by_universe_size). The volatility is Qubx's atr over `period` bars of the data with
-    `smoother`, in percent, of the bar before the decision's (`atr[1]`), times the square root of the number of bars
-    in a year: Qubx's atr_timeframe is the data's timeframe here. No volatility known, or none, sizes to 0 and closes
-    the position, as in Qubx. Written as `side * InverseVolatility(0.25)`.
+    A size inversely proportional to the symbol's volatility, as Qubx's InverseVolatilitySizer computes it.
 
-    Equal to Qubx's with a warmup of at least 2 x `period` bars; with less, Qubx's sizer reads the bars missing from
-    storage at its first sizing, which this does not.
+      1. Volatility: Qubx's atr in percent on the previous bar, on the data's bars, annualized.
+      2. Size: equity times `target_risk` over the volatility, divided by the close, and by the universe's size with
+         `per_universe`.
+      3. When the volatility is unknown or zero, the size is 0 and the position is closed, as in Qubx.
+
+    Qubx's atr_timeframe is the data's timeframe here. The result matches Qubx when the warmup holds at least twice
+    `period` bars. With a shorter warmup, Qubx's sizer reads the missing bars from storage at its first sizing, and Jet
+    does not.
+
+    Example: side * InverseVolatility(0.25)
     """
 
-    target_risk: float
-    period: int = 40
-    smoother: str = "sma"
+    target_risk: float  # - target annualized volatility of the position, as a share of equity
+    period: int = 40  # - number of bars of the data the atr spans
+    smoother: str = "sma"  # - smoothing method of the atr in Qubx, e.g. "sma" or "ema"
+    # - divide the size by the number of symbols in the universe at each decision (Qubx's divide_by_universe_size)
     per_universe: bool = False
-    atr: Any = field(init=False, compare=False, repr=False)
+    atr: Any = field(init=False, compare=False, repr=False)  # - Qubx atr expression built from period and smoother
 
     def __post_init__(self) -> None:
         Qubx.check_period(self.period, "InverseVolatility(period=...)")
@@ -65,27 +69,32 @@ class InverseVolatility:
 @dataclass(frozen=True, eq=False)
 class SizedTarget:
     """
-    A side expression (+1, -1, 0 for no new target at that decision) and its sizing.
+    A side and its sizing: the `target` of a Market strategy.
     """
 
-    side: Expr
-    sizer: FixedRisk | InverseVolatility
+    side: Expr  # - side to hold: +1 long, -1 short, 0 for no new target
+    sizer: FixedRisk | InverseVolatility  # - sizing used to compute the quantity
 
 
 @dataclass(frozen=True, eq=False)
 class Stagger:
     """
-    A target held by `books` books: at each decision one book (the decision's hour, counted round the books) sets its
-    `leverage` (an expression: that book's leverage at the decision, NaN for none), on the equity `of_lag` earlier,
-    restated on today's equity and zeroed when within `flat_within`, capped at `max_leverage` (0: none); it holds that
-    leverage of its share of today's equity. The target is the books' total.
+    A target held by several books.
+
+    At each decision one book, picked by the decision's hour, sets its leverage:
+
+      1. The book reads `leverage` at the decision, as a leverage of the equity `of_lag` before the decision.
+      2. The leverage is rescaled to today's equity.
+      3. A leverage at or below `flat_within` in absolute value becomes 0. The rest is capped at `max_leverage`.
+
+    Each book holds its leverage on its share of today's equity. The target is the sum over the books.
     """
 
-    books: int
-    leverage: Any
-    flat_within: float = 0.0
-    of_lag: str = "0s"
-    max_leverage: float = 0.0
+    books: int  # - number of books
+    leverage: Any  # - leverage set by the deciding book at each decision (NaN leaves the books unchanged)
+    flat_within: float = 0.0  # - absolute leverage at or below which the leverage is set to 0
+    of_lag: str = "0s"  # - how long before the decision the equity is measured, e.g. "7d"
+    max_leverage: float = 0.0  # - cap on absolute leverage (0 for no cap)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "leverage", Expr.wrap(self.leverage))

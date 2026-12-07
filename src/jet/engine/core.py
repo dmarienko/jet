@@ -1,12 +1,18 @@
 """
-The one bar-by-bar engine: Qubx's simulated exchange and account (jet.engine.exchange) with a tactic placing and
-cancelling orders on it (jet.engine.ladder: Ladder). A tactic is numba functions the run calls: `on_join`,
-`on_leave` (a symbol joins or leaves the universe), `on_fill` (each fill of a resting order) and `decide` (at the clock's
-decision times); the exchange never calls them.
+The bar-by-bar engine: Qubx's simulated exchange and account (jet.engine.exchange), with a tactic placing and
+cancelling orders on it.
 
-Each bar, from `bars.first`: the funding records in it for symbols in the universe, before its first update; its four updates, each setting the symbol's
-quote and matching its resting orders (the fills booked and handed to the tactic one by one); then the decision, one
-second before the bar's end (Qubx's schedule "-1s"), on every bar but the last; then the equity.
+A tactic (jet.engine.ladder, jet.engine.market, jet.engine.limit) is a set of numba functions the run calls: `on_join`
+and `on_leave` when a symbol joins or leaves the universe, `on_fill` on each fill of a resting order, and `decide` at
+the decision times. The exchange never calls them.
+
+Each bar, from `bars.first`:
+
+  1. The funding records in the bar are charged to the symbols in the universe, before the bar's first update.
+  2. The bar's four updates come in. Each update sets the symbol's quote and matches its resting orders. The fills are
+     booked and handed to the tactic one by one.
+  3. The decision runs one second before the bar's end (Qubx's schedule "-1s"), on every bar but the last.
+  4. The equity is recorded.
 """
 
 from dataclasses import dataclass
@@ -36,7 +42,7 @@ from jet.engine.market import MarketRules, Trackers
 
 @njit(cache=True)
 def next_update(bars, c, k, u):
-    # - the time of symbol c's update after update u of bar k; int64's largest when none
+    # - the time of symbol c's update after update u of bar k, or int64's largest when none
     if u < 3:
         return bars.time[k] + bars.offsets[u + 1]
     for j in range(k + 1, len(bars.time)):
@@ -55,7 +61,7 @@ def first_update(bars, c, k, u):
 
 @njit(cache=True)
 def pop_next(ex):
-    # - the symbol whose update the iterator hands out next: the earliest, the first in its order on a tie; -1 when none
+    # - the symbol whose update the iterator hands out next (the earliest, the first in its order on a tie), or -1
     best = -1
     for i in range(ex.n_order[0]):
         c = ex.order[i]
@@ -68,7 +74,9 @@ def pop_next(ex):
 @njit
 def update(ex, v, bars, state, rules, prices, c, k, u, on_fill):
     """
-    Update u of bar k for symbol c: its quote, its resting orders matched, the fills booked and handed to the tactic.
+    Processes update u of bar k for symbol c.
+
+    The update sets the quote and matches the resting orders. The fills are booked and handed to the tactic.
     """
     t = bars.time[k] + bars.offsets[u]
     ex.next_time[c] = next_update(bars, c, k, u)
@@ -98,11 +106,15 @@ def update(ex, v, bars, state, rules, prices, c, k, u, on_fill):
 @njit
 def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, on_join, on_leave):
     """
-    Bar k's universe, as Qubx's set_universe: symbols join (their data from their first update from now on), then a symbol
-    asked to leave goes now when flat, else once flat (the tactic calls `leave`). Each step rebuilds the iterator's
-    order. A joining symbol's stream starts with its warmup history (the bars opening from `warmup` before its first
-    update), so the rebuild after the joins puts it first; when symbols also leave, that history has been read by then
-    and the last rebuild sorts it by its first live update. `joined` marks the symbols that joined.
+    Applies bar k's universe, as Qubx's set_universe does.
+
+      1. Symbols join. Their data comes from their first update from now on.
+      2. A symbol asked to leave goes now when flat, else once flat (the tactic then calls `leave`).
+      3. Each step rebuilds the iterator's order.
+
+    A joining symbol's stream starts with its warmup history, the bars opening from `warmup` before its first update,
+    so the rebuild after the joins puts the symbol first. When symbols also leave, that history has been read by then,
+    and the last rebuild sorts the symbol by its first live update. `joined` marks the symbols that joined.
     """
     bar_ns = bars.time[1] - bars.time[0]
     n_joined, n_left = 0, 0
@@ -146,13 +158,15 @@ def wants_change(ex, rules, k):
 
 
 # - not cached: numba's cache fails to store a function that takes jitted functions as arguments (KeyError and
-# - ReferenceError on saving its index, measured); the functions it calls are cached
+# - ReferenceError on saving its index, measured). The functions it calls are cached.
 @njit(nogil=True)
 def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, decide_at, decide_on, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
     """
-    Bar by bar from `bars.first`. Symbols' updates at one time come in the iterator's order. A scheduled event (a
-    universe change, a decision) runs once the iterator has handed out the first update at or after its time: that
-    update counts as handed out when the order is rebuilt, and is processed right after the event.
+    Runs the bars from `bars.first`.
+
+    Updates of one time come in the iterator's order. A scheduled event (a universe change or a decision) runs once the
+    iterator has handed out the first update at or after the event's time. That update counts as handed out when the
+    order is rebuilt, and is processed right after the event.
     """
     n_bars, n = bars.close.shape
     f_bar, f_time, f_symbol, f_rate = funding.bar, funding.time, funding.symbol, funding.rate
@@ -249,40 +263,33 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
 @dataclass
 class RunInputs:
     """
-    What the engine runs: `bars`, `venue`, `funding` (FundingRecords), the tactic's `rules`, `capital` in
-    cash at the start; `start_symbols`: the symbols in the universe before its first change (Qubx's
-    simulate(instruments=...)); `universe_slot`: the update (0-3) the universe changes before, `universe_changes`: per
-    bar, whether its universe differs from the bar before; `warmup`: ns of history a
-    joining symbol's stream starts with; `decide_at`: ns after a bar's open of its decision; `decide_on`: per bar, whether
-    the clock decides on it.
+    Everything the engine needs for one run.
     """
 
-    bars: Bars
-    venue: Venue
-    funding: FundingRecords
-    rules: LadderRules | MarketRules | LimitRules
-    capital: float
-    start_symbols: np.ndarray
-    universe_slot: int
-    universe_changes: np.ndarray
-    warmup: int
-    decide_at: int
-    decide_on: np.ndarray
+    bars: Bars  # - bar prices and update offsets
+    venue: Venue  # - trading rules of the symbols and fee rates
+    funding: FundingRecords  # - funding records
+    rules: LadderRules | MarketRules | LimitRules  # - tactic rules, whose type selects the tactic
+    capital: float  # - starting cash
+    start_symbols: np.ndarray  # - symbols in the universe before its first change (Qubx's simulate(instruments=...))
+    universe_slot: int  # - index (0-3) of the bar update before which a universe change applies
+    universe_changes: np.ndarray  # - 1 for bars whose universe differs from the previous bar's
+    warmup: int  # - history (ns) loaded for a symbol joining the universe
+    decide_at: int  # - time (ns) after the bar open when the decision runs
+    decide_on: np.ndarray  # - 1 for bars where the tactic decides
 
 
 @dataclass
 class EngineOutput:
     """
-    `fills`: one row per fill (exchange.Fill columns); `equity`: per bar, after its decision; `counts`: how often the
-    rare paths ran (exchange.Rare); `tags`: the tactic's names of its orders' tags; `funding`: one row per funding
-    payment (time, symbol, amount received).
+    Results of one run.
     """
 
-    fills: np.ndarray
-    equity: np.ndarray
-    counts: np.ndarray
-    tags: dict[int, str]
-    funding: np.ndarray
+    fills: np.ndarray  # - fill table (exchange.Fill columns)
+    equity: np.ndarray  # - equity after each bar's decision (NaN before the first bar run)
+    counts: np.ndarray  # - number of times each rare path ran (indexed by exchange.Rare)
+    tags: dict[int, str]  # - names of the tactic's order tags
+    funding: np.ndarray  # - funding payments (time, symbol, amount received)
 
 
 class Engine:
@@ -290,7 +297,7 @@ class Engine:
     Runs RunInputs with the tactic their rules are for.
     """
 
-    ORDER_SLOTS = 8
+    ORDER_SLOTS = 8  # - max resting orders per symbol
 
     def run(self, x: RunInputs) -> EngineOutput:
         n = x.bars.close.shape[1]
@@ -311,7 +318,7 @@ class Engine:
     @staticmethod
     def tactic(rules, n: int):
         """
-        The tactic's module (its numba functions) and its empty state.
+        The tactic's module, with its numba functions, and its empty state.
         """
         if isinstance(rules, LadderRules):
             return ladder, Ladders.empty(n, len(rules.add_levels), len(rules.time_after))

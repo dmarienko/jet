@@ -1,10 +1,9 @@
 """
-Indicators as a Qubx strategy reads them at its decisions, over the symbol's series as Qubx's context builds it, periods
-in bars of the data as Qubx takes them.
+Indicators as a Qubx strategy reads them at its decisions, with periods in bars of the data as Qubx takes them.
 
-- `Qubx(function, source, *args, **kwargs)`: any indicator of qubx.ta.indicators, Qubx's own code run on whole bars.
-- `Ema`, `Highest`, `TakerImbalance`: computed by numba kernels written after Qubx's code (jet.qx), equal to it.
-- `Ret`: a return over a length of time.
+  1. Qubx(function, source, *args, **kwargs): any indicator of qubx.ta.indicators, run with Qubx's own code.
+  2. Ema, Highest, TakerImbalance: numba versions of Qubx's code (jet.qx), with the same values and faster.
+  3. Ret: a return over a length of time.
 """
 
 from dataclasses import dataclass, field
@@ -16,13 +15,12 @@ from jet.expressions import Column, Expr, Lag, Ohlc, close
 @dataclass(frozen=True, eq=False)
 class QubxIndicator(Expr):
     """
-    One of the indicators the numba kernels compute (jet.qx.SeriesReplay): `function` ("ema", "highest",
-    "taker_imbalance") over `period` bars of `source`.
+    One of the indicators the numba kernels compute (jet.qx.SeriesReplay), with Qubx's values.
     """
 
-    function: str
-    source: Column
-    period: int
+    function: str  # - name of the indicator: "ema", "highest" or "taker_imbalance"
+    source: Column  # - column the indicator is computed on (volume for taker_imbalance)
+    period: int  # - number of bars the indicator is computed over
 
     def __post_init__(self) -> None:
         Qubx.check_period(self.period, f"{self.function}({self.source!r}, ...)")
@@ -39,7 +37,9 @@ class QubxIndicator(Expr):
 
 class Ema:
     """
-    Qubx's ema over `period` bars of `source`, e.g. `Ema(close, 48)`.
+    Qubx's ema over `period` bars of `source`.
+
+    Example: Ema(close, 48)
     """
 
     def __new__(cls, source: Column, period: int) -> QubxIndicator:
@@ -48,7 +48,9 @@ class Ema:
 
 class Highest:
     """
-    Qubx's highest over `period` bars of `source`, e.g. `Highest(high, 600)`.
+    Qubx's highest over `period` bars of `source`.
+
+    Example: Highest(high, 600)
     """
 
     def __new__(cls, source: Column, period: int) -> QubxIndicator:
@@ -57,8 +59,11 @@ class Highest:
 
 class TakerImbalance:
     """
-    The symbol's taker imbalance over its last `period` bars, the bar at the decision included: (taker buy volume -
-    taker sell volume) / volume, e.g. `TakerImbalance(15)`.
+    The symbol's taker imbalance over its last `period` bars, the bar at the decision included.
+
+    Calculated as (taker buy volume - taker sell volume) / volume.
+
+    Example: TakerImbalance(15)
     """
 
     def __new__(cls, period: int) -> QubxIndicator:
@@ -67,8 +72,11 @@ class TakerImbalance:
 
 class Ret:
     """
-    The symbol's return over `length`, a length of time as `lag` takes it: its close over its close `length` earlier,
-    minus 1, e.g. `Ret("24h")`.
+    The symbol's return over a length of time: its close over its close `length` earlier, minus 1.
+
+    `length` is a length of time, as `lag` takes it.
+
+    Example: Ret("24h")
     """
 
     def __new__(cls, length: str) -> Expr:
@@ -78,27 +86,33 @@ class Ret:
 @dataclass(frozen=True, eq=False, init=False)
 class Qubx(Expr):
     """
-    Any indicator of qubx.ta.indicators: `function` called with the symbol's series (`source`: a column such as
-    `close`, or `ohlc` for the whole bars) and the arguments as given, periods in bars, e.g. `Qubx(ta.rsi, close, 14)`,
-    `Qubx(ta.super_trend, ohlc, 22, 3.0)`. As in a Qubx strategy, it is made at the symbol's first decision over the
-    bars held then; the bars after are added whole, and its value at a decision is its last value then.
+    Any indicator of qubx.ta.indicators, run with Qubx's own code on the symbol's series.
 
-    Its main value is the expression itself; another output is read by name, e.g. `Qubx(ta.super_trend, ohlc, 22,
-    3.0).utl`, `Qubx(ta.bollinger_bands, close, 20).upper`, `Qubx(ta.pivots, ohlc, 5, 5).tops`; an earlier value as Qubx
-    indexes it, `[1]` the one before the last: `Qubx(ta.atr, ohlc, 40)[1]`, `Qubx(ta.super_trend, ohlc, 22, 3.0).utl[1]`.
-    A source or an
-    argument that is itself a Qubx indicator is made on the same series: `Qubx(ta.ema, Qubx(ta.rsi, close, 14), 9)`,
-    `Qubx(ta.cusum_filter, close, Qubx(ta.std, close, 20))`.
+      1. The function is called with the series and the arguments as given. Periods are in bars.
+      2. As in a Qubx strategy, the indicator is made at the symbol's first decision, over the bars held then.
+      3. Each later bar is added whole. Swings and pivots get the four updates of each bar instead (PER_UPDATE).
+      4. The value at a decision is the indicator's last value then.
 
-    Bars are added whole: the indicators keeping running sums (sma, std, bollinger_bands, zscore, vwma, adx, stochastic)
-    then differ from a Qubx run's, which updates each bar four times, in the last digits (at most 2e-9 relative,
-    measured); swings and pivots are fed the four updates (PER_UPDATE) and equal it.
+    The main output is the expression itself. Other outputs are read by name. An earlier value is read by index, as
+    Qubx indexes series: [1] is the value before the last. A source or argument that is itself a Qubx indicator is made
+    on the same series.
+
+    Adding bars whole leaves the indicators that keep running sums (sma, std, bollinger_bands, zscore, vwma, adx,
+    stochastic) within 2e-9 relative of a Qubx run, which updates each bar four times (measured).
+
+    Examples:
+        Qubx(ta.rsi, close, 14)
+        Qubx(ta.super_trend, ohlc, 22, 3.0).utl
+        Qubx(ta.atr, ohlc, 40)[1]
+        Qubx(ta.ema, Qubx(ta.rsi, close, 14), 9)
     """
 
-    function: Any
+    function: Any  # - indicator function from qubx.ta.indicators, e.g. ta.rsi
+    # - input of the indicator: a column (close, high, ...), ohlc for whole bars, or another Qubx indicator
     source: Expr
-    args: tuple
-    kwargs: tuple[tuple[str, Any], ...]
+    args: tuple  # - other positional arguments passed to the function
+    kwargs: tuple[tuple[str, Any], ...]  # - keyword arguments passed to the function, as (name, value) pairs
+    # - output expressions created so far, keyed by output name (None for the main output) and index
     outputs: dict = field(default_factory=dict, compare=False, repr=False)
 
     def __init__(self, function: Any, source: Expr, *args: Any, **kwargs: Any) -> None:
@@ -123,7 +137,9 @@ class Qubx(Expr):
 
     def output(self, name: str | None, index: int) -> "QubxOutput":
         """
-        The output `name` (None: the main one) at `index` as Qubx indexes it (0: the last value).
+        The expression for output `name` (None for the main output) at `index`.
+
+        `index` counts back as Qubx indexes series: 0 is the last value.
         """
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             raise TypeError(f"{self!r}[{index!r}]: an index is a whole number of bars back, 0 the last")
@@ -131,8 +147,9 @@ class Qubx(Expr):
             self.outputs[(name, index)] = QubxOutput(self, name, index)
         return self.outputs[(name, index)]
 
-    # - indicators that keep what a bar's first updates showed (swings: a high before the low that turns the trend;
-    # - pivots: its value at a bar's start), fed the four updates of each bar as a Qubx run feeds them
+    # - Qubx indicators fed the four updates of each bar, as a Qubx run feeds them (jet.qx): swings records a high
+    # - reached before the low that turns the trend, and pivots is +-1 after a bar's first update and NaN after the
+    # - others
     PER_UPDATE = ("swings", "pivots")
 
     @property
@@ -141,7 +158,9 @@ class Qubx(Expr):
 
     def make(self, series: Any, made: dict | None = None) -> Any:
         """
-        The Qubx indicator on `series` (a qubx OHLCV), the Qubx indicators it reads made on it once (`made`: by id).
+        The Qubx indicator made on `series` (a Qubx OHLCV).
+
+        The Qubx indicators it reads are made on the same series once each, kept in `made` by id.
         """
         made = {} if made is None else made
         if id(self) not in made:
@@ -188,13 +207,16 @@ class Qubx(Expr):
 @dataclass(frozen=True, eq=False)
 class QubxOutput(Expr):
     """
-    An output of a Qubx indicator by `name` (None: the main one; `Qubx(...).utl`) at `index` as Qubx indexes it (0: the
-    last value; `Qubx(...)[1]`), read at each decision.
+    An output of a Qubx indicator, read at each decision.
+
+    Examples:
+        Qubx(ta.super_trend, ohlc, 22, 3.0).utl
+        Qubx(ta.atr, ohlc, 40)[1]
     """
 
-    indicator: Qubx
-    name: str | None
-    index: int = 0
+    indicator: Qubx  # - indicator the output belongs to
+    name: str | None  # - name of the output, or None for the main output
+    index: int = 0  # - how many values back to read, as Qubx indexes series: 0 is the latest value
 
     def __getitem__(self, index: int) -> "QubxOutput":
         if self.index != 0:

@@ -1,6 +1,8 @@
 """
-Reading market data from storage into MarketData, told explicitly what to read, and kept on disk so a later session
-reads local files: `data = load(universe=Top(...), timeframe="1m", storage=..., aux=..., start=..., stop=...)`.
+Reads market data from storage into MarketData. Every argument is given explicitly. Read tables are kept on disk, so
+a later session reads local files.
+
+Example: data = load(universe=Top(...), timeframe="1m", storage=..., aux=..., start=..., stop=...)
 """
 
 import time
@@ -23,13 +25,15 @@ from jet.universe import Top
 @dataclass(frozen=True)
 class Kept:
     """
-    A table kept on disk with the time range it covers, [since, stop), written in the parquet file's metadata: a read
-    inside the range is sliced from it, one past it reads only what is missing and widens the range.
+    Table kept on disk with the time range it covers.
+
+    The range [since, stop) is stored in the parquet file's metadata. A read inside the range is sliced from the file. A
+    read beyond the range reads only the missing part from storage and widens the range.
     """
 
-    path: Path
+    path: Path  # - parquet file the table is kept in
 
-    KEY = b"jet.range"
+    KEY = b"jet.range"  # - parquet metadata key holding the covered range as "since/stop"
 
     def range(self) -> tuple[pd.Timestamp, pd.Timestamp] | None:
         if not self.path.exists():
@@ -57,52 +61,50 @@ class Kept:
 @dataclass(frozen=True)
 class Loader:
     """
-    What to read:
-    - `universe`: a `Top`; its symbols are those on any of its lists from `start` to `stop`, each list ranked on
-      the caps and daily bars known before its day. `symbols`: symbols read besides (the only ones without a universe).
-    - `timeframe`: the bars read for every symbol ("1m"); `volumes`: their volume and taker buy volume too; `funding`: each
-      symbol's funding records.
-    - `series`: other bars (`Bars("1d", symbol="BTCUSDT")`), read from `series_history` before `start` (midnight).
-    - `start`, `stop`: the bars read, `stop` excluded (a run's warmup comes from bars after `start`).
+    Reads market data for a period into MarketData.
 
-    Where from:
-    - `storage`: the symbols' bars and funding and the series (a Qubx storage: a URI as StorageRegistry takes it, or an
-      IStorage); `aux`: a universe's market caps (`caps_source`) and the venue's daily bars.
-    - `exchange`, `market`: the venue (by default the universe's); `folder`: where read tables are kept and read back
-      (~/.jet/cache by default; None: nowhere); `batch`: symbols read from storage in one query; `workers`: queries at once.
+      1. With a universe, read its market caps and daily bars from `aux` and build its lists for the period.
+      2. Read the bars of the universe's symbols and of `symbols`, with volumes and funding when asked.
+      3. Read the extra `series`.
+
+    Read tables are kept in `folder` and reused by later loads. A run's warmup comes from bars after `start`.
+
+    Example: load(universe=Top(20, by=MarketCap()), timeframe="1h", storage=..., aux=..., start="2023-01-01",
+    stop="2024-01-01")
     """
 
-    storage: Any
-    start: str
-    stop: str
-    universe: Top | None = None
-    symbols: tuple[str, ...] = ()
-    timeframe: str = "1m"
-    volumes: bool = False
-    funding: bool = False
-    series: tuple[Bars, ...] = ()
-    series_history: str = "0d"
-    aux: Any = None
-    exchange: str | None = None
-    market: str = "SWAP"
-    folder: str | None = "~/.jet/cache"
-    workers: int = 1
-    batch: int = 50
-    caps_source: tuple[str, str] = ("COINGECKO", "FUNDAMENTAL")
+    storage: Any  # - Qubx storage with bars, funding and series (a StorageRegistry URI or an IStorage)
+    start: str  # - first bar to read
+    stop: str  # - end of the period to read (excluded)
+    universe: Top | None = None  # - Top universe whose symbols are read (None: only symbols)
+    symbols: tuple[str, ...] = ()  # - symbols to read besides the universe's
+    timeframe: str = "1m"  # - timeframe of the bars
+    volumes: bool = False  # - True to read volume and taker buy volume too
+    funding: bool = False  # - True to read funding payments too
+    series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
+    series_history: str = "0d"  # - history to read for series, counted back from the midnight of start
+    aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
+    exchange: str | None = None  # - exchange as named in Qubx's lookup (None: the universe's)
+    market: str = "SWAP"  # - market type, e.g. "SWAP"
+    folder: str | None = "~/.jet/cache"  # - folder to keep read tables in (None: keep nothing)
+    workers: int = 1  # - number of storage queries run in parallel
+    batch: int = 50  # - number of symbols per storage query
+    caps_source: tuple[str, str] = ("COINGECKO", "FUNDAMENTAL")  # - (exchange, market type) of the market caps in aux
 
-    VOLUMES = ("volume", "taker_buy_volume")
-    OHLC = ("open", "high", "low", "close")
+    VOLUMES = ("volume", "taker_buy_volume")  # - volume columns read when volumes is True
+    OHLC = ("open", "high", "low", "close")  # - price columns read for every bar
 
     @classmethod
     def load(cls, **settings: Any) -> MarketData:
         """
-        `Loader(**settings).data()`.
+        Same as `Loader(**settings).data()`.
         """
         return cls(**settings).data()
 
     def data(self) -> MarketData:
         """
-        The bars of the timeframe for the symbols, with volumes and funding when asked, the series, and a universe's tables.
+        Reads the bars of the timeframe for the symbols, with volumes and funding when asked, the series and a
+        universe's tables.
         """
         from qubx.core.lookups import lookup
 
@@ -158,10 +160,14 @@ class Loader:
 
     def _each(self, exchange: str, dtype: str, symbols: list[str], since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...]) -> Iterator[tuple[int, pd.DataFrame]]:  # fmt: skip
         """
-        (index in `symbols`, table of `dtype` from `since` to `stop`) per symbol, one at a time: what a kept table covers
-        read back, the rest read from storage `batch` symbols per query (those missing the same spans together), a year
-        per query, `workers` queries at once, then kept. A lake that stores all symbols of a day in one file then reads
-        each file once for a batch.
+        Yields (index in `symbols`, table of `dtype` from `since` to `stop`) per symbol, one symbol at a time.
+
+          1. Read back what a kept table covers.
+          2. Read the rest from storage, `batch` symbols per query. Symbols missing the same spans are read together.
+          3. Each query covers at most a year, and `workers` queries run at once.
+          4. Keep the tables read.
+
+        A lake that stores all symbols of a day in one file then reads each file once per batch.
         """
         place = f"{exchange}.{self.market}"
         plans = {c: self._plan(self._path(place, dtype, c), since, stop, columns) for c in symbols}
@@ -188,7 +194,7 @@ class Loader:
 
     def _read_many(self, reader: Any, group: list[str], dtype: str, spans: list[tuple], columns: tuple[str, ...]) -> dict[str, list[pd.DataFrame]]:  # fmt: skip
         """
-        Per symbol of `group`, its rows of each span (a list, one table per span, in the spans' order).
+        Rows of each span per symbol of `group`, as a list with one table per span, in the order of the spans.
         """
         jobs = [(i, a, b) for i, span in enumerate(spans) for a, b in self._years(*span)]
 
@@ -213,9 +219,15 @@ class Loader:
 
     def _plan(self, path: Path | None, since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...] = ()) -> tuple[bool, list[tuple], tuple]:  # fmt: skip
         """
-        What a kept table gives for [since, stop), from its metadata alone: (whether its rows are used; the spans
-        still to read from storage, before and after it; the range it covers once they are added). A table without
-        one of `columns` is read again whole.
+        What a kept table gives for [since, stop), from its metadata alone.
+
+        Returns three things:
+
+          1. Whether the table's rows are used.
+          2. The spans still to read from storage, before and after the table.
+          3. The range the table covers once those spans are added.
+
+        A table that lacks one of `columns` is read again in full.
         """
         have = None if path is None else Kept(path).range()
         if have is None:
@@ -229,7 +241,7 @@ class Loader:
     @staticmethod
     def _join(read: list[pd.DataFrame], old: pd.DataFrame | None, spans: tuple) -> pd.DataFrame:
         """
-        The rows read for the spans and a kept table's, in time order (a span before the kept table comes first).
+        Rows read for the spans and the rows of a kept table, in time order. A span before the kept table comes first.
         """
         if old is None:
             parts = list(read)
@@ -245,7 +257,7 @@ class Loader:
     def _columns(self, frame: pd.DataFrame, columns: tuple[str, ...], exchange: str, symbol: str, dtype: str) -> pd.DataFrame:  # fmt: skip
         missing = [c for c in columns if c not in frame.columns]
         if missing and len(frame):
-            raise KeyError(f"{exchange} {symbol} {dtype} has no {missing} in {self.storage}; it has {list(frame.columns)}")  # fmt: skip
+            raise KeyError(f"{exchange} {symbol} {dtype} has no {missing} in {self.storage}. Its columns: {list(frame.columns)}")  # fmt: skip
         return frame.reindex(columns=list(columns)) if missing else frame
 
     @staticmethod
@@ -266,7 +278,7 @@ class Loader:
 
     def _caps(self, since: pd.Timestamp) -> pd.DataFrame:
         """
-        The market caps (timestamp, asset, value) stamped from `since` to `stop`.
+        Market caps (timestamp, asset, value) recorded from `since` to `stop`.
         """
         stop = pd.Timestamp(self.stop)
         path = self._path(".".join(self.caps_source), "market_cap", "caps")
@@ -306,7 +318,7 @@ class Loader:
     @staticmethod
     def _join_rows(read: list[pd.DataFrame], old: pd.DataFrame | None, spans: list[tuple], column: str) -> pd.DataFrame:
         """
-        As _join, for tables whose time is the column `column`.
+        Same as _join, for tables whose time is the column `column`.
         """
         if old is None:
             parts = list(read)

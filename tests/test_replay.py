@@ -1,7 +1,9 @@
 """
-A symbol's series and its indicators at a strategy's decisions, computed on whole bars (jet.qx.SeriesReplay), equal to
-feeding Qubx's own series and indicators update by update as a Qubx simulation does: history with a gap, minutes with
-no bar (flat bars), a join inside a minute, a span starting after a rejoin.
+Whole-bar replay of a symbol's series and indicators (jet.qx.SeriesReplay) against Qubx.
+
+The values at a strategy's decisions equal what Qubx gives when its own series and indicators are fed update by
+update, as a Qubx simulation does. The data covers history with a gap, minutes with no bar (flat bars), a join inside
+a minute, and a span starting after a rejoin.
 """
 
 import numpy as np
@@ -13,9 +15,14 @@ from jet.qx import QubxReplay, SeriesReplay
 
 class PerUpdate:
     """
-    The series as Qubx's context builds it, fed update by update: four updates per bar, a flat bar at each decision
-    of a minute with none, the indicators created at the first decision over the bars held then.
+    The series as Qubx's context builds it, fed update by update.
+
+      1. Each bar arrives as four updates.
+      2. At each decision in a minute with no bar, a flat bar is added.
+      3. The indicators are created at the first decision, over the bars held then.
     """
+
+    r: SeriesReplay  # - SeriesReplay being checked, which supplies the timeframe, update offsets and decision time
 
     def __init__(self, replay: SeriesReplay) -> None:
         self.r = replay
@@ -29,8 +36,9 @@ class PerUpdate:
 
     def run(self, times, values, joined, history_from, left, make):
         """
-        Per decision: its time, the series' close, its oldest bar's time and what `read()` gives then, `read =
-        make(series)` called at the first decision.
+        Values at each decision: its time, the series' close, the time of its oldest bar, and what `read()` gives.
+
+        `read` is `make(series)`, called at the first decision.
         """
         r, off = self.r, self.r.offsets
         ohlc = OHLCV("replay", r.timeframe)
@@ -72,7 +80,8 @@ class PerUpdate:
 
 
 class TestSeriesReplay:
-    M = 60_000_000_000
+    M = 60_000_000_000  # - one minute in ns
+    # - indicators to compute: Qubx function name, column and period in bars
     indicators = (("ema", "close", 10), ("highest", "high", 7), ("taker_imbalance", "volume", 5))
 
     def symbol(self) -> tuple[np.ndarray, np.ndarray]:

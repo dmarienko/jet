@@ -1,10 +1,16 @@
 """
 Qubx indicators on history, with the values a Qubx simulation would have shown a strategy.
 
-A Qubx simulator does not hand a strategy whole bars: each base bar arrives as four updates (open; then low and high
-for a rising bar, high and low for a falling one; then the close with the volumes), and every series of the symbol,
-higher timeframes included, is updated by each of them. Indicators that keep running state (Sma's running sum, for
-one) end a bar with values that depend on those updates, so they are replayed here the same way.
+A Qubx simulator does not hand a strategy whole bars. Each base bar arrives as four updates:
+
+  1. The open.
+  2. The low for a rising bar, the high for a falling one.
+  3. The high for a rising bar, the low for a falling one.
+  4. The close, with the volumes.
+
+Every series of the symbol, higher timeframes included, is updated by each of them. Indicators that keep running
+state (Sma's running sum, for one) end a bar with values that depend on those updates, so they are replayed here the
+same way.
 """
 
 from typing import Any
@@ -17,23 +23,24 @@ from qubx.core.series import OHLCV, TimeSeries
 
 class QubxReplay:
     """
-    Feeds base bars, as Qubx's simulator emulates them, into an OHLCV of `timeframe` with features attached first.
+    Feeds base bars into an OHLCV of `timeframe` as Qubx's simulator emulates them, with features attached.
 
-    - `timeframe`: of the series the features are computed on (e.g. "1h").
-    - `indent_secs`: seconds after a base bar's open of its first update and before its end of its last; a Qubx run
-      on 1m bars uses 5 (qubx.backtester.utils: at least 5 for a base timeframe of 1min or more).
+    A feature is an object with a `calculate(series)` that attaches a Qubx indicator to a series, e.g.
+    `Use("close") >> IFeature(Ema, 48)`. The same Cython code then runs here and in a Qubx strategy.
 
-    The features are objects with a `calculate(series)` that attaches a Qubx indicator to a series (e.g.
-    `Use("close") >> IFeature(Ema, 48)`), so the same Cython code runs here and in a Qubx strategy.
-
-    They are attached after the first update, as in a Qubx simulation: the strategy's on_start runs once the first
-    base update has been processed (qubx.core.mixins.processing, _advance_boot), so its indicators meet a series that
-    already holds one bar and replay it as a new item (qubx.core.series.Indicator._initial_data_recalculate). That
-    starts their warm-up counters one bar ahead of indicators attached to an empty series (Ema's starting mean, for
-    one, then sums one value fewer than its period).
+      1. The first update of the first bar goes into the series.
+      2. The features are attached, as a Qubx strategy's on_start runs once the first base update is processed
+         (qubx.core.mixins.processing, _advance_boot). The indicators replay that bar as a new item
+         (qubx.core.series.Indicator._initial_data_recalculate). Their warm-up starts one bar ahead of indicators
+         attached to an empty series. Ema's starting mean, for one, then sums one value fewer than its period.
+      3. Each later bar arrives as four updates.
     """
 
-    NS = 1_000_000_000
+    timeframe: str  # - timeframe of the series the features run on, e.g. "1h"
+    # - seconds from a base bar's open to its first update and from its last update to its end (5 on 1m bars)
+    indent_secs: int
+
+    NS = 1_000_000_000  # - one second in ns
 
     def __init__(self, timeframe: str, indent_secs: int = 5) -> None:
         self.timeframe = timeframe
@@ -41,7 +48,7 @@ class QubxReplay:
 
     def update_offsets(self, base_ns: int) -> tuple[int, int, int, int]:
         """
-        Nanoseconds after a base bar's open of its four updates, as qubx.backtester.simulated_data computes them.
+        Times of a base bar's four updates in ns after its open, as qubx.backtester.simulated_data computes them.
         """
         dt10 = base_ns // 10
         indent = self.indent_secs
@@ -51,9 +58,10 @@ class QubxReplay:
 
     def run(self, bars: pd.DataFrame, features: dict) -> pd.DataFrame:
         """
-        `bars`: base bars indexed by open time, with open, high, low, close and the volume columns Qubx reads
-        (volume, taker_buy_volume, quote_volume, taker_buy_quote_volume, count). Returns each feature's value at the end
-        of every `timeframe` bar, indexed by that bar's open time.
+        Each feature's value at the end of every `timeframe` bar, indexed by that bar's open time.
+
+        `bars` are base bars indexed by open time, with open, high, low, close and the volume columns Qubx reads
+        (volume, taker_buy_volume, quote_volume, taker_buy_quote_volume, count).
         """
         times = bars.index.values.astype("datetime64[ns]").astype(np.int64)
         base_ns = int(pd.Series(np.diff(times[:100])).mode().iloc[0])
@@ -91,19 +99,27 @@ class QubxReplay:
 
 class SeriesReplay:
     """
-    One symbol's series as a Qubx strategy's context builds it, read at the strategy's decisions (traced on
-    Qubx 5.2.1): while the symbol is in the universe, its bars from `history_from` up to its first decision arrive as
-    history, gaps kept; from then on each decision first gives a minute with no bar a flat one at the last close
-    (qubx.core.mixins.market finalize); the indicators are created at the symbol's first decision over the bars held
-    then; a symbol that leaves loses its series, and one that joins again starts anew.
+    One symbol's series as a Qubx strategy's context builds it, read at the strategy's decisions (traced on Qubx 5.2.1).
 
-    The series is built here as whole bars and the indicators computed on it at once (numba kernels written after
-    qubx.ta.indicators): a bar's four updates leave Qubx's indicators with the value the whole bar gives.
+    While the symbol is in the universe:
 
-    - `timeframe`: of the bars (e.g. "1Min"); `bar_ns`; `offsets`: ns after a bar's open of its four updates;
-      `decide_at`: ns after a bar's open of the decision that closes it.
+      1. Its bars from `history_from` up to its first decision arrive as history, gaps kept.
+      2. From then on, each decision first adds a flat bar at the last close for a minute with no bar
+         (qubx.core.mixins.market finalize).
+      3. The indicators are created at the symbol's first decision, over the bars held then.
+      4. A symbol that leaves loses its series. A symbol that joins again starts a new one.
+
+    The series is built here as whole bars. The numba kernels (written after qubx.ta.indicators) compute the
+    indicators on the series at once, since a bar's four updates leave those indicators with the value the whole bar
+    gives. `qubx_span` runs Qubx's own indicators on the same series.
     """
 
+    timeframe: str  # - bar timeframe in Qubx's notation, e.g. "1Min"
+    bar_ns: int  # - bar length in ns
+    offsets: tuple[int, ...]  # - times of a bar's four updates, ns from its open
+    decide_at: int  # - time of a bar's decision, ns from its open
+
+    # - column order of the bars passed to span and qubx_span
     COLUMNS = ("open", "high", "low", "close", "volume", "bought_volume")
 
     def __init__(self, timeframe: str, bar_ns: int, offsets: tuple[int, ...], decide_at: int) -> None:
@@ -114,12 +130,16 @@ class SeriesReplay:
 
     def span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, indicators: tuple[tuple[str, str, int], ...]) -> dict[str, np.ndarray]:  # fmt: skip
         """
-        Per decision from the first at or after `joined` to the last before `left`: its time, the series' close, the
-        open time of its oldest bar, and each indicator's value. `times`, `values`: the symbol's bars (open times; open,
-        high, low, close; with six columns, volume and taker buy volume after them); `indicators`: (qubx.ta.indicators
-        function: "ema", "highest" or "taker_imbalance", series it reads, period) each; "taker_imbalance" over `period`
-        bars is (2 x bought - volume) / volume of the series' last bars, NaN with fewer bars, a gap among them or no
-        volume.
+        Values at each decision from the first at or after `joined` to the last before `left`.
+
+        Returns per decision its time, the series' close, the open time of its oldest bar and each indicator's value.
+
+        `times` and `values` are the symbol's bars: open times, and open, high, low and close columns, followed by
+        volume and taker buy volume when there are six columns. `indicators` holds one (function, series read, period)
+        per indicator, the function being "ema", "highest" or "taker_imbalance" of qubx.ta.indicators.
+
+        "taker_imbalance" over `period` bars is (2 x bought - volume) / volume of the series' last bars. It is NaN with
+        fewer bars, a gap among them or no volume.
         """
         empty = dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(indicators))))  # fmt: skip
         needed = ["close"] + sorted({source for _, source, _ in indicators} - {"close"})
@@ -145,12 +165,18 @@ class SeriesReplay:
 
     def qubx_span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, made: list[tuple[Any, list[tuple[str | None, int]]]]) -> dict[str, np.ndarray]:  # fmt: skip
         """
-        As `span`, for indicators of Qubx's own code: per decision its time and, for each (indicator, outputs) of `made`,
-        each output (name, None for the main one; index as Qubx indexes it, 0 the last) after the bars up to it. The indicator is made
-        (`indicator.make(series)`) on the bars held at the symbol's first decision; each bar after is added whole, or,
-        when an indicator of `made` keeps what a bar's first updates showed (`indicator.per_update`), as the four
-        updates of a Qubx run (a flat bar added at a decision as its one update). `values`: open, high, low, close,
-        volume, taker buy volume per bar (volumes 0 when not loaded).
+        Same as `span`, for indicators run with Qubx's own code.
+
+        Returns per decision its time and, for each (indicator, outputs) of `made`, the value of each output after the
+        bars up to the decision. An output is (name, index): name None for the main output, and index as Qubx indexes
+        it, 0 for the last value.
+
+          1. The indicator is made (`indicator.make(series)`) on the bars held at the symbol's first decision.
+          2. Each later bar is added whole.
+          3. When an indicator keeps what a bar's first updates showed (`indicator.per_update`), each later bar is added
+             as the four updates of a Qubx run instead. A flat bar added at a decision is a single update.
+
+        `values` holds open, high, low, close, volume and taker buy volume per bar, with volumes 0 when not loaded.
         """
         n_out = sum(len(names) for _, names in made)
         series_t, v, n_hist = self.series(times, values, joined, history_from, left, list(self.COLUMNS))
@@ -198,8 +224,9 @@ class SeriesReplay:
 
     def series(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, columns: list[str]) -> tuple[np.ndarray, np.ndarray, int]:  # fmt: skip
         """
-        The symbol's series over one span in the universe (`span`), as whole bars: their open times, the `columns`
-        asked, and how many bars come before the first decision's.
+        The symbol's series over one span in the universe (see `span`), as whole bars.
+
+        Returns the bars' open times, the `columns` asked, and the number of bars before the first decision's bar.
         """
         bar = self.bar_ns
         lo = int(np.searchsorted(times, history_from, side="left"))
@@ -218,9 +245,12 @@ class SeriesReplay:
     @staticmethod
     def ema(x: np.ndarray, period: int) -> np.ndarray:
         """
-        qubx.ta.indicators.Ema (init_mean) over `x`, each value a new bar: NaN skipped; NaN until `period` - 1 values
-        are known, then their sum (np.nansum of its `period` slots, the first left empty) over `period`, then
-        alpha x value + (1 - alpha) x the last value.
+        qubx.ta.indicators.Ema (init_mean) over `x`, each value a new bar.
+
+          1. NaN values are skipped.
+          2. The result is NaN until `period` - 1 values are known.
+          3. The starting mean is the np.nansum of `period` slots, the first slot left empty, divided by `period`.
+          4. Each later result is alpha x value + (1 - alpha) x the last result.
         """
         known = np.flatnonzero(~np.isnan(x))
         out = np.full(len(x), np.nan)
@@ -233,10 +263,12 @@ class SeriesReplay:
 
 @njit(cache=True, nogil=True)
 def series_after_qubx(t, v, cols, first, n_minutes, bar):
-    # - the series a strategy's context holds: the bars before `first` as they are (gaps kept), then from `first` one per
-    # - minute, the symbol's bar or, once a bar is held, a flat one at the last close with no volume; columns `cols` of
-    # - the bars (open, high, low, close, volume, bought volume; one past the data's reads 0). Returns its times, its
-    # - columns and how many bars came before `first`.
+    # - Series a strategy's context holds, built in two parts:
+    # -   1. The bars before `first` as they are, gaps kept.
+    # -   2. From `first`, one bar per minute: the symbol's bar, or a flat bar at the last close with no volume once a
+    # -      bar is held.
+    # - Columns `cols` of the bars (open, high, low, close, volume, bought volume). A column past the data's reads 0.
+    # - Returns the times, the columns and the number of bars before `first`.
     n_hist = np.searchsorted(t, first)
     st = np.empty(n_hist + n_minutes, dtype=np.int64)
     sv = np.empty((n_hist + n_minutes, len(cols)))
@@ -269,8 +301,8 @@ def series_after_qubx(t, v, cols, first, n_minutes, bar):
 
 @njit(cache=True, nogil=True)
 def ema_after_qubx(x, period, k_mean, mean):
-    # - qubx Ema.calculate from the bar its starting mean is set on: the next known value ends the start, a NaN before
-    # - it gives NaN and the recursion then carries NaN, as Qubx's does
+    # - Qubx Ema.calculate from the bar its starting mean is set on. The next known value ends the start. A NaN before
+    # - that value gives NaN, and the recursion then carries NaN, as Qubx's does.
     out = np.full(len(x), np.nan)
     alpha = 2.0 / (1.0 + period)
     alpha_1 = 1 - alpha
@@ -288,8 +320,8 @@ def ema_after_qubx(x, period, k_mean, mean):
 
 @njit(cache=True, nogil=True)
 def highest_after_qubx(x, period):
-    # - qubx Highest: the max of the last `period` known values, NaN until that many are known; a NaN value leaves
-    # - them as they were
+    # - Qubx Highest: the max of the last `period` known values, NaN until `period` values are known. A NaN value leaves
+    # - the window unchanged.
     out = np.full(len(x), np.nan)
     known = np.empty(len(x))
     n = 0
@@ -314,8 +346,8 @@ def highest_after_qubx(x, period):
 
 @njit(cache=True, nogil=True)
 def imbalance_after_qubx(t, volume, bought, n, bar_ns):
-    # - (2 x bought - volume) / volume of the last n bars, summed newest first with Python's sum() as the strategy does;
-    # - NaN with fewer bars, a gap among them or no volume
+    # - (2 x bought - volume) / volume of the last n bars, summed newest first with Python's sum() as the strategy does.
+    # - NaN with fewer bars, a gap among them or no volume.
     out = np.full(len(t), np.nan)
     for k in range(n - 1, len(t)):
         if t[k] - t[k - n + 1] != (n - 1) * bar_ns:
@@ -328,8 +360,9 @@ def imbalance_after_qubx(t, volume, bought, n, bar_ns):
 
 @njit(cache=True, nogil=True)
 def python_sum(x, k, n):
-    # - sum(x[k], x[k - 1], ..., x[k - n + 1]) as CPython 3.12's sum() adds floats from its int start 0: the first
-    # - exactly, the others with Neumaier's compensation, added at the end when finite (Objects/bltinmodule.c)
+    # - sum(x[k], x[k - 1], ..., x[k - n + 1]) as CPython 3.12's sum() adds floats from its int start 0. The first value
+    # - is added exactly, the others with Neumaier's compensation, which is added at the end when finite
+    # - (Objects/bltinmodule.c).
     f = x[k]
     c = 0.0
     for j in range(1, n):

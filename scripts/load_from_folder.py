@@ -1,6 +1,8 @@
 """
-Loads a Top universe's data from a load(...) folder with every storage read refused: fails if the folder lacks
-anything the load needs, else prints the time and what was loaded.
+Loads a Top universe's data from a load(...) folder, with every storage read refused.
+
+The script fails if the folder lacks anything the load needs. Otherwise the script prints the time taken and what was
+loaded.
 
 uv run python scripts/load_from_folder.py [FOLDER] --top 10 --start 2023-01-01 --stop 2024-01-01
 """
@@ -15,7 +17,7 @@ from jet import Bars, MarketCap, Top, load
 
 class Refuse:
     """
-    A storage every read of which fails.
+    A storage that fails on every read.
     """
 
     def __getitem__(self, key):
@@ -25,16 +27,18 @@ class Refuse:
 @dataclass(frozen=True)
 class LoadFromFolder:
     """
-    - `folder`; `top`: the universe's size (MarketCap of 7 stamps, symbols quoted per thousand named "1000..." left out);
-    - `start`, `stop`; `series`: symbols whose daily bars are read, from `series_history` before `start`.
+    A load(...) of a Top universe from a folder only, where any read from storage fails.
+
+    The universe ranks by MarketCap(stamps=7), is rebuilt daily at 00:00:30 and skips symbols quoted per thousand
+    ("1000...").
     """
 
-    folder: Path
-    top: int = 10
-    start: str = ""
-    stop: str = ""
-    series: tuple[str, ...] = ()
-    series_history: str = "0d"
+    folder: Path  # - folder written by an earlier load(...)
+    top: int = 10  # - number of symbols in the universe
+    start: str = ""  # - start of the period to load
+    stop: str = ""  # - end of the period to load (exclusive)
+    series: tuple[str, ...] = ()  # - symbols whose daily bars are loaded as well
+    series_history: str = "0d"  # - how far before `start` the daily bars are loaded
 
     def run(self) -> None:
         universe = Top(

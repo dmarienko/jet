@@ -1,9 +1,12 @@
 """
 Values over (time, symbol), written as expressions and computed only when a run evaluates them on market data.
 
-An expression evaluates to a numpy array of shape (symbols, bars), (1, bars) for a value shared by all symbols, or a Python
-number. Numbers stay Python numbers until they meet an array, so numpy treats them as having no dtype of their own: a
-float32 array compared with -0.15 is compared in float32, as the same line written on numpy arrays would be.
+An expression evaluates to one of:
+
+  1. A numpy array of shape (symbols, bars).
+  2. A numpy array of shape (1, bars), for a value shared by all symbols.
+  3. A Python number. Numbers stay Python numbers until they meet an array, so numpy gives them no dtype of their
+     own. A float32 array compared with -0.15 is compared in float32, as the same line on numpy arrays would be.
 """
 
 import operator
@@ -17,9 +20,10 @@ from qubx.utils.time import convert_tf_str_td64
 
 class Expr:
     """
-    Base of every expression. Arithmetic (+ - * /), comparisons (< <= > >=) and logic (& | ~) build new expressions.
+    Base of every expression.
 
-    `==` and `!=` keep their Python meaning (identity), so expressions can be kept in sets and dicts.
+    Arithmetic (+ - * /), comparisons (< <= > >=) and logic (& | ~) build new expressions. `==` and `!=` keep their
+    Python meaning (identity), so expressions can be kept in sets and dicts.
     """
 
     # - numpy hands `array * expr` to Expr.__rmul__ instead of looping over the array
@@ -51,7 +55,7 @@ class Expr:
             return Const(int(convert_tf_str_td64(value) // np.timedelta64(1, "ns")))
         if isinstance(value, (bool, int, float, np.number, np.bool_)):
             return Const(value.item() if isinstance(value, np.generic) else value)
-        raise TypeError(f"{type(value).__name__} is not an expression; wrap numpy arrays in jet.Array")
+        raise TypeError(f"{type(value).__name__} is not an expression. Wrap numpy arrays in jet.Array")
 
     def _binary(self, op: str, other: Any, reflected: bool = False) -> "Expr":
         if not isinstance(other, (Expr, bool, int, float, str, np.number, np.bool_)):
@@ -122,7 +126,7 @@ class Expr:
 
     def median(self, across: str = "universe") -> "Expr":
         """
-        Per bar, the median over the symbols in the universe at that bar, of those with a value.
+        Per bar, the median over the symbols in the universe at that bar that have a value.
         """
         if across != "universe":
             raise NotImplementedError("median(across=...): the universe is built so far")
@@ -130,7 +134,7 @@ class Expr:
 
     def true_within(self, length: str) -> "Expr":
         """
-        True at a bar where this was true at that bar or at a bar up to `length` before it.
+        True at a bar where the expression was true at that bar or at any bar up to `length` before.
         """
         return TrueWithin(self, length)
 
@@ -147,7 +151,7 @@ class Const(Expr):
     A number or a bool, the same at every time and symbol.
     """
 
-    value: bool | int | float
+    value: bool | int | float  # - number or boolean value
 
     def evaluate(self, data: Any) -> Any:
         return self.value
@@ -159,12 +163,11 @@ class Const(Expr):
 @dataclass(frozen=True, eq=False)
 class Array(Expr):
     """
-    Values computed elsewhere, already on the data's bars: shape (bars,) for one value per time shared by all symbols,
-    or (symbols, bars) in the data's symbol order.
+    Values computed elsewhere, already on the data's bars.
     """
 
-    values: np.ndarray
-    name: str = "array"
+    values: np.ndarray  # - precomputed values: one per bar for all symbols, or one per symbol and bar
+    name: str = "array"  # - name used when printing and in error messages
 
     def evaluate(self, data: Any) -> np.ndarray:
         v = self.values
@@ -183,11 +186,17 @@ class Array(Expr):
 
 @dataclass(frozen=True, eq=False)
 class Binary(Expr):
-    op: str
-    left: Expr
-    right: Expr
+    """
+    Two values combined by an operator.
 
-    FUNCTIONS = {
+    Example: close > Ema(close, 48)
+    """
+
+    op: str  # - operator, one of + - * / < <= > >= & |
+    left: Expr  # - left operand
+    right: Expr  # - right operand
+
+    FUNCTIONS = {  # - function applied for each operator
         "+": operator.add,
         "-": operator.sub,
         "*": operator.mul,
@@ -212,8 +221,12 @@ class Binary(Expr):
 
 @dataclass(frozen=True, eq=False)
 class Unary(Expr):
-    op: str
-    operand: Expr
+    """
+    A value negated (-x) or, for true / false values, inverted (~x).
+    """
+
+    op: str  # - "-" for negation or "~" for logical not
+    operand: Expr  # - value to negate or invert
 
     def evaluate(self, data: Any) -> Any:
         value = data.value(self.operand)
@@ -229,12 +242,14 @@ class Unary(Expr):
 @dataclass(frozen=True, eq=False)
 class Where(Expr):
     """
-    `a` where `condition` is true, else `b`.
+    One of two values per time and symbol, chosen by a condition.
+
+    Example: Where(cross_up, 1, 0)
     """
 
-    condition: Expr
-    a: Expr
-    b: Expr
+    condition: Expr  # - condition choosing between the two values
+    a: Expr  # - value used where the condition holds
+    b: Expr  # - value used where the condition does not hold
 
     def __init__(self, condition: Any, a: Any, b: Any) -> None:
         object.__setattr__(self, "condition", Expr.wrap(condition))
@@ -251,10 +266,12 @@ class Where(Expr):
 @dataclass(frozen=True, eq=False)
 class PositionValue(Expr):
     """
-    A value of the open position (see PositionValues); the engine reads it bar by bar, so it is allowed only in risk.
+    A value of the open position, read by the engine bar by bar.
+
+    Allowed only in risk blocks. PositionValues lists the names.
     """
 
-    name: str
+    name: str  # - name of the position value, one of PositionValues.NAMES
 
     def evaluate(self, data: Any) -> Any:
         raise ValueError(f"position.{self.name} is read by the engine inside risk blocks only")
@@ -266,11 +283,12 @@ class PositionValue(Expr):
 @dataclass(frozen=True, eq=False)
 class Column(Expr):
     """
-    A column of the bars (`close`, `high`, ...) as a strategy reads it at its decisions: the symbol's last value, carried
-    over bars with no data.
+    A column of the bars as a strategy reads it at its decisions.
+
+    The value is the symbol's last value, carried over bars with no data.
     """
 
-    name: str
+    name: str  # - name of the column: "open", "high", "low", "close" or "volume"
 
     def evaluate(self, data: Any) -> np.ndarray:
         return data.column(self.name)
@@ -282,12 +300,15 @@ class Column(Expr):
 @dataclass(frozen=True, eq=False)
 class Ohlc(Expr):
     """
-    A symbol's whole bars (open, high, low, close, volumes) as a Qubx strategy's series holds them: read by indicators
-    over bars, e.g. `Qubx(ta.atr, ohlc, 14)`, not a value of its own.
+    A symbol's whole bars (open, high, low, close, volumes), read by indicators over bars.
+
+    Ohlc has no value of its own.
+
+    Example: Qubx(ta.atr, ohlc, 14)
     """
 
     def evaluate(self, data: Any) -> Any:
-        raise TypeError("ohlc is read by indicators over whole bars, e.g. Qubx(ta.atr, ohlc, 14); it has no value of its own")  # fmt: skip
+        raise TypeError("ohlc is read by indicators over whole bars, e.g. Qubx(ta.atr, ohlc, 14). It has no value of its own")  # fmt: skip
 
     def __repr__(self) -> str:
         return "ohlc"
@@ -296,8 +317,11 @@ class Ohlc(Expr):
 @dataclass(frozen=True, eq=False)
 class Age(Expr):
     """
-    How much history the symbol's series holds at a decision: from its oldest bar's open to the decision (ns), as a
-    Qubx strategy reads it; compared with a length of time, e.g. `age >= "24h"`.
+    How much history the symbol's series holds at a decision, in ns.
+
+    Measured from the series' oldest bar open to the decision, as a Qubx strategy reads it.
+
+    Example: age >= "24h"
     """
 
     def evaluate(self, data: Any) -> np.ndarray:
@@ -310,11 +334,11 @@ class Age(Expr):
 @dataclass(frozen=True, eq=False)
 class Lag(Expr):
     """
-    `x` as it was `length` earlier on the bar grid (NaN before the data).
+    A value as it was earlier on the bar grid (NaN before the data).
     """
 
-    x: Expr
-    length: str
+    x: Expr  # - value to shift back in time
+    length: str  # - time to shift back by, e.g. "1m" or "24h" (a whole number of bars)
 
     def evaluate(self, data: Any) -> np.ndarray:
         v = np.asarray(data.value(self.x), dtype=np.float64)
@@ -335,10 +359,10 @@ class Lag(Expr):
 @dataclass(frozen=True, eq=False)
 class AcrossMedian(Expr):
     """
-    Per bar, the median of `x` over the symbols in the universe at that bar that have a value.
+    Per bar, the median of a value over the symbols in the universe at that bar that have one.
     """
 
-    x: Expr
+    x: Expr  # - value whose median is taken across symbols
 
     def evaluate(self, data: Any) -> np.ndarray:
         from jet.across import median_by_bar
@@ -355,8 +379,12 @@ class AcrossMedian(Expr):
 
 @dataclass(frozen=True, eq=False)
 class Every(Expr):
-    x: Expr
-    length: str
+    """
+    A true / false value kept only on the bars whose close ends a whole period (UTC), false on the others.
+    """
+
+    x: Expr  # - condition, checked only on the last bar of each period
+    length: str  # - length of the period, e.g. "1h"
 
     def evaluate(self, data: Any) -> np.ndarray:
         period = int(convert_tf_str_td64(self.length) // np.timedelta64(1, "ns"))
@@ -369,8 +397,12 @@ class Every(Expr):
 
 @dataclass(frozen=True, eq=False)
 class TrueWithin(Expr):
-    x: Expr
-    length: str
+    """
+    True at a bar where a condition was true at that bar or at any bar up to a length of time before.
+    """
+
+    x: Expr  # - condition that makes the result true
+    length: str  # - how long the result stays true after the condition held, e.g. "1h" (a whole number of bars)
 
     def evaluate(self, data: Any) -> np.ndarray:
         flag = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.bool_), (data.n_symbols, data.bars))
@@ -400,18 +432,24 @@ class InUniverse(Expr):
 @dataclass(frozen=True, eq=False)
 class Buckets(Expr):
     """
-    `x` put in buckets by quantiles of its own past values: each day, the `at` quantiles (np.quantile's) of the values
-    of `x` kept on the `over` days before it, a value kept at each bar where `among` holds and `x` is known, once that
-    many days have passed since the first one kept; `values[0]` for a value at or under the first quantile,
-    `values[-1]` at or over the last, the middle one between; `default` before that or where `x` is not known.
+    A value replaced by its bucket among its own past values, with the buckets recomputed each day.
+
+      1. Values are kept on the bars where `among` is true.
+      2. Each day, quantiles at the levels `at` are computed (as np.quantile) from the values kept in the `over` period
+         before that day.
+      3. A value at or below the first quantile gets the first of `values`. A value at or above the last quantile gets
+         the last one. Any other value gets the middle one.
+      4. `default` is used until a full `over` period of values is kept, and where the value is unknown.
+
+    Example: Buckets(TakerImbalance(15), among=entry, over="30d", at=(1/3, 2/3), values=(0.5, 1.0, 1.5))
     """
 
-    x: Expr
-    among: Expr
-    over: str
-    at: tuple[float, ...]
-    values: tuple[float, ...]
-    default: float = 1.0
+    x: Expr  # - value to put in buckets
+    among: Expr  # - condition marking the bars whose values are kept for the quantiles
+    over: str  # - period of kept values used for each day's quantiles, e.g. "30d"
+    at: tuple[float, ...]  # - quantile levels, e.g. (1/3, 2/3)
+    values: tuple[float, ...]  # - bucket values, from the lowest bucket to the highest
+    default: float = 1.0  # - value used before the first quantiles, or where the value is unknown
 
     def evaluate(self, data: Any) -> np.ndarray:
         day = 86_400 * 1_000_000_000
@@ -420,8 +458,8 @@ class Buckets(Expr):
         days = (data.grid + data.decide_at) // day
         over = int(convert_tf_str_td64(self.over) // np.timedelta64(1, "ns")) // day
         out = np.full(v.shape, self.default)
-        # - the kept values in time order (a bar's symbols in their order) and their days; a day's bars and the values of
-        # - the `over` days before it are slices of these
+        # - the kept values in time order (a bar's symbols in their order) and their days. A day's bars, and the values
+        # - of the `over` days before the day, are slices of these arrays.
         k, c = np.nonzero(kept.T)
         if len(k) == 0:
             return out
@@ -443,10 +481,16 @@ class Buckets(Expr):
 
 class Bars:
     """
-    One symbol's bars of `timeframe` from the data's series (MarketData `series`, e.g. daily bars read from storage with
-    more history than the data's own bars), e.g. `Bars("1d", symbol="BTCUSDT")`. Values over them are computed on their
-    own grid and read at each decision as of the last bar finished by then.
+    One symbol's bars of another timeframe, read from the data's series (MarketData.series).
+
+    Values over these bars are computed on their own grid. At each decision they are read as of the last bar finished
+    by then.
+
+    Example: Bars("1d", symbol="BTCUSDT").close
     """
+
+    timeframe: str  # - timeframe of the bars, e.g. "1d"
+    symbol: str  # - symbol whose bars are read
 
     def __init__(self, timeframe: str, symbol: str) -> None:
         self.timeframe = timeframe
@@ -458,14 +502,16 @@ class Bars:
 
     def ret(self, length: str) -> "SeriesExpr":
         """
-        The close over the close `length` earlier, minus 1, counted in bars.
+        The close over the close `length` earlier, minus 1, counted in the series' bars.
         """
         return SeriesRet(self.close, length)
 
 
 class SeriesExpr(Expr):
     """
-    A value over bars of their own grid (`Bars`), read on the data's grid as of the last bar finished at each decision.
+    A value over bars of their own grid (Bars).
+
+    At each decision it is read as of the last bar finished by then.
     """
 
     def series(self) -> Bars:
@@ -489,8 +535,14 @@ class SeriesExpr(Expr):
 
 @dataclass(frozen=True, eq=False)
 class SeriesColumn(SeriesExpr):
-    bars: Bars
-    name: str
+    """
+    A column of a symbol's bars of their own grid.
+
+    Example: Bars("1d", symbol="BTCUSDT").close
+    """
+
+    bars: Bars  # - bars the column is read from
+    name: str  # - name of the column, e.g. "close"
 
     def series(self) -> Bars:
         return self.bars
@@ -505,11 +557,11 @@ class SeriesColumn(SeriesExpr):
 @dataclass(frozen=True, eq=False)
 class SeriesRet(SeriesExpr):
     """
-    `x` over `x` `length` earlier, minus 1, counted in the series' bars.
+    A return on the series' grid: the value over the value a length of time earlier, minus 1.
     """
 
-    x: SeriesExpr
-    length: str
+    x: SeriesExpr  # - value whose return is taken
+    length: str  # - time to look back, a whole number of the series' bars
 
     def series(self) -> Bars:
         return self.x.series()
@@ -530,8 +582,12 @@ class SeriesRet(SeriesExpr):
 
 @dataclass(frozen=True, eq=False)
 class SeriesLag(SeriesExpr):
-    x: SeriesExpr
-    length: str
+    """
+    A value of the series' grid as it was a length of time earlier (NaN before the series).
+    """
+
+    x: SeriesExpr  # - value to shift back in time
+    length: str  # - time to shift back by, a whole number of the series' bars
 
     def series(self) -> Bars:
         return self.x.series()
@@ -553,14 +609,15 @@ class SeriesLag(SeriesExpr):
 @dataclass(frozen=True, eq=False)
 class SeriesQuantile(SeriesExpr):
     """
-    The `q` quantile (np.quantile's, linear) of the known values of `x` over the last `over` of the series' bars,
-    this one included; NaN with fewer than `min_count` of them.
+    A quantile of the known values over a window of the series' bars, the current one included.
+
+    Computed as np.quantile with its linear method.
     """
 
-    x: SeriesExpr
-    q: float
-    over: str
-    min_count: int
+    x: SeriesExpr  # - value whose quantile is taken
+    q: float  # - quantile level, between 0 and 1
+    over: str  # - length of the rolling window, a whole number of the series' bars
+    min_count: int  # - minimum number of known values in the window for a result (NaN with fewer)
 
     def series(self) -> Bars:
         return self.x.series()
@@ -585,15 +642,18 @@ class SeriesQuantile(SeriesExpr):
 
 class PositionValues:
     """
-    The values of the open position a risk block can read: the first fill's price, the average entry price, the
-    quantity, the age and the side (+1 long, -1 short).
+    The values of the open position a risk block can read.
+
+    Example: position.open_price
     """
 
+    # - position values a risk block can read: price of the first fill, average entry price, quantity, age and side (+1
+    # - long, -1 short)
     NAMES = ("open_price", "avg_price", "qty", "age", "side")
 
     def __getattr__(self, name: str) -> PositionValue:
         if name not in self.NAMES:
-            raise AttributeError(f"position has no value {name!r}; it has {', '.join(self.NAMES)}")
+            raise AttributeError(f"position has no value {name!r}. Its values: {', '.join(self.NAMES)}")
         return PositionValue(name)
 
 
@@ -608,8 +668,9 @@ age = Age()
 
 @njit(cache=True)
 def window_cuts(values, lo, hi, at, ok):
-    # - per day i, the `at` quantiles of values[lo[i]:hi[i]] (np.quantile's linear method, computed as numpy computes
-    # - it), NaN where not `ok`; the window is kept sorted, a day's change merged in one pass
+    # - For each day i, the quantiles at levels `at` of values[lo[i]:hi[i]], computed as np.quantile's linear method
+    # - computes them. NaN where `ok` is false.
+    # - The window is kept sorted, and each day's change is merged in one pass.
     n_days = len(lo)
     cuts = np.full((n_days, len(at)), np.nan)
     cap = 1
@@ -661,8 +722,8 @@ def window_cuts(values, lo, hi, at, ok):
 
 @njit(cache=True)
 def put_buckets(v, day_of_bar, cuts, low, mid, high, default, out):
-    # - per bar of a day with cuts: `high` at or over the last, else `low` at or under the first, else `mid`;
-    # - `default` where the value is not known (Buckets' order: the last cut wins when both hold)
+    # - For each bar of a day with cuts: `high` at or over the last cut, else `low` at or under the first, else `mid`.
+    # - `default` where the value is unknown. When both hold, the last cut wins, as in Buckets.
     last = cuts.shape[1] - 1
     for k in range(v.shape[1]):
         c0 = cuts[day_of_bar[k], 0]

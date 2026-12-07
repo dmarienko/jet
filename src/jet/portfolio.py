@@ -8,21 +8,24 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class MaxPositions:
     """
-    At most `n` symbols held at once.
+    A limit on the positions open at once.
+
+    Example: MaxPositions(4)
     """
 
-    n: int
+    n: int  # - maximum number of symbols held at once
 
 
 @dataclass(frozen=True)
 class Fees:
     """
-    Cost per side as a fraction of the traded notional: `maker` for resting orders that fill, `taker` for orders at the
-    close or the market. Added to Funding with `+`.
+    Fee rates per side, as a fraction of the traded notional.
+
+    Example: Fees(maker=0.0002, taker=0.0005) + Funding()
     """
 
-    maker: float
-    taker: float
+    maker: float  # - fee rate of a resting limit order's fill
+    taker: float  # - fee rate of a fill at the quote: market and stop orders, limits crossing the quote when placed
 
     def __add__(self, other: "Funding") -> "Costs":
         return Costs(fees=self) + other
@@ -40,8 +43,12 @@ class Funding:
 
 @dataclass(frozen=True)
 class Costs:
-    fees: Fees = Fees(0.0, 0.0)
-    funding: bool = False
+    """
+    A strategy's costs: Fees, Funding or both added.
+    """
+
+    fees: Fees = Fees(0.0, 0.0)  # - fee rates, none by default
+    funding: bool = False  # - whether funding is paid on open positions
 
     def __add__(self, other: "Fees | Funding | Costs") -> "Costs":
         if isinstance(other, Fees):

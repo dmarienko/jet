@@ -1,7 +1,11 @@
 """
-load(...) reads what it is told: the bars of the timeframe for the symbols, their volumes when asked, other bars from the
-history asked; tables kept in a folder are read back instead of the storage.
+load(...) reads what it is told.
+
+load(...) reads the bars of the timeframe for the symbols, their volumes when asked, and other bars with the history
+asked. Tables kept in a folder are read back instead of the storage.
 """
+
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -14,7 +18,9 @@ from jet import Bars, load
 
 class RefusingStorage:
     """
-    A storage every read of which fails: a load that only reads kept tables does not touch it.
+    A storage that fails on every read.
+
+    A load that only reads kept tables never touches the storage.
     """
 
     def __getitem__(self, key):
@@ -23,8 +29,11 @@ class RefusingStorage:
 
 class RecordingStorage:
     """
-    A storage that records the (symbols, start, stop) of each read it passes on.
+    A storage that passes reads on and records the symbols, start and stop of each.
     """
+
+    inner: Any  # - storage the reads are forwarded to
+    reads: list[tuple]  # - symbols, start and stop of each read, in order
 
     def __init__(self, inner) -> None:
         self.inner = inner
@@ -42,7 +51,8 @@ class RecordingStorage:
 
 
 class TestLoad:
-    panel = Panel(hours=6)
+    panel = Panel(hours=6)  # - 1-minute bars held by the storage
+    # - period to load (stop is exclusive)
     start, stop = "2024-03-01 01:00", "2024-03-01 05:00"
 
     def frames(self) -> dict[str, pd.DataFrame]:
@@ -109,7 +119,9 @@ class TestLoad:
 
 class FundamentalStorage:
     """
-    A store of market caps as Qubx's fundamental tables come: a row per metric at each time and asset.
+    A store of market caps, as Qubx's fundamental tables come.
+
+    There is a row per metric at each time and asset.
     """
 
     class Reader:

@@ -1,7 +1,9 @@
 """
-Market against Qubx: signals at set minutes, sized by fixed risk, with a stop and a take per side resting at the venue
-(Qubx's FixedRiskSizer and AtrRiskTracker per side, controlled on the broker side). The volatility the stops are
-measured in is a fixed number per symbol.
+Market against Qubx.
+
+Signals come at set minutes and are sized by fixed risk. Each side has a stop and a take resting at the venue (Qubx's
+FixedRiskSizer and AtrRiskTracker per side, controlled on the broker side). Stops and takes are measured in a fixed
+volatility per symbol.
 """
 
 import numpy as np
@@ -23,6 +25,8 @@ class FixedVolatility(AtrRiskTracker):
     AtrRiskTracker with a fixed volatility per symbol in place of the ATR.
     """
 
+    volatility: dict[str, float]  # - fixed volatility per symbol (in price), used instead of the ATR
+
     def __init__(self, volatility: dict[str, float], **kwargs) -> None:
         self.volatility = volatility
         super().__init__(atr_timeframe="1Min", atr_period=1, **kwargs)
@@ -34,14 +38,16 @@ class FixedVolatility(AtrRiskTracker):
 
 class PlannedSignals(IStrategy):
     """
-    Emits the planned signal of each symbol at each decision time (a bar's last second), 1m bars.
+    Emits the planned signal of each symbol at each decision, on 1m bars.
+
+    A decision is at a bar's last second.
     """
 
-    plan: dict = {}
-    volatility: dict = {}
-    risk_pct: float = 4.0
-    stops: tuple = (3.0, 2.0)
-    takes: tuple = (5.0, 4.0)
+    plan: dict = {}  # - signal side (+1 long, -1 short) by decision time (ns) and symbol
+    volatility: dict = {}  # - volatility per symbol (in price), the unit of the stop and take distances
+    risk_pct: float = 4.0  # - percent of equity risked at the stop
+    stops: tuple = (3.0, 2.0)  # - stop distance in volatilities, for longs and shorts
+    takes: tuple = (5.0, 4.0)  # - take distance in volatilities, for longs and shorts
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         initializer.set_base_subscription(DataType.OHLC["1Min"])
@@ -60,8 +66,8 @@ class PlannedSignals(IStrategy):
 
 
 class TestMarket:
-    panel = Panel()
-    volatility = {"BTCUSDT": 90.0, "ETHUSDT": 7.0}
+    panel = Panel()  # - bars shared by the Jet and Qubx runs
+    volatility = {"BTCUSDT": 90.0, "ETHUSDT": 7.0}  # - volatility per symbol (in price) for stops and takes
     # - (hour, minute, symbol, side): longs and shorts, a reversal, a repeated side
     plan = (
         (2, 10, "BTCUSDT", 1), (2, 10, "ETHUSDT", -1), (4, 0, "BTCUSDT", -1), (5, 30, "ETHUSDT", -1),
@@ -71,7 +77,7 @@ class TestMarket:
 
     def decisions(self) -> dict[tuple[int, str], int]:
         """
-        Decision time (the last second of the bar, ns) and symbol to side.
+        Side per decision time (ns, the bar's last second) and symbol.
         """
         day = pd.Timestamp(self.panel.start)
         return {(int((day + pd.Timedelta(hours=h, minutes=m, seconds=59)).value), s): x for h, m, s, x in self.plan}
@@ -111,14 +117,20 @@ class TestMarket:
 
 class PlannedWithExits(PlannedSignals):
     """
-    PlannedSignals with exits the strategy makes at its decisions, before its signals: on a planned exit of a symbol,
-    new positions of the exit's sides are kept off for `block` (ns) and a position of those sides is traded out at the
-    market; a position of a side in `hold` is traded out once that old (ns, counted from the bar of its opening deal).
+    PlannedSignals with exits made by the strategy itself.
+
+    At each decision, before the signals:
+
+      1. A planned exit of a symbol blocks new positions on the exit's sides for `block` ns.
+      2. A position on those sides is closed at the market.
+      3. A position held for its side's time in `hold`, counted from the bar of its opening fill, is closed at the
+         market.
     """
 
-    hold: dict = {}
-    exits: dict = {}
-    block: int = 0
+    hold: dict = {}  # - maximum holding time in ns by side (0 long, 1 short), from the bar of the opening fill
+    exits: dict = {}  # - planned exits by decision time (ns) and symbol, with the sides (long, short) each one closes
+    block: int = 0  # - time in ns after an exit during which no new positions open on the exit's sides
+    _blocked: dict  # - time (ns) until which new positions are blocked, by symbol and side
 
     def on_start(self, ctx: IStrategyContext) -> None:
         self._blocked = {}
@@ -148,23 +160,25 @@ class PlannedWithExits(PlannedSignals):
 
 class TestMarketExits:
     """
-    Market with a TimeExit per side (3h for longs, 2h for shorts), an Exit for both sides and one for longs only, each
-    keeping new positions off for 1h, beside the stops and takes. At this capital a size read before the exits of
-    its decision differs from one read after them.
+    Market with TimeExit and Exit blocks against a Qubx strategy that exits the same way.
+
+    There is a TimeExit per side (3h for longs, 2h for shorts), an Exit for both sides and an Exit for longs only.
+    Each Exit blocks new positions for 1h. Stops and takes run alongside. At this capital, a size computed before the
+    exits of a decision differs from one computed after them.
     """
 
-    panel = Panel(capital=100_000.0)
-    volatility = {"BTCUSDT": 150.0, "ETHUSDT": 10.0}
-    hour = 3_600_000_000_000
-    # - (hour, minute, symbol, side); BTC's long of 2:10 is 3h old at 5:10, where a new long comes
+    panel = Panel(capital=100_000.0)  # - bars shared by the Jet and Qubx runs
+    volatility = {"BTCUSDT": 150.0, "ETHUSDT": 10.0}  # - volatility per symbol (in price) for stops and takes
+    hour = 3_600_000_000_000  # - one hour in ns
+    # - (hour, minute, symbol, side). BTC's long of 2:10 is 3h old at 5:10, where a new long comes.
     plan = (
         (2, 10, "BTCUSDT", 1), (2, 10, "ETHUSDT", -1), (5, 10, "BTCUSDT", 1), (6, 0, "ETHUSDT", -1),
         (9, 0, "ETHUSDT", 1), (9, 30, "ETHUSDT", -1), (10, 30, "ETHUSDT", 1), (12, 0, "BTCUSDT", -1),
         (13, 0, "BTCUSDT", 1), (13, 20, "BTCUSDT", -1), (16, 0, "BTCUSDT", 1), (16, 0, "ETHUSDT", 1),
         (20, 0, "ETHUSDT", -1), (25, 0, "BTCUSDT", -1), (28, 0, "ETHUSDT", 1),
     )  # fmt: skip
-    # - (hour, minute, symbol, sides): ETH's long closed at 9:15 and its short of 9:30 kept off; BTC's short of 12:00
-    # - not closed by an exit for longs, its long of 13:00 kept off and its short of 13:20 taken
+    # - (hour, minute, symbol, sides). ETH's long is closed at 9:15 and its short of 9:30 is blocked. BTC's short of
+    # - 12:00 is not closed by the longs-only exit, its long of 13:00 is blocked and its short of 13:20 goes through.
     exits = ((9, 15, "ETHUSDT", (1, 1)), (12, 30, "BTCUSDT", (1, 0)), (17, 0, "ETHUSDT", (1, 1)))
 
     def at(self, h: int, m: int) -> int:
@@ -208,9 +222,12 @@ class TestMarketExits:
 
 class TestMarketRefuses:
     """
-    Risk blocks Market does not run raise an error naming them, rather than being left out of the run.
+    Risk blocks that Market does not run raise an error naming them.
+
+    They are not silently left out of the run.
     """
 
+    # - a short panel, since every run here fails before trading
     panel = Panel(hours=4, run_from="2024-03-01 01:00")
 
     def run(self, risk) -> None:
@@ -235,13 +252,15 @@ class TestMarketRefuses:
 
 class PlannedInverseVolatility(PlannedSignals):
     """
-    PlannedSignals sized by Qubx's InverseVolatilitySizer on the 1m bars (atr over `period`, divided by the universe's
-    size), with a `warmup` of history; with the stops and takes per side, or none (`stops` empty).
+    PlannedSignals sized by Qubx's InverseVolatilitySizer on the 1m bars.
+
+    The sizer uses an ATR over `period` bars and divides by the universe's size. Bars are loaded for `warmup` before the
+    start. Stops and takes run per side, or not at all when `stops` is empty.
     """
 
-    target_risk: float = 0.2
-    period: int = 30
-    warmup: str = "90Min"
+    target_risk: float = 0.2  # - target annualized volatility of each position, as a fraction
+    period: int = 30  # - ATR period in 1-minute bars
+    warmup: str = "90Min"  # - history loaded before each symbol's first decision
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         super().on_init(initializer)
@@ -259,12 +278,14 @@ class PlannedInverseVolatility(PlannedSignals):
 
 class TestMarketInverseVolatility:
     """
-    Market with an InverseVolatility target against Qubx's InverseVolatilitySizer, with BySide stops and takes and with
-    no risk blocks. The warmup holds two periods of bars, so Qubx's sizer does not read more history from storage.
+    Market with an InverseVolatility target against Qubx's InverseVolatilitySizer.
+
+    The test runs once with BySide stops and takes, and once with no risk blocks. The warmup covers two ATR periods, so
+    Qubx's sizer reads no extra history from storage.
     """
 
-    panel = Panel(warmup="90min")
-    plan = TestMarket.plan
+    panel = Panel(warmup="90min")  # - bars shared by both runs, with 90 minutes of warmup (two ATR periods)
+    plan = TestMarket.plan  # - planned signals, the same as TestMarket's
 
     def decisions(self) -> dict[tuple[int, str], int]:
         return TestMarket.decisions(self)

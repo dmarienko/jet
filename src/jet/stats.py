@@ -8,12 +8,18 @@ import pandas as pd
 
 class CurveStats:
     """
-    `curve`: cumulative P&L (fraction of a fixed equity of 1) at daily closes, starting at 0.
+    Figures of a daily P&L curve on a fixed equity.
 
-    Sharpe from daily log returns of 1 + P&L x sqrt(365); max drawdown in points of the fixed equity (highest close so
-    far minus the close); CAGR over the window. With `mid`, the same Sharpe and drawdown inside each half: the first
-    half's curve ends at the mid close, the second starts from it.
+      1. Sharpe: mean over standard deviation of the daily log returns of 1 + P&L, times sqrt(365).
+      2. Max drawdown: largest fall from the highest close so far, in points of the fixed equity.
+      3. CAGR over the whole window.
+
+    With `mid`, Sharpe and drawdown are also given for each half. The first half's curve ends at the mid close, and the
+    second half's curve starts from it.
     """
+
+    curve: pd.Series  # - cumulative P&L at daily closes, as a fraction of a fixed equity of 1, starting at 0
+    mid: pd.Timestamp | None  # - date splitting the curve into two halves for per-half figures (None: no split)
 
     def __init__(self, curve: pd.Series, mid: str | None = None) -> None:
         self.curve = curve

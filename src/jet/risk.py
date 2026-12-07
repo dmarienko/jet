@@ -1,9 +1,11 @@
 """
 Risk blocks: exits on an open position, added together with `+`.
 
-All blocks are active together; each acts at most once per position. Within one bar the engine first fills the
-tactic's orders (first bid, adds), then applies the blocks that close part of the position, then the blocks that close
-all of it, each group in the order the blocks were written; the first block of that group to trigger acts.
+All blocks are active together, and each acts at most once per position. Within one bar the engine:
+
+  1. Fills the tactic's orders (first bid, adds).
+  2. Applies the blocks that close part of the position, in the order written. The first to trigger acts.
+  3. Applies the blocks that close the whole position, in the order written. The first to trigger acts.
 """
 
 from dataclasses import dataclass
@@ -14,10 +16,10 @@ from jet.expressions import Expr
 
 class RiskBlock:
     """
-    Base of the risk blocks. `part` is the fraction of the position a block closes (1.0 = all of it).
+    Base of the risk blocks.
     """
 
-    part: float
+    part: float  # - fraction of the position to close (1.0 for the whole position)
 
     def __add__(self, other: "RiskBlock | Risk") -> "Risk":
         return Risk((self,)) + other
@@ -33,16 +35,20 @@ class RiskBlock:
 @dataclass(frozen=True, eq=False)
 class Take(RiskBlock):
     """
-    A resting order at `price`, filled as maker when the bar's high reaches it (a long's take-profit). It does not fill
-    on a bar where the position's first buy or an add filled, since the bar's high may have come before that fill.
+    A resting order at `price`, filled as maker when the bar's high reaches the price (a long's take-profit).
 
-    `price` is an expression over position values, e.g. `position.avg_price * 1.0056`, or a list of them: one price per
-    number of adds filled (the first with none filled), the last also for more adds, e.g.
-    `[position.avg_price * (1 + x) for x in (0.0056, 0.00567, 0.0058)]`.
+    The take does not fill on a bar where the position's first buy or an add filled, since the bar's high may have come
+    before that fill.
+
+    Examples:
+        Take(price=position.avg_price * 1.0056)
+        Take(price=[position.avg_price * (1 + x) for x in (0.0056, 0.00567, 0.0058)])
     """
 
+    # - take price, an expression over position values, or a list of them by number of adds filled (the last also used
+    # - for more adds)
     price: Any
-    part: float = 1.0
+    part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
         if isinstance(self.price, (list, tuple)):
@@ -55,7 +61,7 @@ class Take(RiskBlock):
 
     def prices(self) -> tuple[Expr, ...]:
         """
-        The prices by number of adds filled (one price when it does not depend on them).
+        The prices by number of adds filled (one price when the take does not depend on them).
         """
         return self.price if isinstance(self.price, tuple) else (self.price,)
 
@@ -63,12 +69,15 @@ class Take(RiskBlock):
 @dataclass(frozen=True, eq=False)
 class Stop(RiskBlock):
     """
-    A stop order at `price` (filled at its own price once the quote reaches it), written over a position value, e.g.
-    `position.open_price - 4.0 * atr`; placed once the position reaches its target.
+    A stop order, filled at its own price once the quote reaches the price.
+
+    The stop is placed once the position reaches its target.
+
+    Example: Stop(price=position.open_price - 4.0 * atr)
     """
 
-    price: Any
-    part: float = 1.0
+    price: Any  # - stop price, an expression over a position value
+    part: float = 1.0  # - fraction of the position to close (1.0 for the whole position)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "price", Expr.wrap(self.price))
@@ -78,12 +87,16 @@ class Stop(RiskBlock):
 @dataclass(frozen=True, eq=False)
 class BySide(RiskBlock):
     """
-    Risk blocks for each side of the position: `long` for a long one, `short` for a short one. A missing side has none.
+    Risk blocks for each side of the position.
+
+    A missing side has no blocks.
+
+    Example: BySide(long=Stop(price=position.open_price - 3.0 * atr), short=Stop(price=position.open_price + 2.0 * atr))
     """
 
-    long: Any = None
-    short: Any = None
-    part: float = 1.0
+    long: Any = None  # - risk blocks for long positions, or None for none
+    short: Any = None  # - risk blocks for short positions, or None for none
+    part: float = 1.0  # - not used: each block inside has its own part
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "long", Risk.of(self.long))
@@ -96,11 +109,15 @@ class BySide(RiskBlock):
 @dataclass(frozen=True, eq=False)
 class TimeExit(RiskBlock):
     """
-    Sells at the close (taker) once the position is `after` old (age counted in bars from the first fill).
+    Sells at the close (taker) once the position reaches an age.
+
+    The age is counted in bars from the first fill.
+
+    Example: TimeExit("5d")
     """
 
-    after: str
-    part: float = 1.0
+    after: str  # - age at which the position is sold, e.g. "5d"
+    part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
         self.check_part()
@@ -112,17 +129,16 @@ class TimeExit(RiskBlock):
 @dataclass(frozen=True, eq=False)
 class Exit(RiskBlock):
     """
-    Sells at the close (taker) on a bar where `when` is true.
+    Sells at the close (taker) on a bar where a condition is true.
 
-    - `every`: `when` is read only on bars whose close ends such a period (e.g. "1h": the last bar of each hour).
-    - `block_entry`: no new position on the symbol while `when` (as read with `every`) was true at that bar or any bar
-      within that duration before it.
+    Example: Exit(when=rel_24h <= -0.15, every="1h", block_entry="24h")
     """
 
-    when: Any
-    every: str | None = None
+    when: Any  # - condition on which the position is sold
+    every: str | None = None  # - period at whose end the condition is checked, e.g. "1h" (None for every bar)
+    # - time after the condition held during which no new position is opened on the symbol (None for no wait)
     block_entry: str | None = None
-    part: float = 1.0
+    part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "when", Expr.wrap(self.when))
@@ -132,10 +148,10 @@ class Exit(RiskBlock):
 @dataclass(frozen=True)
 class Risk:
     """
-    The risk blocks of a strategy, in the order written.
+    The risk blocks of a strategy.
     """
 
-    blocks: tuple[RiskBlock, ...] = ()
+    blocks: tuple[RiskBlock, ...] = ()  # - risk blocks, in the order written
 
     def __add__(self, other: "RiskBlock | Risk") -> "Risk":
         more = other.blocks if isinstance(other, Risk) else (other,)

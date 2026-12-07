@@ -1,5 +1,5 @@
 """
-A Jet run as a Qubx TradingSessionResult, so Qubx's metrics, tearsheets and reports read it.
+A Jet run as a Qubx TradingSessionResult, so Qubx's metrics, tearsheets and reports can read it.
 """
 
 from dataclasses import dataclass
@@ -16,28 +16,34 @@ from jet.result import Result
 @dataclass(frozen=True)
 class QubxSession:
     """
-    - `name`; `exchange`, `market`: the symbols' venue, as Qubx's lookup names it; `base_currency`.
-    - `freq`: the interval of the portfolio log (Qubx's portfolio_log_freq, "5Min" by default in simulate).
+    Converts a Jet run into a Qubx TradingSessionResult, so Qubx's metrics and reports can read the run.
 
     The portfolio log has Qubx's columns per symbol ("<exchange>:<symbol>_PnL", _Pos, _Price, _Value, _Commissions,
-    _Funding and the episode columns), one row per interval, as the state before the interval starts: P&L is realized
-    (the engine's booking of the fills, funding included) plus unrealized at the symbol's mark (its last quote or fill
-    price), Value the position at the mark, Price the average entry; P&L and commissions per interval, as Qubx's
-    split_cumulative_pnl gives them. A Qubx run logs the state after the first update of the interval, which can move
-    one symbol's mark by that update.
+    _Funding and the episode columns), one row per `freq` interval:
+
+      1. Each row is the state before its interval starts.
+      2. P&L is the realized P&L (the engine's booking of the fills, funding included) plus the unrealized P&L at the
+         symbol's mark. The mark is the symbol's last quote or fill price.
+      3. Value is the position at the mark. Price is the average entry price.
+      4. P&L and commissions are per interval, as Qubx's split_cumulative_pnl gives them.
+
+    A Qubx run logs the state after the first update of the interval, which can move one symbol's mark by that update.
+
+    Example: result.to_qubx(name="ma_cross").tearsheet()
     """
 
-    name: str = "jet"
-    exchange: str = "BINANCE.UM"
-    market: str = "SWAP"
-    base_currency: str = "USDT"
-    freq: str = "5Min"
+    name: str = "jet"  # - session name shown in Qubx reports
+    exchange: str = "BINANCE.UM"  # - exchange as named in Qubx's lookup
+    market: str = "SWAP"  # - market type, e.g. "SWAP"
+    base_currency: str = "USDT"  # - currency of capital and P&L
+    freq: str = "5Min"  # - interval of the portfolio log (Qubx's simulate uses "5Min")
 
+    # - portfolio log columns per symbol, in Qubx's order
     FIELDS = ("PnL", "Pos", "Price", "Value", "Commissions", "realized_pnl_at_open_quoted", "commissions_at_open_quoted", "funding_at_open_quoted", "Funding")  # fmt: skip
 
     def of(self, result: Result, stop: str | None = None) -> "object":
         """
-        The run as a TradingSessionResult; `stop` ends the portfolio log (the data's end by default).
+        The run as a TradingSessionResult. `stop` ends the portfolio log, by default at the data's end.
         """
         from qubx.core.lookups import lookup
         from qubx.core.metrics import TradingSessionResult
@@ -110,11 +116,13 @@ class QubxSession:
 
 @njit(cache=True)
 def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_update, samples, rows, episodes):
-    # - per sample and symbol, the state before the sample: the fills (kinds 0: qty, price, fee, taker in `values`)
-    # - booked by the engine's own `book` on `ex`, the funding payments (kinds 1: amount) added to realized P&L; the
-    # - mark the symbol's last bar close (updated `last_update` after the bar's open) or its last fill price, whichever
-    # - came later. rows: cumulative P&L, Pos, Price, Value, cumulative commissions, the three at the episode's open,
-    # - cumulative funding; episodes: the episode's start (ns), the smallest int64 (NaT) for none.
+    # - Per sample and symbol, the state before the sample:
+    # -   1. The fills (kinds 0: qty, price, fee, taker in `values`) are booked by the engine's own `book` on `ex`.
+    # -   2. The funding payments (kinds 1: amount) are added to the realized P&L.
+    # -   3. The mark is the symbol's last bar close (updated `last_update` after the bar's open) or its last fill price,
+    # -      whichever came later.
+    # - rows holds cumulative P&L, Pos, Price, Value, cumulative commissions, the three at the episode's open, and
+    # - cumulative funding. episodes holds the episode's start (ns), or the smallest int64 (NaT) for none.
     n = close.shape[0]
     none = np.iinfo(np.int64).min
     realized = np.zeros(n)

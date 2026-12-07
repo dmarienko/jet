@@ -1,6 +1,10 @@
 """
-Top's lists rebuilt each day, week or month: only RebuildTimes' spellings are taken; a list holds from its rebuild until
-the next one, the data's first bars holding the list of the period they fall in; load reads the symbols of those lists.
+Top's lists rebuilt each day, week or month.
+
+  1. Only RebuildTimes' spellings are accepted.
+  2. A list holds from its rebuild until the next one.
+  3. The data's first bars hold the list of the period they fall in.
+  4. load(...) reads the symbols of those lists.
 """
 
 import numpy as np
@@ -9,15 +13,18 @@ import pytest
 from qubx.data.storages.handy import HandyStorage
 
 from jet import MarketCap, Top, load
+from jet.universe import RebuildTimes
 
 
 class Market:
     """
-    Market caps of six symbols whose ranks change from day to day, the daily bars of their perpetuals and their 1h bars.
+    Market caps, daily bars and 1h bars of six symbols.
+
+    The ranks by market cap change from day to day.
     """
 
-    assets = ("BTC", "ETH", "SOL", "XRP", "DOGE", "ADA")
-    days = pd.date_range("2023-10-01", "2024-03-31", freq="1D")
+    assets = ("BTC", "ETH", "SOL", "XRP", "DOGE", "ADA")  # - assets to rank, each traded as the perpetual <asset>USDT
+    days = pd.date_range("2023-10-01", "2024-03-31", freq="1D")  # - days covered by the caps and daily bars
 
     def caps(self) -> pd.DataFrame:
         rng = np.random.default_rng(7)
@@ -41,8 +48,10 @@ class Market:
 
 class AuxStorage:
     """
-    The caps and the daily bars as Qubx's fundamental and ohlc(1d) reads give them.
+    The caps and daily bars, as Qubx's fundamental and ohlc(1d) reads return them.
     """
+
+    market: Market  # - market whose caps and daily bars are served
 
     def __init__(self, market: Market) -> None:
         self.market = market
@@ -68,25 +77,48 @@ class Data:
     What Top.evaluate reads of a MarketData.
     """
 
+    aux: dict  # - caps and daily bars tables, as load(...) returns them
+    symbols: list[str]  # - symbols in row order
+    grid: np.ndarray  # - bar open times in ns
+    bar_ns: int  # - bar length in ns
+    n_symbols: int  # - number of symbols
+    bars: int  # - number of bars
+
     def __init__(self, aux: dict, symbols: list[str], grid: np.ndarray, bar_ns: int) -> None:
         self.aux, self.symbols, self.grid, self.bar_ns = aux, symbols, grid, bar_ns
         self.n_symbols, self.bars = len(symbols), len(grid)
 
 
 class TestRebuilds:
-    market = Market()
+    market = Market()  # - caps, daily bars and hourly bars used by the tests
 
     def top(self, every: str) -> Top:
         return Top(3, by=MarketCap(stamps=7), every=every)
 
-    @pytest.mark.parametrize("every", ["1d at 00:00:30", "1w on SUN at 00:00", "1w on WED at 12:30:00", "1mo at 00:00:30"])  # fmt: skip
+    @pytest.mark.parametrize("every", ["1d at 00:00:30", "2d at 06:00", "1w on SUN at 00:00", "2w on wed at 12:30:00", "1mo at 00:00:30", "3mo at 00:00"])  # fmt: skip
     def test_spellings_taken(self, every: str) -> None:
         self.top(every)
 
-    @pytest.mark.parametrize("every", ["1M at 00:00:30", "1M@00:00", "SUN @ 00:00", "1mo", "1w at 00:00", "2w on SUN at 00:00", "1w on sun at 00:00", "1d at 24:00"])  # fmt: skip
+    @pytest.mark.parametrize("every", ["1M at 00:00:30", "1M@00:00", "SUN @ 00:00", "1mo", "1w at 00:00", "0d at 00:00", "1d on SUN at 00:00", "1d at 24:00", "d at 00:00"])  # fmt: skip
     def test_other_spellings_raise(self, every: str) -> None:
-        with pytest.raises(ValueError, match="1mo at HH:MM:SS"):
+        with pytest.raises(ValueError, match="<n>mo at HH:MM"):
             self.top(every)
+
+    @pytest.mark.parametrize(
+        "every, first, last, want",
+        [
+            ("2d at 00:00", "2024-01-03 12:00", "2024-01-08", ["2024-01-02", "2024-01-04", "2024-01-06", "2024-01-08"]),
+            ("2w on MON at 06:00", "2024-01-03", "2024-02-06", ["2023-12-25 06:00", "2024-01-08 06:00", "2024-01-22 06:00", "2024-02-05 06:00"]),
+            ("3mo at 00:00:30", "2024-02-15", "2024-12-31", ["2024-01-01 00:00:30", "2024-04-01 00:00:30", "2024-07-01 00:00:30", "2024-10-01 00:00:30"]),
+            ("1q at 00:00:30", "2024-02-15", "2024-12-31", ["2024-01-01 00:00:30", "2024-04-01 00:00:30", "2024-07-01 00:00:30", "2024-10-01 00:00:30"]),
+            ("2q at 00:00", "2024-05-15", "2025-08-01", ["2024-01-01", "2024-07-01", "2025-01-01", "2025-07-01"]),
+            ("1y at 00:00", "2024-05-15", "2026-02-01", ["2024-01-01", "2025-01-01", "2026-01-01"]),
+        ],
+    )  # fmt: skip
+    def test_counts_above_one(self, every: str, first: str, last: str, want: list[str]) -> None:
+        # - periods counted from 1970-01-01: every other day from it, every other Monday from 1970-01-05, quarters
+        got = RebuildTimes.of(every).times(pd.Timestamp(first).value, pd.Timestamp(last).value)
+        assert got == [pd.Timestamp(w) for w in want]
 
     @pytest.mark.parametrize("every, weekly", [("1w on SUN at 00:00:30", True), ("1mo at 00:00:30", False)])
     def test_a_list_holds_until_the_next_rebuild(self, every: str, weekly: bool) -> None:

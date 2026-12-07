@@ -1,6 +1,6 @@
 """
-What a strategy's expressions are evaluated on: the market data and, for values a Qubx strategy reads at its decisions,
-when each symbol is in the universe and when the decisions are.
+What a strategy's expressions are evaluated on. That is the market data and, for the values a Qubx strategy reads at
+its decisions, when each symbol is in the universe and when the decisions are.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -18,18 +18,36 @@ from jet.qx import SeriesReplay
 
 class Evaluation:
     """
-    - `data`; `universe` (symbols x bars, bool): the symbols in the universe at each bar; `first`: the first bar run;
-      `start_symbols`: the symbols in it before its first change, which applies at the first record.
-    - `offsets`: ns after a bar's open of its four updates; `universe_at`: ns into a bar a change of the universe
-      applies; `warmup`: the history a joining symbol's series starts with; `decide_at`: ns after a bar's open of its
-      decision.
-    - `indicators`: the indicator expressions (QubxIndicator, Qubx and its outputs); the QubxIndicators are computed
-      together, each Qubx with all its outputs asked.
+    Evaluates a strategy's expressions on market data and keeps the values its runs and variants share.
 
-    A symbol's series exists while it is in the universe: from its join (the start for a start symbol, the first record for
-    one joining at the boot, else `universe_at` into the bar) with the bars from `warmup` before its first live update,
-    up to its leaving.
+    A symbol's series exists while the symbol is in the universe:
+
+      1. The series starts at the join: the run's start for a start symbol, the run's first update for a symbol joining
+         at the boot, otherwise `universe_at` into the bar.
+      2. The series begins with the bars from `warmup` before the symbol's first live update.
+      3. The series ends when the symbol leaves.
+
+    QubxIndicators are computed in one pass. A Qubx indicator is computed once, with all the outputs the strategies
+    read.
     """
+
+    data: MarketData  # - market data the expressions are evaluated on
+    universe: np.ndarray  # - (symbols, bars) mask, True while a symbol is in the universe
+    first: int  # - index of the first bar run
+    start_symbols: tuple[int, ...]  # - indices of the symbols in the universe at the start
+    offsets: np.ndarray  # - times of a bar's four updates, ns from its open
+    universe_at: int  # - time a universe change applies, ns from the bar's open
+    warmup: int  # - history a joining symbol's series starts with (ns)
+    decide_at: int  # - time of a bar's decision, ns from its open
+    indicators: tuple[Expr, ...]  # - indicator expressions the strategies read (QubxIndicator, Qubx, QubxOutput)
+    _columns: dict[str, np.ndarray]  # - forward-filled data columns, by name
+    _values: dict[int, np.ndarray]  # - (symbols, bars) values of each QubxIndicator, by expression id
+    # - values of each Qubx indicator by id: the indicator and its outputs by (name, index), None naming the main output
+    _qubx: dict[int, tuple[Qubx, dict[tuple[str | None, int], np.ndarray]]]
+    # - kept expression values by id, stored with the expression so the id is not reused
+    _kept: dict[int, tuple[Expr, Any]]
+    # - (symbols, bars) history of each series at each decision in ns, NaN elsewhere (None until computed)
+    _age: np.ndarray | None
 
     def __init__(
         self,
@@ -52,13 +70,11 @@ class Evaluation:
         self.warmup = warmup
         self.decide_at = decide_at
         self.indicators = indicators
-        self._columns: dict[str, np.ndarray] = {}
-        self._values: dict[int, np.ndarray] = {}
-        # - id of a Qubx -> (the Qubx, its values by output name, None for the main one)
-        self._qubx: dict[int, tuple[Qubx, dict[tuple[str | None, int], np.ndarray]]] = {}
-        # - id -> (expression, value): the expression is held so its id is not reused
-        self._kept: dict[int, tuple[Expr, Any]] = {}
-        self._age: np.ndarray | None = None
+        self._columns = {}
+        self._values = {}
+        self._qubx = {}
+        self._kept = {}
+        self._age = None
 
     @property
     def bars(self) -> int:
@@ -103,8 +119,8 @@ class Evaluation:
 
     def as_of(self, bars, values: np.ndarray) -> np.ndarray:
         """
-        A value per bar of `bars`' grid read at each decision of the data's grid: the last bar finished by then (its
-        open plus its length at or before the decision); NaN before the first.
+        Reads a value per bar of `bars`' grid at each decision of the data's grid. The value read is that of the last
+        bar finished by then, whose open plus length is at or before the decision. NaN before the first such bar.
         """
         from qubx.utils.time import convert_tf_str_td64
 
@@ -119,7 +135,8 @@ class Evaluation:
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
         """
-        An expression's value; kept for later reads when it is one of KEPT or `keep` (a strategy's slots).
+        Value of an expression. The value is kept for later reads when the expression is one of KEPT or `keep` is True
+        (a strategy's slots).
         """
         hit = self._kept.get(id(expr))
         if hit is not None:
@@ -131,7 +148,8 @@ class Evaluation:
 
     def need(self, indicators: tuple[Expr, ...]) -> None:
         """
-        Adds indicators to compute (those of another strategy on the same universe); the ones computed stay.
+        Adds indicators to compute, such as those of another strategy on the same universe. Indicators already computed
+        are kept.
         """
         known = {id(x) for x in self.indicators}
         self.indicators = self.indicators + tuple(x for x in indicators if id(x) not in known)
@@ -142,8 +160,8 @@ class Evaluation:
 
     def qubx(self, node: Qubx, name: str | None, index: int) -> np.ndarray:
         """
-        A Qubx indicator's output `name` (None: its main one) at `index` (0: the last value) at each decision, NaN
-        elsewhere; computed with the other outputs of it the strategies ask for.
+        Output `name` (None: the main output) at `index` (0: the last value) of a Qubx indicator at each decision, NaN
+        elsewhere. Computed together with the indicator's other outputs the strategies read.
         """
         held = self._qubx.get(id(node))
         if held is None or (name, index) not in held[1]:
@@ -157,7 +175,7 @@ class Evaluation:
 
     def spans(self, c: int) -> list[tuple[int, int, int]]:
         """
-        The symbol's spans in the universe: (joined, first bar of its history, left), ns.
+        Spans of the symbol in the universe, as (joined, first bar of its history, left) in ns.
         """
         grid, off = self.data.grid, self.offsets
         inside = np.concatenate([[False], self.universe[c, self.first :], [False]])
@@ -178,8 +196,8 @@ class Evaluation:
 
     def _replay(self) -> None:
         """
-        The indicators not computed yet, per symbol over its spans (jet.qx.SeriesReplay), those read from prices and those
-        read from volumes apart; the series' age with the first time.
+        Computes the indicators not computed yet, per symbol over its spans (jet.qx.SeriesReplay). Indicators read from
+        prices and those read from volumes are computed apart. The series' age is computed with the first group.
         """
         todo = [x for x in self.indicators if isinstance(x, QubxIndicator) and id(x) not in self._values]
         if self._age is not None and not todo:
@@ -225,8 +243,8 @@ class Evaluation:
 
     def _replay_qubx(self, node: Qubx, names: list[tuple[str | None, int]]) -> dict[tuple[str | None, int], np.ndarray]:
         """
-        The outputs `names` of a Qubx indicator per symbol over its spans (jet.qx.SeriesReplay.qubx_span), symbol by
-        symbol: Qubx's code holds Python's lock.
+        Outputs `names` of a Qubx indicator per symbol over its spans (jet.qx.SeriesReplay.qubx_span). Symbols are done
+        one by one, since Qubx's code holds Python's lock.
         """
         data = self.data
         replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, tuple(int(o) for o in self.offsets), self.decide_at)  # fmt: skip

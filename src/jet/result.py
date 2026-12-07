@@ -1,5 +1,5 @@
 """
-A run's results: its fills and its equity bar by bar.
+Results of a run: fills and equity bar by bar.
 """
 
 import numpy as np
@@ -13,14 +13,24 @@ from jet.stats import CurveStats
 
 class Result:
     """
-    - `fills`: one row per fill: time, symbol, signed quantity, price, fee, taker (bool), `tag` (the tactic's name for
-      the order: a Ladder's first, add, take, sell; Market's entry, stop, take) and its `level`.
-    - `equity`: per bar, cash plus the open positions at their marks, after the bar's decision; `pnl`: equity over
-      the starting capital, minus 1.
-    - `counts`: how often the engine's rare paths ran.
-    - `funding`: one row per funding payment: time, symbol, amount received (negative when paid).
-    - `capital`, `first` (the first bar run), `maker`, `taker`: the run's.
+    Results of a run: fills, equity per bar and funding payments, as tables.
+
+    Example: run.fills, run.equity, run.to_qubx().tearsheet()
     """
+
+    data: MarketData  # - market data the run used
+    capital: float  # - starting cash
+    first: int  # - index of the first bar run
+    maker: float  # - maker fee rate
+    taker: float  # - taker fee rate
+    output: EngineOutput  # - raw engine output the tables are built from
+    # - one row per fill: time, symbol, signed qty, price, fee, taker flag, tag (order type, e.g. "take") and level
+    # - (ladder add level, or the side of a Market stop or take: 0 long, 1 short)
+    fills: pd.DataFrame
+    equity: pd.Series  # - cash plus open positions at their marks, per bar after its decision
+    pnl: np.ndarray  # - return on the starting capital, per bar
+    counts: dict[str, int]  # - how often each rare engine path (exchange.Rare) ran
+    funding: pd.DataFrame  # - one row per funding payment: time, symbol, amount received (negative when paid)
 
     def __init__(self, data: MarketData, output: EngineOutput, capital: float, first: int = 0, maker: float = 0.0, taker: float = 0.0) -> None:  # fmt: skip
         self.data = data
@@ -57,8 +67,8 @@ class Result:
 
     def to_qubx(self, **settings):
         """
-        The run as a Qubx TradingSessionResult (jet.qubx_result.QubxSession: name, exchange, freq, ...), for Qubx's
-        metrics, tearsheets and reports.
+        The run as a Qubx TradingSessionResult, for Qubx's metrics, tearsheets and reports. Settings go to
+        jet.qubx_result.QubxSession (name, exchange, freq, ...).
         """
         from jet.qubx_result import QubxSession
 
@@ -66,7 +76,7 @@ class Result:
 
     def curve(self, since: str | None = None) -> pd.Series:
         """
-        P&L at each daily close (00:00 UTC) from `since` on, 0 at the first of them; indexed by close time.
+        P&L at each daily close (00:00 UTC) from `since` on, 0 at the first close and indexed by close time.
         """
         closes = self.data.grid + self.data.bar_ns
         at = (closes % MarketData.DAY_NS == 0) & ~np.isnan(self.pnl)
@@ -77,6 +87,6 @@ class Result:
 
     def figures(self, since: str | None = None, mid: str | None = None) -> dict[str, float]:
         """
-        CurveStats of the daily curve from `since`, with each half's Sharpe and drawdown when `mid` is given.
+        CurveStats of the daily curve from `since`. Each half's Sharpe and drawdown are added when `mid` is given.
         """
         return CurveStats(self.curve(since), mid).figures()

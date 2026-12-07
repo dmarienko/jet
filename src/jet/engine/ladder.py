@@ -2,16 +2,23 @@
 The Ladder tactic on the exchange (jet.engine.exchange), with the risk blocks and limit a ladder reads: Take, TimeExit,
 Exit and MaxPositions.
 
-At a decision (the end of a bar of the clock), in Qubx's order: the Exit blocks on every symbol of the universe; then each
-open ladder: the TimeExit blocks that close part of it (the adds still to come shrink by that part), the TimeExit
-blocks that close all of it, the adds not filled or resting, the take; then a first bid `first_below` under the last
-price on each symbol whose `entry` holds (no position, not blocked, fewer than MaxPositions open), moved in place when one
-already rests; first bids of the last decision whose entry no longer holds are cancelled.
+At a decision (the end of a bar), in Qubx's order:
 
-On a fill: a first buy starts a ladder with its adds at `add_levels` under the fill price, sized `add_sizes` times the
-first bid's notional; when it makes MaxPositions open, the other first bids are cancelled, and a ladder over the limit
-gets no adds. A buy cancels the take until the next decision. A sale that leaves less than the minimum size ends the
-ladder and cancels its orders.
+  1. The Exit blocks act on every symbol of the universe.
+  2. On each open ladder, the TimeExit blocks that close part of it act first, and the adds still to come shrink by
+     that part. Then the TimeExit blocks that close all of it act. Then the adds neither filled nor resting are placed,
+     and then the take.
+  3. A first bid `first_below` under the last price is placed on each symbol whose `entry` holds (no position, not
+     blocked, fewer than MaxPositions open). A first bid already resting is moved in place.
+  4. First bids of the last decision whose entry no longer holds are cancelled.
+
+On a fill:
+
+  1. A first buy starts a ladder, with its adds at `add_levels` under the fill price, sized `add_sizes` times the first
+     bid's notional.
+  2. When that ladder makes MaxPositions open, the other first bids are cancelled. A ladder over the limit gets no adds.
+  3. A buy cancels the take until the next decision.
+  4. A sale that leaves less than the minimum size ends the ladder and cancels its orders.
 """
 
 from enum import IntEnum
@@ -25,10 +32,10 @@ from jet.engine.exchange import adjust_size, set_quotes
 
 
 class Tag(IntEnum):
-    FIRST = 0
-    ADD = 1
-    TAKE = 2
-    SELL = 3
+    FIRST = 0  # - first bid
+    ADD = 1  # - add order at a ladder level
+    TAKE = 2  # - take-profit order
+    SELL = 3  # - market sale by TimeExit or Exit
 
 
 @structref.register
@@ -43,22 +50,29 @@ class LaddersType(Struct):
 
 class LadderRules(structref.StructRefProxy):
     """
-    The strategy as the Ladder reads it.
+    Ladder strategy parameters as the engine reads them.
 
-    - `first_below`, `add_levels`, `add_sizes`: the Ladder's.
-    - `take_by_adds`: the Take's price as the average entry times this, one per number of adds filled (empty: no
-      Take).
-    - `time_after` (ns), `time_part`: the TimeExit blocks, those closing part first.
-    - `exit_when` (blocks x bars x symbols): the Exit blocks' conditions, already read only at their `every`;
-      `exit_block` (ns): how long each keeps new entries off after it acts.
-    - `max_positions`; `entry` (bars x symbols), `notional` (bars x symbols: the first bid's size in cash);
-      `universe` (bars x symbols, 1: in it); `bar_ns`: the clock's bar (a ladder's age counts from its first fill's bar).
+      1. A first bid is placed `first_below` under the last price.
+      2. Once the first bid fills, adds rest at `add_levels` relative to the first fill price, sized by `add_sizes`.
+      3. The take, TimeExit and Exit blocks close the ladder.
     """
 
     FIELDS = (
-        "first_below", "add_levels", "add_sizes", "take_by_adds", "time_after", "time_part", "exit_when", "exit_block",
-        "max_positions", "entry", "notional", "universe", "bar_ns",
-    )  # fmt: skip
+        "first_below",  # - how far below the last price the first bid is placed (fraction)
+        "add_levels",  # - price of each add relative to the first fill price (fraction, negative: below)
+        "add_sizes",  # - size of each add as a multiple of the first bid notional
+        "take_by_adds",  # - take price as a multiple of the average entry, by number of adds filled (empty: no take)
+        "time_after",  # - position age (ns) at which each TimeExit acts, partial exits listed first
+        "time_part",  # - fraction of the position each TimeExit sells
+        # - conditions of the Exit blocks, shape (blocks, bars, symbols), read only at each block's `every`
+        "exit_when",
+        "exit_block",  # - time (ns) new entries are blocked after each Exit triggers
+        "max_positions",  # - max number of open ladders (MaxPositions)
+        "entry",  # - 1 where a first bid may be placed at the bar's decision, shape (bars, symbols)
+        "notional",  # - first bid notional in cash, shape (bars, symbols)
+        "universe",  # - 1 where the symbol is in the universe, shape (bars, symbols)
+        "bar_ns",  # - bar length (ns)
+    )
 
     def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, time_after, time_part, exit_when, exit_block, max_positions, entry, notional, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
@@ -69,17 +83,29 @@ class LadderRules(structref.StructRefProxy):
 
 class Ladders(structref.StructRefProxy):
     """
-    Per symbol: whether a ladder is open, its bar, whether it takes adds, its first price and first-bid notional
-    (`unit`); the notional of the first bid resting (NaN: none) and whether one was made since the symbol joined; the
-    ids of the first bid and the take; until when entries are blocked; whether this decision placed a first bid.
-    Per symbol and TimeExit block: whether it acted; per symbol, when the next TimeExit block acts (`due`). Per symbol and level: price, quantity, quantity filled, the resting
-    add's id, and the quantity filled under the add's order since the last first bid.
+    Per-symbol ladder state during a run.
     """
 
     FIELDS = (
-        "on", "started", "adds_allowed", "first_price", "unit", "entry_notional", "entry_made", "first_id", "take_id",
-        "blocked_until", "entered", "time_done", "due", "level_price", "level_qty", "level_filled", "level_id", "tag_filled",
-    )  # fmt: skip
+        "on",  # - 1 if a ladder is open
+        "started",  # - open time (ns) of the first fill's bar, the start of the ladder's age
+        "adds_allowed",  # - 1 if the ladder may place adds (0 when opened over MaxPositions)
+        "first_price",  # - price of the first fill
+        "unit",  # - first bid notional in cash, used to size the adds
+        "entry_notional",  # - notional of the resting first bid in cash (NaN: none)
+        "entry_made",  # - 1 if a first bid was made since the symbol joined
+        "first_id",  # - order id of the first bid (-1: none)
+        "take_id",  # - order id of the take (-1: none)
+        "blocked_until",  # - time (ns) until which new entries are blocked (Exit's block_entry)
+        "entered",  # - 1 if the current decision placed a first bid
+        "time_done",  # - 1 once a TimeExit block has acted, shape (symbols, blocks)
+        "due",  # - time (ns) when the next TimeExit acts
+        "level_price",  # - price of each add, shape (symbols, levels)
+        "level_qty",  # - size of each add, shape (symbols, levels)
+        "level_filled",  # - filled size of each add, shape (symbols, levels)
+        "level_id",  # - order id of each resting add (-1: none), shape (symbols, levels)
+        "tag_filled",  # - size filled under each add's orders since the last first bid, shape (symbols, levels)
+    )
 
     @classmethod
     def empty(cls, n: int, n_levels: int, n_time: int) -> "Ladders":
@@ -149,8 +175,10 @@ def leave_symbol(ex, lad, c):
 @njit(cache=True)
 def after_fill(ex, v, lad, r, c, qty, price, tag, level, t):
     """
-    The fill counted under its order's tag; a first buy starts a ladder, a sale that leaves less than the minimum size
-    ends it (and a symbol asked to leave goes once flat). True when the fill started a ladder.
+    Counts the fill under its order's tag, and starts or ends the ladder.
+
+    A first buy starts a ladder. A sale that leaves less than the minimum size ends the ladder, and a symbol asked to
+    leave goes once flat. Returns True when the fill started a ladder.
     """
     if tag == Tag.ADD:
         lad.tag_filled[c, level] += qty
@@ -173,7 +201,8 @@ def after_fill(ex, v, lad, r, c, qty, price, tag, level, t):
 
 @njit(cache=True)
 def place_adds(ex, v, lad, r, c, t):
-    # - a resting buy on every level neither filled nor resting; its quantity becomes what is filled plus the order
+    # - places a resting buy on every level neither filled nor resting. The level's quantity becomes its filled part
+    # - plus the order.
     if lad.adds_allowed[c] == 0:
         return
     for k in range(lad.level_qty.shape[1]):
@@ -228,8 +257,8 @@ def close_all(ex, v, lad, r, c, t):
 
 @njit(cache=True)
 def close_part(ex, v, lad, r, c, part, t):
-    # - part of the position sold at the market; what each level still has to buy shrinks by that part; the take and
-    # - the adds are cancelled, to be placed again
+    # - sells part of the position at the market. What each level still has to buy shrinks by the same part. The take
+    # - and the adds are cancelled, to be placed again.
     held = ex.qty[c]
     for k in range(lad.level_qty.shape[1]):
         if not level_done(lad, v, c, k):
@@ -244,7 +273,7 @@ def close_part(ex, v, lad, r, c, part, t):
 @njit(cache=True)
 def on_fill(ex, v, lad, r, c, qty, price, tag, level, t):
     """
-    A fill of a resting order (or a first bid filled when placed).
+    Handles a fill of a resting order, or of a first bid filled when placed.
     """
     started = after_fill(ex, v, lad, r, c, qty, price, tag, level, t)
     if qty <= 0:
@@ -267,7 +296,7 @@ def on_fill(ex, v, lad, r, c, qty, price, tag, level, t):
 
 @njit(cache=True)
 def next_due(lad, r, c):
-    # - when the ladder's next TimeExit block acts: those closing part act once
+    # - time when the ladder's next TimeExit block acts. Blocks closing part of the position act once.
     due = np.iinfo(np.int64).max
     for j in range(len(r.time_after)):
         if r.time_part[j] >= 1.0 or lad.time_done[c, j] == 0:
@@ -296,8 +325,9 @@ def run_ladder(ex, v, lad, r, c, t):
 @njit(cache=True)
 def first_bid(ex, v, lad, r, c, price, notional, t):
     """
-    A resting first bid: moved in place when one rests (Qubx 5.2.1 update_order: a cancel and a new order), else a
-    new one. True when one now rests (or filled).
+    Places a resting first bid, or moves the one resting in place (Qubx 5.2.1 update_order: a cancel and a new order).
+
+    Returns True when a first bid now rests or has filled.
     """
     if is_live(ex, c, lad.first_id[c]):
         if adjust_size(ex, v, c, notional / price) < 0:

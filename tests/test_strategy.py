@@ -1,5 +1,7 @@
 """
-Position values are allowed only in risk; anywhere else they are an error when the strategy is written.
+Position values are allowed only in risk.
+
+Anywhere else they raise an error when the strategy is written.
 """
 
 import numpy as np

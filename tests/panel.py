@@ -1,6 +1,8 @@
 """
-A made-up panel of 1m bars for the parity tests: each symbol a random walk on its venue's tick grid. The same bars run
-through Jet and through a Qubx simulation, and the fills of the two are compared one by one.
+Made-up 1m bars for the parity tests.
+
+Each symbol is a random walk on its venue's tick grid. The same bars run through Jet and through a Qubx simulation,
+and the fills of the two runs are compared one by one.
 """
 
 from dataclasses import dataclass
@@ -18,28 +20,24 @@ from jet import MarketData, SimulationSettings, Simulator, Strategy
 @dataclass(frozen=True)
 class Panel:
     """
-    - `symbols`, `prices`: Binance USD-M perpetuals and their first open; `exchange`.
-    - `start`, `hours`: the bars' range; `run_from`: the first bar both runs trade on (the bars before are history).
-    - `step`: the standard deviation of a minute's log return; `flat`: the share of bars at one price (the last
-      close); `seed`.
-    - `capital`; `maker`, `taker`: fee rates (Qubx's "maker=..,taker=.." in percent).
-    - `warmup`: the history a symbol's series starts with in Jet's run (None: Qubx's default); a Qubx strategy sets the
-      same with initializer.set_subscription_warmup.
+    Made-up bars for a few symbols, run through Jet and through Qubx's simulate.
+
+    A Qubx strategy sets its own warmup, with initializer.set_subscription_warmup.
     """
 
-    symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
-    prices: tuple[float, ...] = (30_000.0, 2_000.0)
-    exchange: str = "BINANCE.UM"
-    start: str = "2024-03-01"
-    hours: int = 36
-    run_from: str = "2024-03-01 02:00"
-    step: float = 0.0012
-    flat: float = 0.0
-    seed: int = 7
-    capital: float = 10_000.0
-    maker: float = 0.0002
-    taker: float = 0.0005
-    warmup: str | None = None
+    symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")  # - Binance USD-M perpetuals to simulate
+    prices: tuple[float, ...] = (30_000.0, 2_000.0)  # - first open price of each symbol
+    exchange: str = "BINANCE.UM"  # - exchange the symbols are looked up on
+    start: str = "2024-03-01"  # - time of the first bar
+    hours: int = 36  # - number of hours of 1-minute bars to generate
+    run_from: str = "2024-03-01 02:00"  # - time both runs start trading from
+    step: float = 0.0012  # - standard deviation of the 1-minute log returns
+    flat: float = 0.0  # - share of bars with no price move from the previous close
+    seed: int = 7  # - random seed for the generated prices
+    capital: float = 10_000.0  # - starting cash for both runs
+    maker: float = 0.0002  # - maker fee as a fraction (0.0002 is 0.02%)
+    taker: float = 0.0005  # - taker fee as a fraction
+    warmup: str | None = None  # - history Jet loads before a symbol joins (None for Qubx's default)
 
     @property
     def instruments(self) -> list[Instrument]:
@@ -51,7 +49,9 @@ class Panel:
 
     def frames(self) -> dict[str, pd.DataFrame]:
         """
-        Per symbol: 1m bars (open, high, low, close, volume) indexed by open time, prices on the tick grid.
+        1m bars per symbol: open, high, low, close and volume, indexed by open time.
+
+        Prices are on the symbol's tick grid.
         """
         rng = np.random.default_rng(self.seed)
         n = len(self.grid)
@@ -90,14 +90,14 @@ class Panel:
 
     def jet(self, strategy: Strategy) -> pd.DataFrame:
         """
-        Jet's fills of `strategy`: time, symbol, signed quantity, price, fee.
+        Jet's fills of `strategy`: time, symbol, signed quantity, price and fee.
         """
         fills = self.jet_result(strategy).fills.rename(columns={"symbol": "symbol"})
         return self._sorted(fills[["time", "symbol", "qty", "price", "fee"]])
 
     def qubx_result(self, strategy):
         """
-        A Qubx simulation of `strategy` on the same bars (its TradingSessionResult).
+        A Qubx simulation of `strategy` on the same bars, as its TradingSessionResult.
         """
         storage = HandyStorage({f"{self.exchange}:SWAP:{s}": f for s, f in self.frames().items()})
         stop = self.grid[-1] + pd.Timedelta("1min")
@@ -110,7 +110,7 @@ class Panel:
 
     def qubx(self, strategy) -> pd.DataFrame:
         """
-        A Qubx simulation's executions of `strategy` on the same bars: time, symbol, signed quantity, price, fee.
+        Fills of a Qubx simulation of `strategy` on the same bars: time, symbol, signed quantity, price and fee.
         """
         e = self.qubx_result(strategy).executions_log
         out = pd.DataFrame(

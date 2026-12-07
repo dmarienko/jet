@@ -1,5 +1,5 @@
 """
-Market data on one bar grid shared by all symbols: what a run reads.
+Market data a run reads: bars of several symbols on one time grid.
 """
 
 from dataclasses import dataclass, field
@@ -13,18 +13,19 @@ from qubx.utils.time import convert_tf_str_td64
 @dataclass(frozen=True)
 class Funding:
     """
-    Funding records: `time` (ns), `symbol` (index in the data's symbols), `rate` charged on the position open then. A venue
-    can record one payment twice a few milliseconds apart; Qubx books both, so both stay.
+    Funding payments, sorted by time and then by symbol.
+
+    A venue can record one payment twice a few milliseconds apart. Qubx books both, so both are kept.
     """
 
-    time: np.ndarray
-    symbol: np.ndarray
-    rate: np.ndarray
+    time: np.ndarray  # - payment times (ns)
+    symbol: np.ndarray  # - index of each payment's symbol in MarketData.symbols
+    rate: np.ndarray  # - funding rate applied to the position held at payment time
 
     @classmethod
     def of(cls, records: list[tuple[np.ndarray, int, np.ndarray]]) -> "Funding":
         """
-        From (times, symbol, rates) per symbol.
+        Builds the payments from (times, symbol index, rates), one tuple per symbol.
         """
         if not records:
             return cls(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0))
@@ -38,30 +39,37 @@ class Funding:
 @dataclass(eq=False, repr=False)
 class MarketData:
     """
-    Bars of several symbols on one grid of `timeframe` bars from `start`, and each symbol's rules at its venue (as
-    Qubx's instrument lookup gives them). Arrays of bars are (symbols, bars), a row per symbol in `symbols`' order.
+    Bars of several symbols on one time grid, with each symbol's trading rules at its venue.
+
+    Bar arrays are (symbols, bars), one row per symbol in the order of `symbols`. Trading rules come from Qubx's
+    instrument lookup.
+
+    Example: MarketData("2024-03-01", "1m", ["BTCUSDT"], open, high, low, close, tick_size, lot_size, min_size,
+    min_notional)
     """
 
-    start: Any  # - the first bar's open time (anything pd.Timestamp reads)
-    timeframe: str  # - the bars' length ("1m", "1h")
-    symbols: list[str]  # - the symbols, in the order of the arrays' rows
-    open: np.ndarray  # - (symbols, bars) open prices, NaN where a symbol has no bar (the engine then has no update)
+    start: Any  # - open time of the first bar (anything pd.Timestamp reads)
+    timeframe: str  # - bar length, e.g. "1m" or "1h"
+    symbols: list[str]  # - symbols in the order of the array rows
+    open: np.ndarray  # - (symbols, bars) open prices, NaN where a symbol has no bar (the engine then gets no update)
     high: np.ndarray  # - (symbols, bars) high prices
     low: np.ndarray  # - (symbols, bars) low prices
     close: np.ndarray  # - (symbols, bars) close prices
-    tick_size: np.ndarray  # - per symbol: the price step
-    lot_size: np.ndarray  # - per symbol: the quantity step
-    min_size: np.ndarray  # - per symbol: the smallest order quantity
-    min_notional: np.ndarray  # - per symbol: the smallest order value, in the quote currency
-    volume: np.ndarray | None = None  # - (symbols, bars) volume; None when not loaded
-    bought_volume: np.ndarray | None = None  # - (symbols, bars) taker buy volume; None when not loaded
-    funding: Funding | None = None  # - the funding records (time, symbol, rate); None when not loaded
-    series: dict[tuple[str, str], pd.DataFrame] = field(default_factory=dict)  # - other bars by (symbol, timeframe)
-    aux: dict[str, pd.DataFrame] = field(default_factory=dict)  # - other tables by name, read by universes
-    grid: np.ndarray = field(init=False)  # - the bars' open times (ns): `start` plus a bar per column
-    bar_ns: int = field(init=False)  # - the bar's length (ns)
+    tick_size: np.ndarray  # - price step per symbol
+    lot_size: np.ndarray  # - quantity step per symbol
+    min_size: np.ndarray  # - smallest order quantity per symbol
+    min_notional: np.ndarray  # - smallest order value per symbol, in the quote currency
+    volume: np.ndarray | None = None  # - (symbols, bars) volume (None: not loaded)
+    bought_volume: np.ndarray | None = None  # - (symbols, bars) taker buy volume (None: not loaded)
+    funding: Funding | None = None  # - funding payments (None: not loaded)
+    # - extra bars by (symbol, timeframe), each a frame indexed by bar open time
+    series: dict[tuple[str, str], pd.DataFrame] = field(default_factory=dict)
+    # - extra tables by name, e.g. "caps" and "daily_bars" for a universe
+    aux: dict[str, pd.DataFrame] = field(default_factory=dict)
+    grid: np.ndarray = field(init=False)  # - bar open times in ns, derived from start and timeframe
+    bar_ns: int = field(init=False)  # - bar length in ns
 
-    DAY_NS = 86_400 * 1_000_000_000  # - a day (ns)
+    DAY_NS = 86_400 * 1_000_000_000  # - one day in ns
 
     def __post_init__(self) -> None:
         self.bar_ns = int(convert_tf_str_td64(self.timeframe) // np.timedelta64(1, "ns"))
@@ -94,18 +102,18 @@ class MarketData:
 
     def value(self, expr: Any) -> Any:
         """
-        An expression's value on this data.
+        Evaluates an expression on this data.
         """
         return expr.evaluate(self)
 
     def closes_of(self, period_ns: int) -> np.ndarray:
         """
-        Per bar, True when the bar's close ends a whole period (UTC): e.g. one hour marks the last bar of each hour.
+        Marks the bars whose close ends a whole period (UTC). With one hour, the last bar of each hour is marked.
         """
         return (self.grid + self.bar_ns) % period_ns == 0
 
     def position_of(self, time_ns: int) -> int:
         """
-        The first bar opening at or after `time_ns`.
+        Index of the first bar opening at or after `time_ns`.
         """
         return int(np.searchsorted(self.grid, time_ns))

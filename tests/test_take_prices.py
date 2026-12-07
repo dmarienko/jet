@@ -1,5 +1,7 @@
 """
-A Take given a list of prices reads one per number of adds filled; the last also serves more adds.
+A Take given a list of prices reads one price per number of adds filled.
+
+The last price also serves more adds.
 """
 
 import numpy as np

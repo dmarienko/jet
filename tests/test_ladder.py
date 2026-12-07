@@ -1,9 +1,16 @@
 """
-Ladder against Qubx: while a symbol's entry holds, a first bid rests under the last close (moved each decision); once it
-fills, two adds rest under the first fill's price and a take over the average entry, its price set by the adds filled
-(a buy cancels the take until the next decision); after 40 minutes half the position is sold at the market (the adds
-still to come halve), after 90 minutes all of it. One ladder open at a time: when one opens, the other symbol's first
-bid is cancelled. Decisions one second before a bar's end.
+Ladder against Qubx.
+
+A symbol's ladder, in order:
+
+  1. While the symbol's entry holds, a first bid rests under the last close and is moved at each decision.
+  2. Once the first bid fills, two adds rest under the first fill's price, and a take rests above the average entry.
+  3. The take's price depends on how many adds have filled. A buy cancels the take until the next decision.
+  4. After 40 minutes half the position is sold at the market, and the adds still to come are halved.
+  5. After 90 minutes the rest of the position is sold.
+
+One ladder is open at a time: when one opens, the other symbol's first bid is cancelled. Decisions are one second
+before a bar's end.
 """
 
 from dataclasses import dataclass, field
@@ -20,42 +27,49 @@ from jet import Array, Fees, Ladder, MaxPositions, Strategy, Take, TimeExit, pos
 @dataclass
 class SymbolLadder:
     """
-    One symbol's ladder: open or not, its first fill's bar, its first-bid notional, its levels (price, quantity to buy,
-    filled, resting order) and what was bought under add orders; the first bid and the take resting; whether the half
-    exit acted.
+    State of one symbol's ladder.
+
+    The ladder starts with a first bid, a limit buy under the last close. Once the first bid fills, an add (a limit
+    buy) rests at each of PlannedLadder's `levels` under the fill price, and a take sells the whole position above its
+    average price.
     """
 
-    on: bool = False
-    started: int = 0
-    unit: float = 0.0
-    notional: float = np.nan
-    entry_made: bool = False
-    level_price: list[float] = field(default_factory=list)
-    level_qty: list[float] = field(default_factory=list)
-    level_filled: list[float] = field(default_factory=list)
-    level_order: list[Order | None] = field(default_factory=list)
-    add_filled: list[float] = field(default_factory=list)
-    first: Order | None = None
-    take: Order | None = None
-    half_done: bool = False
+    on: bool = False  # - True while a ladder is open (first bid filled, position not yet closed)
+    started: int = 0  # - open time (ns) of the bar where the first bid filled
+    unit: float = 0.0  # - cash size of the filled first bid, the base for add sizes
+    notional: float = np.nan  # - cash size of the resting first bid (NaN if none)
+    entry_made: bool = False  # - True once a first bid has been placed
+    level_price: list[float] = field(default_factory=list)  # - price of each add
+    level_qty: list[float] = field(default_factory=list)  # - total quantity each add buys
+    level_filled: list[float] = field(default_factory=list)  # - quantity each add has bought so far
+    level_order: list[Order | None] = field(default_factory=list)  # - resting order of each add (None if none)
+    add_filled: list[float] = field(default_factory=list)  # - quantity filled by each add's orders since the first bid
+    first: Order | None = None  # - resting first bid (None if none)
+    take: Order | None = None  # - resting take (None if none)
+    half_done: bool = False  # - True once half the position has been sold
 
 
 class PlannedLadder(IStrategy):
     """
-    The ladder above, with the first bid's notional a fixed share of the starting capital and the entry planned per
-    decision time and symbol.
+    The ladder above, as a Qubx strategy.
+
+    The first bid's notional is a fixed share of the starting capital. The entry is planned per decision time and
+    symbol.
     """
 
-    plan: set = set()
-    capital: float = 10_000.0
-    size: float = 0.1
-    first_below: float = 0.002
-    levels: tuple = (-0.004, -0.008)
-    sizes: tuple = (1.0, 2.0)
-    takes: tuple = (1.006, 1.008, 1.010)
-    half_after: str = "40min"
-    all_after: str = "90min"
-    max_positions: int = 1
+    plan: set = set()  # - decision times (ns) and symbols where a first bid is placed
+    capital: float = 10_000.0  # - starting capital the first bid is sized from
+    size: float = 0.1  # - first bid size as a share of capital
+    first_below: float = 0.002  # - how far under the last close the first bid sits, as a fraction
+    levels: tuple = (-0.004, -0.008)  # - add prices relative to the first fill (-0.004 is 0.4% below)
+    sizes: tuple = (1.0, 2.0)  # - add sizes as multiples of the first bid
+    takes: tuple = (1.006, 1.008, 1.010)  # - take price as a multiple of the average entry, by number of adds filled
+    half_after: str = "40min"  # - time after the first fill when half the position is sold
+    all_after: str = "90min"  # - time after the first fill when the rest is sold
+    max_positions: int = 1  # - maximum number of ladders open at once
+    _symbols: dict  # - ladder state per instrument
+    _tags: dict[str, tuple[str, int]]  # - kind (first, add, take, sell) and add level of each order, by client order id
+    _placing: tuple[str, int] | None  # - kind and add level of the order being sent (None otherwise)
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         initializer.set_base_subscription(DataType.OHLC["1Min"])
@@ -221,7 +235,7 @@ class PlannedLadder(IStrategy):
 
 
 class TestLadder:
-    panel = Panel(seed=5)
+    panel = Panel(seed=5)  # - bars shared by the Jet and Qubx runs
     # - (symbol, first decision, last decision) of each stretch the entry holds, as "hours:minutes" into the panel
     entries = (
         ("BTCUSDT", "2:00", "2:30"), ("ETHUSDT", "2:10", "2:40"), ("ETHUSDT", "6:00", "6:20"),

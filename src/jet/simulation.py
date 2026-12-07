@@ -1,5 +1,6 @@
 """
-Running a strategy: its expressions are evaluated on the data into plain arrays, then the engine runs bar by bar.
+Runs strategies. A strategy's expressions are evaluated on the data into plain arrays, then the engine runs bar by
+bar.
 """
 
 from dataclasses import dataclass
@@ -30,39 +31,49 @@ from jet.universe import Top
 @dataclass(frozen=True)
 class SimulationSettings:
     """
-    - `start`, `stop`: the engine runs from the first bar opening at or after `start` and decides only on bars opening
-      before `stop` (UTC); None for the data's first bar and past its last. Bars before `start` are history only.
-    - `capital`: cash at the start; `size` is a share of it.
-    - `instruments`: the symbols in the universe before its first change, which applies at the first record (Qubx's
-      simulate(instruments=...) and its fit at boot).
-    - `warmup`: the history a symbol joining the universe gets (Qubx's subscription warmup); its stream starts with it.
-      None: Qubx's default, 5 bars under an hour's timeframe, 2 bars otherwise.
-    - `indent`: how far after a bar's open its first update comes and before its end its last (a Qubx simulation on
-      1m bars: 5 s).
+    Settings of a simulation run.
+
+    Bars before `start` serve only as history. The universe's first change applies at the run's first update, as Qubx's
+    fit at boot does.
+
+    Example: SimulationSettings(start="2023-01-02", capital=100_000, warmup="1d")
     """
 
-    start: str | None = None
-    stop: str | None = None
-    capital: float = 1_000_000.0
+    start: str | None = None  # - first bar to trade, UTC (None: the data's first bar)
+    stop: str | None = None  # - no decisions on bars opening at or after stop, UTC (None: run to the end)
+    capital: float = 1_000_000.0  # - starting cash
+    # - symbols in the universe at the start, before its first change (Qubx's simulate(instruments=...))
     instruments: tuple[str, ...] = ()
+    # - history a symbol's series starts with when the symbol joins the universe (None: Qubx's default, 5 bars below 1h,
+    # - else 2)
     warmup: str | None = None
+    # - delay of a bar's first update after its open, and of its last update before its end (Qubx uses 5s on 1m bars)
     indent: str = "5s"
 
 
 class Simulator:
     """
-    Runs strategies on one MarketData. Values a strategy shares with an earlier run on this simulator (the same
-    expression objects, as `strategy.replace(...)` keeps them) are evaluated once.
+    Runs strategies on one MarketData.
+
+    Values a strategy shares with an earlier run on the same simulator are evaluated once. Shared values come from the
+    same expression objects, as strategy.replace(...) keeps them.
     """
 
-    SECOND = 1_000_000_000
+    data: MarketData  # - market data shared by all runs
+    settings: SimulationSettings  # - start, stop, capital and the other run settings
+    engine: Engine  # - numba engine the runs go through
+    _ev: Evaluation | None  # - evaluation of the strategy being run (None before the first run)
+    # - computed values keyed by the ids of their sources, which are kept so no id is reused
+    _cache: dict[tuple, tuple[tuple, Any]]
+
+    SECOND = 1_000_000_000  # - one second in ns
 
     def __init__(self, data: MarketData, settings: SimulationSettings | None = None) -> None:
         self.data = data
         self.settings = settings or SimulationSettings()
         self.engine = Engine()
-        self._ev: Evaluation | None = None
-        self._cache: dict[tuple, tuple[tuple, np.ndarray]] = {}
+        self._ev = None
+        self._cache = {}
 
     def run(self, strategy: Strategy) -> Result:
         x = self.inputs(strategy)
@@ -73,10 +84,14 @@ class Simulator:
         cls, data: MarketData, *strategies: Strategy, **named: Any
     ) -> Result | list[Result] | dict[str, Result]:
         """
-        Strategies run on one new Simulator of the data with these settings, so what they share is evaluated once:
-        `simulate(data, strategy, **settings)` gives its Result, `simulate(data, strategy, variant, ...)` a list of them,
-        `simulate(data, a=strategy, b=variant, ...)` a dict by name. The other arguments are SimulationSettings'. To
-        share across calls, keep a `Simulator(data, SimulationSettings(...))` and call its `run`.
+        Runs strategies on one new Simulator of the data with these settings, so values they share are evaluated once.
+
+          1. `simulate(data, strategy, **settings)` returns the strategy's Result.
+          2. `simulate(data, strategy, variant, ...)` returns a list of Results.
+          3. `simulate(data, a=strategy, b=variant, ...)` returns a dict of Results by name.
+
+        The other arguments are SimulationSettings fields. To share values across calls, keep a
+        `Simulator(data, SimulationSettings(...))` and call its `run`.
         """
         by_name = {k: v for k, v in named.items() if isinstance(v, Strategy)}
         if strategies and by_name:
@@ -90,7 +105,7 @@ class Simulator:
 
     def inputs(self, strategy: Strategy) -> RunInputs:
         """
-        The strategy evaluated on the data into what the engine reads.
+        Evaluates the strategy on the data into the inputs the engine reads.
         """
         data, s = self.data, self.settings
         if strategy.schedule is not None and self._length_ns(strategy.schedule) != data.bar_ns:
@@ -137,8 +152,11 @@ class Simulator:
     @staticmethod
     def _acts_on(rules) -> np.ndarray | bool:
         """
-        The bars the tactic can act on: Market's with a signal (every bar with a TimeExit or an Exit), Limit's with a
-        leverage (on the others its decision changes nothing); every bar for a Ladder.
+        Bars the tactic can act on. On the other bars its decision changes nothing.
+
+          1. Market: bars with a signal, or every bar when there is a TimeExit or an Exit.
+          2. Limit: bars with a leverage.
+          3. Ladder: every bar.
         """
         if isinstance(rules, MarketRules):
             if len(rules.time_after) or rules.exit_when.shape[0]:
@@ -186,9 +204,12 @@ class Simulator:
 
     def _market_rules(self, strategy: Strategy) -> MarketRules:
         """
-        Market with a FixedRisk or an InverseVolatility target. Per side: at most one Stop and one Take, written in
-        BySide as position.open_price -+ a number times one volatility expression (FixedRisk needs the Stop); TimeExit
-        and Exit blocks, in BySide or outside it (then for both sides); every block closing all of the position.
+        Rules of Market with a FixedRisk or an InverseVolatility target.
+
+          1. Per side, at most one Stop and one Take, written in BySide as position.open_price -+ a number times one
+             volatility expression. FixedRisk needs the Stop.
+          2. TimeExit and Exit blocks, in BySide or outside it. Outside BySide, a block applies to both sides.
+          3. Every block closes the whole position.
         """
         data, target = self.data, strategy.target
         mults = {"stop": np.zeros(2), "take": np.zeros(2)}
@@ -250,8 +271,8 @@ class Simulator:
     @staticmethod
     def _by_side(blocks: tuple) -> list[tuple[Any, tuple[int, int]]]:
         """
-        The risk blocks in the order written, each with the sides it applies to (long, short): a BySide's long blocks
-        (1, 0), its short ones (0, 1), the others (1, 1).
+        Risk blocks in the order written, each with the sides it applies to as (long, short). A BySide's long blocks get
+        (1, 0), its short blocks (0, 1), and the other blocks (1, 1).
         """
         out = []
         for block in blocks:
@@ -263,7 +284,8 @@ class Simulator:
 
     def _limit_rules(self, strategy: Strategy) -> LimitRules:
         """
-        Limit at the last close with a Stagger target: the deciding book is the decision's hour, counted round the books.
+        Rules of Limit at the last close with a Stagger target. The deciding book is the decision's hour, counted round
+        the books.
         """
         data, target = self.data, strategy.target
         if strategy.risk.blocks:
@@ -284,8 +306,8 @@ class Simulator:
     @staticmethod
     def _open_price_offset(price: Expr, side: int, kind: str) -> tuple[float, Expr]:
         """
-        A price written as position.open_price - or + a number times an expression: (the number, the expression). For
-        a long, a stop is below and a take above; for a short the reverse.
+        Splits a price written as position.open_price - or + a number times an expression into (the number, the
+        expression). For a long, a stop is below and a take above. For a short it is the reverse.
         """
         below = (side == 0) == (kind == "stop")
         if isinstance(price, Binary) and price.op == ("-" if below else "+"):
@@ -313,7 +335,7 @@ class Simulator:
 
     def _universe_at(self, strategy: Strategy) -> int:
         """
-        How far into a bar (ns) a change of the universe applies: a Top's lists change at its time of day.
+        Time into a bar (ns) when a change of the universe applies. A Top's lists change at its time of day.
         """
         if strategy.universe is None:
             return 0
@@ -324,7 +346,7 @@ class Simulator:
 
     def _funding(self) -> FundingRecords:
         """
-        The data's funding records with the bar each falls in (records before the first bar dropped).
+        Funding records of the data with the bar each falls in. Records before the first bar are dropped.
         """
         f = self.data.funding
         bar = np.searchsorted(self.data.grid, f.time, side="right") - 1
@@ -338,8 +360,8 @@ class Simulator:
     @staticmethod
     def _times_capital(size: Expr, capital: float) -> Expr:
         """
-        The first bid's notional: capital times the leftmost number of `size`, then the rest (first_buy * capital *
-        multiplier, as a Qubx strategy computes it, so the cash amounts are equal to the last bit).
+        Notional of the first bid: the capital times the leftmost number of `size`, then the rest. A Qubx strategy
+        computes first_buy * capital * multiplier in that order, so the cash amounts are equal to the last bit.
         """
         if isinstance(size, Const):
             return Const(capital * size.value)
@@ -364,7 +386,8 @@ class Simulator:
 
     def _take_by_adds(self, block: Take, n_adds: int) -> np.ndarray:
         """
-        A Take written as position.avg_price times a number, one per number of adds filled; the last serves more adds.
+        Take prices written as position.avg_price times a number, one per number of adds filled. The last one also
+        serves more adds.
         """
         prices = block.prices()
         if len(prices) > n_adds + 1:
@@ -379,7 +402,7 @@ class Simulator:
 
     def _position_times(self, price: Expr) -> tuple[PositionValue, float]:
         """
-        A price written as a position value, or a position value times a number: (the value, the number).
+        Splits a price written as a position value, or a position value times a number, into (the value, the number).
         """
         if isinstance(price, PositionValue):
             return price, 1.0
@@ -394,14 +417,15 @@ class Simulator:
 
     def _rows(self, name: str, a: np.ndarray) -> np.ndarray:
         """
-        A (symbols, bars) array of the data as the engine reads it: (bars, symbols), a bar's symbols side by side in memory.
+        A (symbols, bars) array of the data laid out as the engine reads it: (bars, symbols), with a bar's symbols side
+        by side in memory.
         """
         return self._cached(name, (a,), lambda: np.ascontiguousarray(a.T))
 
     def _evaluation(self, strategy: Strategy, offsets: np.ndarray, first: int) -> Evaluation:
         """
-        What the strategy's expressions are evaluated on: one per universe and decision time, kept; a strategy on one
-        already made adds its indicators to it.
+        What the strategy's expressions are evaluated on. One Evaluation is made per universe and decision time and
+        kept. A strategy on an Evaluation already made adds its indicators to it.
         """
         s = self.settings
         indicators = tuple({id(n): n for e in strategy.expressions() for n in e.nodes() if isinstance(n, (QubxIndicator, Qubx, QubxOutput))}.values())  # fmt: skip
@@ -426,8 +450,8 @@ class Simulator:
         return self._cache[key][1]
 
     def _cached(self, kind: str, sources: tuple, compute) -> np.ndarray:
-        # - keyed by the identity of the objects the value comes from and of what it is evaluated on; they are stored
-        # - with it, so no id is reused
+        # - keyed by the ids of the source objects and of the evaluation. The sources are stored with the value, so no
+        # - id is reused.
         key = (kind, id(self._ev), *(id(x) for x in sources))
         if key not in self._cache:
             self._cache[key] = (sources, compute())
@@ -435,7 +459,7 @@ class Simulator:
 
     def _full(self, expr: Expr, dtype: Any) -> np.ndarray:
         """
-        An expression evaluated as a (symbols, bars) array of `dtype`.
+        Evaluates an expression into a (symbols, bars) array of `dtype`.
         """
         value = np.asarray(self._ev.value(expr, keep=True))
         if value.dtype != dtype:
@@ -447,7 +471,7 @@ class Simulator:
 
     def _bars(self, length: str) -> int:
         """
-        A length of time as a whole number of the data's bars.
+        Converts a length of time into a whole number of the data's bars.
         """
         n, rest = divmod(self._length_ns(length), self.data.bar_ns)
         if rest:
@@ -457,7 +481,7 @@ class Simulator:
     @staticmethod
     def _length_ns(length: str) -> int:
         """
-        A length of time in Qubx's timeframe notation ("5s", "1min", "72h", "5d"), in ns.
+        Converts a length of time in Qubx's timeframe notation ("5s", "1min", "72h", "5d") into ns.
         """
         ns = int(convert_tf_str_td64(length) // np.timedelta64(1, "ns"))
         if ns < 0 or (ns == 0 and not length.strip().startswith("0")):

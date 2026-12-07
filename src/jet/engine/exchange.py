@@ -1,15 +1,19 @@
 """
-Qubx's simulated exchange and account as numba functions (Qubx 5.0.2 - 5.2.1 share this code: qubx.backtester.ome
-and simulated_exchange, qubx.core.mixins.trading, qubx.core.basics Position, the account's cash booking).
+Qubx's simulated exchange and account, as numba functions.
 
-- Each bar arrives as four updates (`Bars`); a symbol's quote is its last update's price +- half a tick, its mark the
-  quote's middle.
-- Market orders fill at the quote (taker). A limit that crosses the quote when placed fills there (taker); otherwise it
-  rests and fills at its own price (maker) once the opposite side reaches it. A stop fills at the quote, or at its own
-  price when asked.
-- Sizes and prices go through trade()'s checks: lot and tick grids, minimum size and notional.
-- A fill at placement is booked before `place` returns, as Qubx delivers it inside ctx.trade; the caller sees it in
-  `ex.filled_now`. Fills of resting orders are collected by `match` and booked by the caller, one by one.
+Written after Qubx 5.0.2 - 5.2.1, which share this code: qubx.backtester.ome and simulated_exchange,
+qubx.core.mixins.trading, qubx.core.basics Position and the account's cash booking.
+
+  1. Each bar arrives as four updates (`Bars`). A symbol's quote is its last update's price plus or minus half a tick,
+     and its mark is the middle of the quote.
+  2. Market orders fill at the quote, as taker.
+  3. A limit that crosses the quote when placed fills there, as taker. Otherwise the limit rests and fills at its own
+     price, as maker, once the opposite side of the quote reaches that price.
+  4. A stop fills at the quote, or at its own price when asked.
+  5. Sizes and prices go through trade()'s checks: lot and tick steps, minimum size and minimum notional.
+  6. A fill at placement is booked before `place` returns, as Qubx books it inside ctx.trade. The caller sees the
+     fill in `ex.filled_now`.
+  7. Fills of resting orders are collected by `match` and booked by the caller, one by one.
 """
 
 from enum import IntEnum
@@ -21,8 +25,9 @@ from numba.experimental import structref
 
 class Struct(types.StructRef):
     """
-    A numba struct, passed to a jitted function by reference: one pointer per call, where a tuple of arrays is passed
-    array by array (the engine spent most of its time on that).
+    A numba struct, passed to jitted functions by reference.
+
+    A call passes one pointer. A tuple of arrays would be passed array by array, which took most of the engine's time.
     """
 
     def preprocess_fields(self, fields):
@@ -31,7 +36,9 @@ class Struct(types.StructRef):
     @staticmethod
     def define(proxy: type, struct_type: type) -> None:
         """
-        The struct's constructor and, for Python, a read-only property per field (numba gives jitted code only).
+        Defines the struct's constructor, and a read-only Python property per field.
+
+        Numba itself gives field access to jitted code only.
         """
         structref.define_proxy(proxy, struct_type, list(proxy.FIELDS))
         for name in proxy.FIELDS:
@@ -63,11 +70,20 @@ class FundingRecordsType(Struct):
 
 class Bars(structref.StructRefProxy):
     """
-    `time`: bar open times (ns, one grid for all symbols); `open` ... `close`: bars x symbols (a bar's symbols side by side
-    in memory), NaN where a symbol has no bar (no update then); `offsets`: ns after the open of the four updates; `first`: the first bar run.
+    Bars a run goes through, on one time grid shared by all symbols.
+
+    Prices are NaN where a symbol has no bar.
     """
 
-    FIELDS = ("time", "open", "high", "low", "close", "offsets", "first")
+    FIELDS = (
+        "time",  # - bar open times (ns)
+        "open",  # - open prices, shape (bars, symbols)
+        "high",  # - high prices, shape (bars, symbols)
+        "low",  # - low prices, shape (bars, symbols)
+        "close",  # - close prices, shape (bars, symbols)
+        "offsets",  # - times (ns) after the bar open of the four price updates Qubx emulates per bar
+        "first",  # - index of the bar the run starts from
+    )
 
     def __new__(cls, time, open, high, low, close, offsets, first):
         return structref.StructRefProxy.__new__(cls, time, open, high, low, close, offsets, int(first))
@@ -75,11 +91,19 @@ class Bars(structref.StructRefProxy):
 
 class Venue(structref.StructRefProxy):
     """
-    Per symbol: half the tick, the exact whole reciprocals of the tick and the lot (as qubx.core.utils finds them), the
-    lot, the minimum size and notional. Fees: `maker` for resting orders, `taker` for the rest.
+    Trading rules of each symbol on the venue, and the fee rates of the run.
     """
 
-    FIELDS = ("half_tick", "tick_scale", "lot", "lot_scale", "min_size", "min_notional", "maker", "taker")
+    FIELDS = (
+        "half_tick",  # - half of each symbol's price step, used to make the bid and ask from the last price
+        "tick_scale",  # - 1 / price step for each symbol, used to round prices to the step
+        "lot",  # - quantity step of each symbol
+        "lot_scale",  # - 1 / quantity step for each symbol, used to round sizes to the step
+        "min_size",  # - smallest order size of each symbol
+        "min_notional",  # - smallest order value of each symbol in quote currency (0: no limit)
+        "maker",  # - fee rate for fills of resting limit orders
+        "taker",  # - fee rate for all other fills
+    )
 
     def __new__(cls, half_tick, tick_scale, lot, lot_scale, min_size, min_notional, maker, taker):
         return structref.StructRefProxy.__new__(cls, half_tick, tick_scale, lot, lot_scale, min_size, min_notional, float(maker), float(taker))  # fmt: skip
@@ -102,10 +126,15 @@ class Venue(structref.StructRefProxy):
 
 class FundingRecords(structref.StructRefProxy):
     """
-    Funding records sorted by time: the `bar` each falls in, its `time` (ns), `symbol` and `rate`.
+    Funding records sorted by time.
     """
 
-    FIELDS = ("bar", "time", "symbol", "rate")
+    FIELDS = (
+        "bar",  # - index of the bar each record falls in
+        "time",  # - record times (ns)
+        "symbol",  # - symbol index of each record
+        "rate",  # - funding rate charged on the position held at the record time
+    )
 
     def __new__(cls, bar, time, symbol, rate):
         return structref.StructRefProxy.__new__(cls, bar, time, symbol, rate)
@@ -113,35 +142,62 @@ class FundingRecords(structref.StructRefProxy):
 
 class Exchange(structref.StructRefProxy):
     """
-    The exchange and the account during a run.
+    State of the simulated exchange and account during a run.
 
-    Per symbol: position `qty` and `avg_price`, `opened_qty` (added since it was last flat, Position.__pos_incr_qty),
-    `mark`, `last` update price, quote `bid` / `ask`, `episode_start` (when the position last opened),
-    `last_funding`, `open_orders` and, among them, the highest buy limit (`buy_max`), the lowest sell limit
-    (`sell_min`) and the number of stops (`stops`), so a quote that can fill nothing skips matching; `changed`, set
-    when one of the symbol's orders fills or ends (a tactic clears it once it has acted on it); `member` (in the
-    universe: Qubx delivers its data and funding) and `leaving` (asked to leave while holding a position: it stays
-    until flat, as Qubx's universe change waits).
-
-    Qubx's data iterator (qubx.backtester.iteratedstream): `next_time`, each symbol's next update not yet handed out;
-    `order`, the first `n_order` of them the symbols in the universe in the iterator's order (updates at one time come in
-    this order), `members` the same symbols in index order; `reordered`, set when the order was rebuilt; `popped`, a symbol whose update at `popped_time` the
-    iterator handed out before a scheduled event ran (-1: none).
-
-    Per symbol and order slot: the resting orders. Run-wide, as one-element arrays: `cash`, `next_id`, the size of the
-    order just placed (`placed_size`), whether it filled at once (`filled_now`) and that fill's signed quantity and
-    price. `fills`: one row per fill (`Fill` columns), `n_fills` of them, the table doubling when full. `pending`: fills `match` collected
-    (`Pending` columns). `counts`: how often the rare paths ran (`Rare`). `paid`: one row per funding payment (time,
-    symbol, amount received, negative when paid), `n_paid` of them, doubling when full.
+    Per-symbol arrays have one value per symbol. Order arrays have shape (symbols, slots). Run-wide values are
+    one-element arrays, so jitted code can update them.
     """
 
     FIELDS = (
-        "qty", "avg_price", "opened_qty", "mark", "last", "bid", "ask", "episode_start", "last_funding", "open_orders",
-        "buy_max", "sell_min", "stops", "changed", "member", "members", "leaving", "next_time", "order", "n_order", "reordered", "popped",
-        "popped_time", "order_on", "order_id", "order_qty", "order_price", "order_stop", "order_at_price",
-        "order_crossed", "order_fill_price", "order_tag", "order_level", "cash", "next_id", "placed_size", "filled_now",
-        "filled_qty", "filled_price", "fills", "n_fills", "pending", "n_pending", "counts", "paid", "n_paid",
-    )  # fmt: skip
+        "qty",  # - signed position size of each symbol
+        "avg_price",  # - average entry price of each position (0 when flat)
+        "opened_qty",  # - quantity added to each position since the position was last flat (Position.__pos_incr_qty)
+        "mark",  # - price used to value open P&L: the last quote mid or fill price, whichever is later
+        "last",  # - last update price of each symbol
+        "bid",  # - bid of each symbol: last price minus half a tick
+        "ask",  # - ask of each symbol: last price plus half a tick
+        "episode_start",  # - time (ns) when each position was last opened (Qubx's episode start)
+        "last_funding",  # - time (ns) of the last funding payment of each symbol
+        "open_orders",  # - number of resting orders of each symbol
+        "buy_max",  # - highest resting buy limit price of each symbol (-inf: none), used to skip matching
+        "sell_min",  # - lowest resting sell limit price of each symbol (inf: none), used to skip matching
+        "stops",  # - number of resting stop orders of each symbol
+        "changed",  # - 1 if an order of the symbol filled or ended since the tactic last checked
+        "member",  # - 1 if the symbol is in the universe
+        "members",  # - indices of the symbols in the universe, in index order (first n_order entries)
+        # - 1 if the symbol stays in the universe until its position is closed, as Qubx's universe change waits
+        "leaving",
+        "next_time",  # - time (ns) of each symbol's next update in Qubx's data iterator
+        "order",  # - symbols in the order Qubx's data iterator delivers their updates (first n_order entries)
+        "n_order",  # - number of symbols in the universe
+        "reordered",  # - 1 after the iterator order was rebuilt
+        # - symbol whose update the iterator delivered before a scheduled universe change or decision (-1: none)
+        "popped",
+        "popped_time",  # - time (ns) of the update held in popped
+        "order_on",  # - 1 if the order slot holds a resting order
+        "order_id",  # - id of the order in each slot
+        "order_qty",  # - signed size of the order in each slot (positive: buy)
+        "order_price",  # - limit or stop price of the order in each slot
+        "order_stop",  # - 1 if the order in the slot is a stop
+        "order_at_price",  # - 1 if the stop fills at the stop price rather than the quote
+        "order_crossed",  # - 1 if the stop was already triggered when placed (filled at the next update)
+        "order_fill_price",  # - fill price of an already triggered stop
+        "order_tag",  # - tactic's tag of the order in each slot
+        "order_level",  # - tactic's level of the order in each slot (ladder add level or Market side)
+        "cash",  # - account cash
+        "next_id",  # - id for the next order
+        "placed_size",  # - size of the order last placed, after Qubx's size checks
+        "filled_now",  # - 1 if the order last placed filled immediately
+        "filled_qty",  # - signed size filled immediately by the order last placed
+        "filled_price",  # - price of the immediate fill of the order last placed
+        "fills",  # - fill table (Fill columns), first n_fills rows used, grows when full
+        "n_fills",  # - number of fills
+        "pending",  # - fills collected by match and not booked yet (Pending columns), first n_pending rows used
+        "n_pending",  # - number of pending fills
+        "counts",  # - number of times each rare path ran (indexed by Rare)
+        "paid",  # - funding payments (time, symbol, amount received), first n_paid rows used, grows when full
+        "n_paid",  # - number of funding payments
+    )
 
     @classmethod
     def empty(cls, n: int, capital: float, slots: int = 8, fill_cap: int = 1024) -> "Exchange":
@@ -172,31 +228,39 @@ class Exchange(structref.StructRefProxy):
 
 
 class OrderKind(IntEnum):
-    MARKET = 0
-    LIMIT = 1
-    STOP = 2
+    MARKET = 0  # - fills immediately at the quote (taker)
+    LIMIT = 1  # - fills at the quote if marketable when placed (taker), else rests at the limit price (maker)
+    STOP = 2  # - rests until the quote reaches the stop price, then fills at the quote or at the stop price
 
 
 class Fill(IntEnum):
-    TIME = 0
-    SYMBOL = 1
-    QTY = 2
-    PRICE = 3
-    FEE = 4
-    TAKER = 5
-    ORDER = 6
-    TAG = 7  # - the tactic's name for the order (jet.engine.ladder.Tag)
-    LEVEL = 8
+    """
+    The columns of a row of `Exchange.fills`.
+    """
+
+    TIME = 0  # - fill time (ns)
+    SYMBOL = 1  # - symbol index
+    QTY = 2  # - signed fill size (positive: buy)
+    PRICE = 3  # - fill price
+    FEE = 4  # - fee paid, in cash
+    TAKER = 5  # - 1 for taker fills, 0 for maker
+    ORDER = 6  # - order id
+    TAG = 7  # - tactic's tag of the order (e.g. jet.engine.ladder.Tag)
+    LEVEL = 8  # - tactic's level of the order
 
 
 class Pending(IntEnum):
-    SYMBOL = 0
-    QTY = 1
-    PRICE = 2
-    TAKER = 3
-    ORDER = 4
-    TAG = 5
-    LEVEL = 6
+    """
+    The columns of `Exchange.pending`: fills collected by `match` and not booked yet.
+    """
+
+    SYMBOL = 0  # - symbol index
+    QTY = 1  # - signed fill size (positive: buy)
+    PRICE = 2  # - fill price
+    TAKER = 3  # - 1 for taker fills, 0 for maker
+    ORDER = 4  # - order id
+    TAG = 5  # - tactic's tag of the order
+    LEVEL = 6  # - tactic's level of the order
 
 
 class Rare(IntEnum):
@@ -204,14 +268,14 @@ class Rare(IntEnum):
     Paths the checked runs seldom take, counted so a check can tell whether they ran.
     """
 
-    TAKE_FILLED_AT_PLACEMENT = 0
-    STOP_CROSSED_AT_PLACEMENT = 1
-    REFUSED_BY_TRADE = 2
-    ORDER_SLOTS_FULL = 3
-    POSITION_LEFT_WITH_ITS_SYMBOL = 4
-    ADD_FILLED_AT_PLACEMENT = 5
-    BUY_BEFORE_ANY_FIRST_ENTRY = 6
-    UNDER_MINIMUM_BEFORE_TRADE = 7
+    TAKE_FILLED_AT_PLACEMENT = 0  # - take order filled immediately when placed
+    STOP_CROSSED_AT_PLACEMENT = 1  # - stop order already triggered when placed
+    REFUSED_BY_TRADE = 2  # - order rejected by Qubx's size checks (InvalidOrderSize)
+    ORDER_SLOTS_FULL = 3  # - order dropped because all order slots of the symbol were taken
+    POSITION_LEFT_WITH_ITS_SYMBOL = 4  # - symbol left the universe while holding a position
+    ADD_FILLED_AT_PLACEMENT = 5  # - ladder add filled immediately when placed
+    BUY_BEFORE_ANY_FIRST_ENTRY = 6  # - buy filled on a symbol with no first bid since joining
+    UNDER_MINIMUM_BEFORE_TRADE = 7  # - Market trade below the minimum size, not sent
 
 
 @njit(cache=True)
@@ -280,7 +344,7 @@ def least_size(ex, v, c, amount):
 
 @njit(cache=True)
 def adjust_size(ex, v, c, amount):
-    # - qubx.core.mixins.trading _adjust_size; -1 when Qubx raises InvalidOrderSize
+    # - qubx.core.mixins.trading _adjust_size, giving -1 where Qubx raises InvalidOrderSize
     abs_amount = abs(amount)
     if reducing(ex, c, amount):
         held = 0.0
@@ -306,7 +370,9 @@ def adjust_size(ex, v, c, amount):
 @njit(cache=True)
 def place(ex, v, c, kind, amount, price, tag, level, at_price, t):
     """
-    ctx.trade: the order's id, or -1 when nothing was sent. A fill at placement is booked here.
+    Places an order, as ctx.trade does.
+
+    Returns the order's id, or -1 when nothing was sent. A fill at placement is booked here.
     """
     ex.filled_now[0] = 0
     if amount == 0.0:
@@ -436,8 +502,14 @@ def collect(ex, c, s, price, taker):
 @njit(cache=True)
 def match(ex, c):
     """
-    Symbol c's resting orders against its quote, in qubx.backtester.ome's order: stops filled at placement, sell limits
-    from the lowest price, buy limits from the highest, then stops by age. The fills go to `pending`.
+    Matches symbol c's resting orders against its quote, in qubx.backtester.ome's order.
+
+      1. Stops the quote had already reached when placed fill first.
+      2. Sell limits fill next, from the lowest price.
+      3. Buy limits fill next, from the highest price.
+      4. Other stops the quote reaches fill last, oldest first.
+
+    The fills go to `pending`.
     """
     ex.n_pending[0] = 0
     bid, ask = ex.bid[c], ex.ask[c]
@@ -483,7 +555,8 @@ def match(ex, c):
 @njit(cache=True)
 def book(ex, v, c, qty, price, taker, oid, tag, level, t):
     """
-    A fill: qubx.core.basics Position.change_position_by / update_position, and the cash booking.
+    Books a fill: the position, as qubx.core.basics Position.change_position_by / update_position changes it, and the
+    cash.
     """
     ex.changed[c] = 1
     q = ex.qty[c]
@@ -555,8 +628,10 @@ def charge_funding(ex, c, rate, t):
 @njit(cache=True)
 def reorder(ex):
     """
-    The iterator's order rebuilt, as Qubx does whenever a stream is added or removed: by next update time, then by
-    stream key (the symbols' index order: they are sorted by name).
+    Rebuilds the iterator's order, as Qubx does whenever a stream is added or removed.
+
+    Symbols are ordered by next update time, then by stream key. The stream key follows the symbols' index order, since
+    the symbols are sorted by name.
     """
     m = 0
     for c in range(len(ex.member)):

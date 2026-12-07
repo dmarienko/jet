@@ -17,29 +17,23 @@ from jet.sizing import SizedTarget, Stagger
 @dataclass(frozen=True, eq=False)
 class Strategy:
     """
-    - `schedule`: the timeframe decisions are made on, by default the data's; a decision falls at each bar's close,
-      its last second (Qubx's schedule "1Min -1s" on 1m bars).
-    - `universe`: the symbols that may be traded at each time (a bool expression over (time, symbol), e.g. a Top, whose
-      lists change at the time of day it is rebuilt); None for all symbols of the data.
-    - `entry` + `size`: when to open and how much, as a fraction of a fixed equity of 1 (strategies with a ladder).
-    - `target`: weight or leverage to hold (all others; not built yet).
-    - `execution`: a named tactic.
-    - `risk`: exits on an open position, risk blocks added with `+`.
-    - `limits`, `costs`: portfolio limits, fees and funding.
+    A strategy's slots.
 
-    Position values (`position.avg_price`, ...) are allowed only in `risk`: anywhere else they raise here.
-    Variants: `strategy.replace(size=...)` returns a new strategy.
+    A decision falls at each bar's close, in its last second (Qubx's schedule "1Min -1s" on 1m bars). Position values
+    (position.avg_price, ...) are allowed only in `risk`. Anywhere else they raise an error here.
+
+    Example: strategy.replace(size=...) returns a variant.
     """
 
-    schedule: str | None = None
-    universe: Any = None
-    entry: Any = None
-    size: Any = None
-    target: Any = None
-    execution: Any = None
-    risk: Any = None
-    limits: MaxPositions | None = None
-    costs: Any = None
+    schedule: str | None = None  # - timeframe of decisions, e.g. "1h" (None for the data's timeframe)
+    universe: Any = None  # - symbols that may be traded at each time, e.g. a Top (None for all symbols of the data)
+    entry: Any = None  # - condition for opening a position (with a Ladder)
+    size: Any = None  # - size of a new position as a fraction of an equity of 1 (with a Ladder)
+    target: Any = None  # - position to hold: a side times a sizing (with Market) or a Stagger (with Limit)
+    execution: Any = None  # - execution tactic: Ladder, Market or Limit
+    risk: Any = None  # - risk blocks that exit open positions, added with +
+    limits: MaxPositions | None = None  # - portfolio limits, e.g. MaxPositions (None for no limits)
+    costs: Any = None  # - fees and funding: Fees, Funding or both added
 
     def __post_init__(self) -> None:
         for name in ("universe", "entry", "size", "target"):
@@ -57,7 +51,9 @@ class Strategy:
     @cached_property
     def entries(self) -> Expr:
         """
-        Where the entry rule may open: `entry` on a symbol in the universe, outside the `block_entry` of an Exit whose
+        Where the entry rule may open a position.
+
+        The entries are where `entry` holds on a symbol in the universe, outside the `block_entry` of any Exit whose
         condition held there (read at its `every`).
         """
         listed = InUniverse()
@@ -70,7 +66,7 @@ class Strategy:
 
     def expressions(self) -> list[Expr]:
         """
-        Every expression the strategy holds: its slots' and its risk blocks'.
+        Every expression the strategy holds: those of its slots and of its risk blocks.
         """
         target = self.target
         roots = [self.universe, self.entry, self.size]
@@ -111,14 +107,14 @@ class Strategy:
             return
         for node in value.nodes():
             if isinstance(node, PositionValue):
-                raise ValueError(f"{node!r} is used in `{where}`; position values are allowed only in risk")
+                raise ValueError(f"{node!r} is used in `{where}`. Position values are allowed only in risk")
 
     def _check_slots(self) -> None:
         if isinstance(self.execution, Ladder):
             if self.entry is None or self.size is None:
                 raise ValueError("a Ladder needs the `entry` and `size` slots")
             if self.target is not None:
-                raise ValueError("a Ladder reads `entry` and `size`; `target` is for the other tactics")
+                raise ValueError("a Ladder reads `entry` and `size`. `target` is for the other tactics")
         elif isinstance(self.execution, Market):
             if not isinstance(self.target, SizedTarget):
                 raise ValueError("Market reads a sized `target`, e.g. side * FixedRisk(0.04)")

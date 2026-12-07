@@ -1,8 +1,15 @@
 """
-Limit with a staggered target against Qubx: three books, one deciding each hour (the decision's hour, counted round
-the books) with a planned leverage, sized on the equity three hours earlier, zeroed inside a flat band and capped; the
-gap between the books' total and the position is traded with one limit order at the last price, the last decision's
-order cancelled first. Decisions one second before a bar's end.
+Limit with a staggered target against Qubx.
+
+Three books share the target, and one book decides each hour (the decision's hour, cycling through the books). At
+each decision with a planned leverage:
+
+  1. The leverage is sized on the equity three hours earlier.
+  2. A leverage inside the flat band is set to 0, and a larger one is capped.
+  3. The last decision's order is cancelled.
+  4. The gap between the books' total and the position is traded with one limit order at the last price.
+
+Decisions are one second before a bar's end.
 """
 
 import bisect
@@ -19,16 +26,26 @@ from jet import Array, Fees, Limit, Stagger, Strategy, TimeExit
 
 class PlannedBooks(IStrategy):
     """
-    At each decision with a planned leverage for a symbol: the equity is recorded, the deciding book holds the leverage
-    (on the equity `lag` earlier, restated on today's, zeroed within `flat_band`, capped at `max_leverage`) of its
-    share of today's equity, and the gap to the books' total is sent as a limit at the last close.
+    Qubx strategy holding a leverage target in books.
+
+    At each decision with a planned leverage for a symbol:
+
+      1. The equity is recorded.
+      2. The deciding book is chosen by the hour, cycling through the books.
+      3. The leverage is rescaled from the equity `lag` earlier to today's equity.
+      4. The leverage is set to 0 below `flat_band` and capped at `max_leverage`.
+      5. The deciding book holds the leverage on its share of the equity.
+      6. The gap between the books' total and the position is sent as a limit order at the last close.
     """
 
-    plan: dict = {}
-    books: int = 3
-    lag: str = "3h"
-    flat_band: float = 0.05
-    max_leverage: float = 2.0
+    plan: dict = {}  # - planned leverage by decision time (ns) and symbol
+    books: int = 3  # - number of books the position is split into
+    lag: str = "3h"  # - how far back the equity used to rescale a leverage is taken
+    flat_band: float = 0.05  # - threshold below which a leverage is set to 0
+    max_leverage: float = 2.0  # - cap on each book's leverage, long or short
+    _held: dict  # - each book's position, by symbol
+    _times: list[int]  # - times (ns) when the equity was recorded
+    _equity: list[float]  # - equity recorded at each time in `_times`
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         initializer.set_base_subscription(DataType.OHLC["1Min"])
@@ -66,15 +83,16 @@ class PlannedBooks(IStrategy):
 
 
 class TestLimit:
-    # - with bars at one price, an order can rest until the next decision, which cancels it
+    # - bars shared by both runs. 60% of bars stay flat, so a limit order can rest until the next decision cancels
+    # - the order.
     panel = Panel(seed=11, flat=0.6)
-    # - decision minutes of each hour (one second before the bar's end); leverages drawn per symbol, some left out
+    # - decision minutes of each hour, one second before the bar's end. Leverages are drawn per symbol, some left out.
     minutes = (29, 58, 59)
-    hours = range(2, 34)
+    hours = range(2, 34)  # - hours of the plan, from the start of the panel
 
     def decisions(self) -> dict[tuple[int, str], float]:
         """
-        Decision time (ns) and symbol to the deciding book's leverage.
+        Leverage of the deciding book per decision time (ns) and symbol.
         """
         rng = np.random.default_rng(3)
         day = pd.Timestamp(self.panel.start)

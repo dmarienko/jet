@@ -1,8 +1,8 @@
 """
-Universes built from data outside the bars: the perpetuals of a venue's largest assets by market cap.
+Universes built from data other than the bars, such as the perpetuals of a venue's largest assets by market cap.
 """
 
-import re
+import datetime
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -56,34 +56,44 @@ _DEFAULT_BLACKLIST = (
 @dataclass(frozen=True)
 class MarketCap:
     """
-    An asset's market cap as a ranking reads it before a day: the median of its last `stamps` stamps, a stamp under
-    1 / `clean_factor` or over `clean_factor` times the asset's median over the last `clean_stamps` stamps left out first
-    (that longer median when all are left out); an asset needs a stamp at the last one. Written
-    `MarketCap(stamps=7)`; read from the data's `aux["caps"]` (timestamp, asset, value).
+    Market capitalization used by Top to rank assets.
+
+    Calculated for each asset on each day, from its cap records (data.aux["caps"]) before that day:
+
+      1. Long-term median: median of the last `clean_stamps` records.
+      2. Take the last `stamps` records and drop those more than `clean_factor` times above or below
+         the long-term median.
+      3. Capitalization: median of the records left, or the long-term median if none are left.
+
+    An asset with no record at the latest record time before the day is not ranked.
+
+    Example: MarketCap(stamps=7)
     """
 
-    stamps: int = 7
-    clean_stamps: int = 30
-    clean_factor: float = 2.0
-    lookback_days: int = 10
-    margin_days: int = 3
+    stamps: int = 7  # - number of recent records for calculating median capitalization
+    clean_stamps: int = 30  # - number of recent records for the long-term median (0: no records dropped)
+    clean_factor: float = 2.0  # - records more than clean_factor times away from the long-term median are dropped
+    lookback_days: int = 10  # - minimal number of days of records loaded before the day
+    margin_days: int = 3  # - extra days of records loaded beyond max(stamps, clean_stamps)
 
     @property
     def span(self) -> pd.Timedelta:
         """
-        How far before a day its ranking reads the stamps.
+        How far before a day the cap records are read.
         """
         return pd.Timedelta(days=max(self.lookback_days, max(self.stamps, self.clean_stamps) + self.margin_days))
 
     def table(self, caps: pd.DataFrame) -> pd.DataFrame:
         """
-        The caps (timestamp, asset, value) as one table: a row per stamp, a column per asset, the stamp's last value.
+        Cap records (timestamp, asset, value) as one table, with a row per timestamp and a column per asset. Several values
+        of one asset at one timestamp keep the last.
         """
         return caps.pivot_table(index="timestamp", columns="asset", values="value", aggfunc="last").sort_index()
 
     def ranked(self, table: pd.DataFrame, before: pd.Timestamp) -> dict[str, float] | None:
         """
-        Each asset's ranking cap from the stamps of `table` (MarketCap.table) before `before`; None when there is none.
+        Capitalization of each asset from the records of `table` (MarketCap.table) before `before`. Returns None when there
+        are no records.
         """
         start = before - self.span
         a, b = table.index.searchsorted(start, side="left"), table.index.searchsorted(before, side="left")
@@ -106,8 +116,8 @@ class MarketCap:
     @staticmethod
     def _median(x: np.ndarray) -> np.ndarray:
         """
-        Each column's median of its known values, NaN for none: the middle one, or the two middle ones added and
-        halved, as pandas' median (numpy's nanmedian) gives it.
+        Median of each column's known values, NaN for a column with none. Gives the middle value, or the two middle values
+        added and halved, as pandas' median (numpy's nanmedian) does.
         """
         n = (~np.isnan(x)).sum(axis=0)
         s = np.sort(x, axis=0)
@@ -122,48 +132,86 @@ class MarketCap:
 @dataclass(frozen=True)
 class RebuildTimes:
     """
-    When a universe's list is rebuilt, as Top's `every` spells it:
+    When Top rebuilds its list, parsed from Top's `every`.
 
-    - "1d at HH:MM:SS": each day at that time;
-    - "1w on SUN at HH:MM:SS" (MON, TUE, WED, THU, FRI, SAT or SUN): each week on that day at that time;
-    - "1mo at HH:MM:SS": on the first day of each month at that time.
+    Accepted spellings, with n a whole number from 1 up:
 
-    HH:MM is read as HH:MM:00. Any other spelling raises, "1M" among them: tools read it as months or as minutes.
+      1. "<n>d at HH:MM": every n days.
+      2. "<n>w on SUN at HH:MM": every n weeks on that day (MON to SUN).
+      3. "<n>mo at HH:MM": on the first day of every n-th month.
+      4. "<n>q at HH:MM": on the first day of every n-th quarter (January, April, July, October).
+      5. "<n>y at HH:MM": on 1 January of every n-th year.
+
+    The time can also be written HH:MM:SS. Periods are counted from 1 January 1970.
+    So "3mo" and "1q" rebuild in January, April, July and October, and "2d" every other day from 1 January 1970.
+    Any other spelling raises an error, "1M" included: tools read "1M" either as months or as minutes.
+
+    Example: RebuildTimes.of("1w on SUN at 00:00:30")
     """
 
-    period: str
-    at_ns: int
-    weekday: int = 0
+    count: int  # - number of units between rebuilds
+    unit: str  # - unit of the period: "d" (days), "w" (weeks), "mo" (months), "q" (quarters) or "y" (years)
+    at_ns: int  # - time of day of the rebuild, in ns from midnight
+    weekday: int = 0  # - day of the weekly rebuild, 0 for Monday to 6 for Sunday
 
-    DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
-    SPELLING = re.compile(r"(1d|1w on (MON|TUE|WED|THU|FRI|SAT|SUN)|1mo) at (\d{1,2}):(\d{2})(?::(\d{2}))?")
+    MONTHS = {"mo": 1, "q": 3, "y": 12}  # - number of months in each unit counted in months
+    UNITS = ("d", "w", *MONTHS)  # - accepted units of the period
+    DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")  # - day names accepted after "on"
+    EPOCH = pd.Timestamp("1970-01-01")  # - day the periods are counted from
 
     @classmethod
     def of(cls, every: str) -> "RebuildTimes":
-        m = cls.SPELLING.fullmatch(every.strip())
-        if m is None or int(m[3]) > 23 or int(m[4]) > 59 or int(m[5] or 0) > 59:
-            raise ValueError(f"every={every!r}: write '1d at HH:MM:SS', '1w on SUN at HH:MM:SS' (MON .. SUN) or '1mo at HH:MM:SS' (the first day of each month)")  # fmt: skip
-        at = (int(m[3]) * 60 + int(m[4])) * 60 + int(m[5] or 0)
-        return cls(m[1].split()[0], at * 1_000_000_000, cls.DAYS.index(m[2]) if m[2] else 0)
+        words = every.lower().split()
+        try:
+            match words:
+                case [period, "at", time]:
+                    day = None
+                case [period, "on", day, "at", time]:
+                    day = day.upper()
+                case _:
+                    raise ValueError
+            unit = period.lstrip("0123456789")
+            count = int(period[: len(period) - len(unit)])
+            at = datetime.time.fromisoformat(time)
+            if count < 1 or unit not in cls.UNITS or (unit == "w") != (day is not None):
+                raise ValueError
+            weekday = 0 if day is None else cls.DAYS.index(day)
+        except ValueError:
+            raise ValueError(f"every={every!r}: write '<n>d at HH:MM', '<n>w on SUN at HH:MM' (MON to SUN), '<n>mo at HH:MM', '<n>q at HH:MM' or '<n>y at HH:MM', with n = 1, 2, ...") from None  # fmt: skip
+        seconds = (at.hour * 60 + at.minute) * 60 + at.second
+        return cls(count, unit, seconds * 1_000_000_000 + at.microsecond * 1_000, weekday)
 
     def period_of(self, day: pd.Timestamp) -> pd.Timestamp:
         """
-        The first day of the period holding `day` (a midnight): the day itself, the week's rebuild day on or before
-        it, or the month's first day.
+        First day of the period that holds `day` (a midnight).
         """
-        if self.period == "1w":
-            return day - pd.Timedelta(days=(day.weekday() - self.weekday) % 7)
-        if self.period == "1mo":
-            return day.replace(day=1)
-        return day
+        match self.unit:
+            case "d":
+                return day - pd.Timedelta(days=(day - self.EPOCH).days % self.count)
+            case "w":
+                # - week 0 starts on the first rebuild day on or after EPOCH
+                first = self.EPOCH + pd.Timedelta(days=(self.weekday - self.EPOCH.weekday()) % 7)
+                weeks = (day - first).days // 7
+                return first + pd.Timedelta(weeks=weeks - weeks % self.count)
+            case _:
+                months = (day.year - self.EPOCH.year) * 12 + day.month - 1
+                months -= months % (self.count * self.MONTHS[self.unit])
+                return pd.Timestamp(year=self.EPOCH.year + months // 12, month=months % 12 + 1, day=1)
 
     def times(self, first: int, last: int) -> list[pd.Timestamp]:
         """
-        The rebuild times of the periods from the one holding `first` (ns) to the last one starting at or before
-        `last`: the first time can come before `first`, its list then in force from `first` on.
+        Rebuild times from the period holding `first` (ns) to the last period starting at or before `last`.
+
+        The first rebuild time can come before `first`. Its list then applies from `first` on.
         """
         start = self.period_of(pd.Timestamp(first).normalize())
-        step = pd.DateOffset(months=1) if self.period == "1mo" else pd.Timedelta(days=7 if self.period == "1w" else 1)
+        match self.unit:
+            case "d":
+                step = pd.Timedelta(days=self.count)
+            case "w":
+                step = pd.Timedelta(weeks=self.count)
+            case _:
+                step = pd.DateOffset(months=self.count * self.MONTHS[self.unit])
         out = []
         while start.value <= last:
             out.append(start + pd.Timedelta(self.at_ns, "ns"))
@@ -174,32 +222,38 @@ class RebuildTimes:
 @dataclass(frozen=True, eq=False)
 class Top(Expr):
     """
-    The perpetuals quoted in `quote` of the `n` largest assets `by` market cap among the venue's, rebuilt at the times
-    of `every` (RebuildTimes: "1d at 00:00:30", "1w on SUN at 00:00:30", "1mo at 00:00:30"), each list ranked on the
-    caps stamped before its rebuild day:
+    Universe of the `n` largest assets by market capitalization, traded as perpetuals.
 
-    - the venue's own perpetuals listed then (Qubx's lookup), one per asset (its plain-unit one when it has two; a
-      `per_thousand` prefix names an asset quoted per thousand units), cap rows starting with an `excluded_prefixes`
-      left out;
-    - with daily bars in the last `history` (aux["daily_bars"]), not all at one price over the last `stale`;
-    - listed at least `min_age`; no stablecoin (USD twice in the symbol); no asset of `blacklist`.
+    At each rebuild time given by `every`:
 
-    Evaluates to symbols x bars: a list holds from the bar its rebuild time falls in (the first bar for the list of the
-    period the data starts in) to the bar of the next rebuild.
+      1. Rank the assets by `by`, from market caps recorded before the rebuild day.
+      2. Take the venue's perpetuals quoted in `quote` and listed at the rebuild, one per asset: of PEPEUSDT and
+         1000PEPEUSDT, PEPEUSDT.
+      3. Leave out stablecoins (USD twice in the symbol) and the symbols that fail the filters below.
+      4. Keep the first `n`.
+
+    A list applies from the bar its rebuild falls in until the bar of the next rebuild. The list of the period the data
+    starts in applies from the first bar. Evaluates to a (symbols, bars) mask.
+
+    Example: Top(20, by=MarketCap(stamps=7), every="1mo at 00:00:30")
     """
 
-    n: int
-    by: MarketCap
-    venue: str = "BINANCE.UM"
-    quote: str = "USDT"
+    n: int  # - number of assets in the universe
+    by: MarketCap  # - measure the assets are ranked by, largest first
+    venue: str = "BINANCE.UM"  # - exchange whose perpetuals are used, as named in Qubx's lookup
+    quote: str = "USDT"  # - quote currency of the perpetuals
+    # - when the list is rebuilt, e.g. "1d at 00:00:30", "2w on SUN at 00:00:30", "3mo at 00:00:30" (RebuildTimes)
     every: str = "1d at 00:00:30"
-    history: str = "5d"
-    stale: str = "2d"
-    min_age: str = "30d"
+    history: str = "5d"  # - period before the rebuild in which a symbol must have a daily bar
+    stale: str = "2d"  # - symbols whose daily bars over the last stale are all at one price are excluded
+    min_age: str = "30d"  # - minimal time since listing for a symbol to be included
+    # - assets never included (stablecoins, wrapped and staked tokens by default)
     blacklist: tuple[str, ...] = _DEFAULT_BLACKLIST
-    excluded_prefixes: tuple[str, ...] = ()
+    excluded_prefixes: tuple[str, ...] = ()  # - name prefixes of assets to exclude
+    # - symbol prefix of assets quoted per thousand units, e.g. "1000" in 1000PEPEUSDT (None: no such symbols)
     per_thousand: str | None = None
-    lists: dict = field(default_factory=dict, compare=False, repr=False)
+    lists: dict = field(default_factory=dict, compare=False, repr=False)  # - cache of built lists, by rebuild time
+    # - caps and daily bars the cached lists were built from
     tables: list = field(default_factory=list, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -212,7 +266,7 @@ class Top(Expr):
     @property
     def at_ns(self) -> int:
         """
-        How far into its day (ns) a list is rebuilt.
+        Time of day of the rebuild, in ns from midnight.
         """
         return self.rebuilds.at_ns
 
@@ -233,10 +287,14 @@ class Top(Expr):
 
     def lists_between(self, caps: pd.DataFrame, daily_bars: pd.DataFrame, first: int, last: int) -> dict[pd.Timestamp, list[str]]:  # fmt: skip
         """
-        The list of each rebuild time (RebuildTimes.times) from the period holding `first` (ns) to the last one starting
-        at or before `last`, largest first: the pick at that time, or the list before kept when no cap is stamped before
-        the rebuild day. Kept in `lists` for these two tables: asked again on them (load, then a run), the kept lists
-        are returned.
+        Lists at the rebuild times (RebuildTimes.times) from the period holding `first` (ns) to the last one starting at or
+        before `last`, each with the largest asset first.
+
+          1. At each rebuild time, pick the list.
+          2. When no cap is recorded before the rebuild day, keep the previous list.
+
+        The lists are kept in `lists` for these two tables. Asked again on the same tables (load, then a run), the kept
+        lists are returned.
         """
         from qubx.utils.time import convert_tf_str_td64
 
@@ -259,15 +317,16 @@ class Top(Expr):
 
     def reads_from(self, first: int) -> pd.Timestamp:
         """
-        The earliest time the caps and the daily bars are read for the lists from `first` (ns) on: before the rebuild
-        day of the period `first` falls in.
+        Earliest time the caps and daily bars are read from, for the lists from `first` (ns) on. The time lies before the
+        rebuild day of the period `first` falls in.
         """
         day = self.rebuilds.times(first, first)[0].normalize()
         return day - max(self.by.span, pd.Timedelta(self.history))
 
     def pick(self, table: pd.DataFrame, daily: dict[str, tuple[np.ndarray, np.ndarray]], day: pd.Timestamp, now: pd.Timestamp, ns) -> list[str] | None:  # fmt: skip
         """
-        The list rebuilt at `now` on `day` (symbols, largest first); None when no cap is stamped before the day.
+        List rebuilt at `now` on `day`, as symbols with the largest asset first. Returns None when no cap is recorded before
+        the day.
         """
         from qubx.core.basics import MarketType
         from qubx.core.lookups import lookup
@@ -304,7 +363,8 @@ class Top(Expr):
         return base
 
     def _has_history(self, bars: tuple[np.ndarray, np.ndarray] | None, now: pd.Timestamp, ns) -> bool:
-        # - a daily bar in [now - history, now]; not all bars since now - stale at one price
+        # - a symbol needs a daily bar in [now - history, now], and its daily bars since now - stale must not all be
+        # - at one price
         if bars is None:
             return False
         times, ohlc = bars

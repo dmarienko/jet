@@ -1,11 +1,16 @@
 """
-The Limit tactic on the exchange (jet.engine.exchange) with a staggered target: `books` books each hold a leverage,
-one book re-decides at each decision, and the gap between the books' total and the position is traded with one limit
-order at the last price; the order left from the last decision is cancelled first.
+The Limit tactic on the exchange (jet.engine.exchange), with a staggered target.
 
-At a decision with a leverage for the deciding book: the equity is recorded; the book's leverage, set on the equity
-`lag` earlier, is restated on today's equity, zeroed when within `flat_band`, capped at `max_leverage` (0: no cap); the
-book holds that leverage of its share of today's equity in symbols.
+`books` books each hold a leverage, and one book decides again at each decision. The gap between the books' total and
+the position is traded with one limit order at the last price, after the order left from the last decision is
+cancelled.
+
+At a decision with a leverage for the deciding book:
+
+  1. The equity is recorded.
+  2. The book's leverage, set on the equity `lag` earlier, is restated on today's equity.
+  3. The leverage is set to 0 when within `flat_band`, and capped at `max_leverage` (0: no cap).
+  4. The book holds that leverage of its share of today's equity.
 """
 
 from enum import IntEnum
@@ -18,7 +23,7 @@ from jet.engine.exchange import OrderKind, Struct, cancel_all, equity, on_grid, 
 
 
 class Tag(IntEnum):
-    ORDER = 0
+    ORDER = 0  # - limit order trading the gap to the target
 
 
 @structref.register
@@ -33,13 +38,25 @@ class BooksType(Struct):
 
 class LimitRules(structref.StructRefProxy):
     """
-    - `leverage` (bars x symbols): the deciding book's leverage at the decision closing that bar, NaN for none (the
-      decision then does nothing); `book` (bars): which of the `books` decides then.
-    - `lag` (ns): how far back the equity the leverage is set on is; `flat_band`; `max_leverage` (0: none).
-    - `universe` (bars x symbols, 1: in it).
+    Limit strategy parameters as the engine reads them.
+
+    Several books share the target. At each decision with a `leverage`:
+
+      1. The deciding book (`book`) sets its leverage on the equity `lag` earlier.
+      2. The leverage is restated on today's equity, set to 0 within `flat_band` and capped at `max_leverage`.
+      3. One limit order trades the gap between the books' total and the position.
     """
 
-    FIELDS = ("leverage", "book", "books", "lag", "flat_band", "max_leverage", "universe")
+    FIELDS = (
+        # - new leverage of the deciding book at each bar's decision (NaN: no change), shape (bars, symbols)
+        "leverage",
+        "book",  # - index of the deciding book at each bar
+        "books",  # - number of books
+        "lag",  # - age (ns) of the equity used to set a book's leverage
+        "flat_band",  # - absolute leverage below which a book's leverage is set to 0
+        "max_leverage",  # - max absolute leverage of a book (0: no cap)
+        "universe",  # - 1 where the symbol is in the universe, shape (bars, symbols)
+    )
 
     def __new__(cls, leverage, book, books, lag, flat_band, max_leverage, universe):
         return structref.StructRefProxy.__new__(
@@ -49,11 +66,15 @@ class LimitRules(structref.StructRefProxy):
 
 class Books(structref.StructRefProxy):
     """
-    `held` (symbols x books): each book's quantity; the equity at each decision (`hist_time`, `hist_equity`, `n_hist` of
-    them).
+    Book positions during a run, and the equity at each decision.
     """
 
-    FIELDS = ("held", "hist_time", "hist_equity", "n_hist")
+    FIELDS = (
+        "held",  # - position of each book, shape (symbols, books)
+        "hist_time",  # - time (ns) of each decision
+        "hist_equity",  # - equity at each decision
+        "n_hist",  # - number of decisions recorded
+    )
 
     @classmethod
     def empty(cls, n: int, n_books: int, n_decisions: int) -> "Books":

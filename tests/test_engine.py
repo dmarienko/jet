@@ -1,6 +1,8 @@
 """
-The engine fills orders as Qubx's simulated exchange does: a resting limit at its own price as maker once the quote
-reaches it; a limit that crosses the quote when placed at the quote as taker, before the tactic goes on.
+The engine fills orders as Qubx's simulated exchange does.
+
+  1. A resting limit fills at its own price, as maker, once the quote reaches the limit.
+  2. A limit that crosses the quote when placed fills at the quote, as taker, before the tactic goes on.
 """
 
 import numpy as np
@@ -9,7 +11,7 @@ from jet import Array, Fees, Ladder, MarketData, SimulationSettings, Simulator, 
 
 
 class TestFills:
-    MAKER, TAKER = 0.0002, 0.0005
+    MAKER, TAKER = 0.0002, 0.0005  # - maker and taker fees as fractions
 
     def run(self, bars: list[tuple[float, float, float, float]], entry_bars: int = 1, levels: tuple[float, ...] = (-0.02,)):  # fmt: skip
         o, h, lo, c = (np.array([[b[i] for b in bars]]) for i in range(4))
@@ -27,7 +29,7 @@ class TestFills:
         return Simulator(data, SimulationSettings(capital=10_000.0)).run(strategy).fills
 
     def test_first_bid_fills_at_its_price_as_maker(self) -> None:
-        # - bid at 100 x 0.99 = 99; the next bar falls to 98.9 (an add at 99 x 0.98 = 97.02 is not reached)
+        # - bid at 100 x 0.99 = 99. The next bar falls to 98.9, so an add at 99 x 0.98 = 97.02 is not reached.
         fills = self.run([(100, 100, 100, 100), (100, 100, 98.9, 99.5), (99.5, 99.5, 99.5, 99.5)])
         first = fills.iloc[0]
         assert (first["tag"], first["price"], first["taker"], first["qty"]) == ("first", 99.0, False, 1.01)

@@ -1,7 +1,9 @@
 """
-Qubx's indicators through `Qubx(function, source, ...)`: equal to the same indicators made by a Qubx strategy at its
-first decision and fed the series update by update (jet.qx.SeriesReplay.qubx_span against the PerUpdate oracle), and a
-strategy trading on them equal to a Qubx run of it, fill by fill.
+Qubx's indicators through `Qubx(function, source, ...)`.
+
+  1. Each indicator equals the same indicator made by a Qubx strategy at its first decision and fed the series update
+     by update (jet.qx.SeriesReplay.qubx_span against PerUpdate).
+  2. A strategy trading on indicators gives the same fills as a Qubx run of the strategy.
 """
 
 import numpy as np
@@ -19,7 +21,7 @@ from jet.qx import QubxReplay, SeriesReplay
 
 
 class TestQubxOnWholeBars:
-    M = 60_000_000_000
+    M = 60_000_000_000  # - one minute in ns
     # - indicator: (expression, outputs besides the main one)
     cases = {
         "adx": (Qubx(ta.adx, ohlc, 14), ["dim", "dip"]),
@@ -103,9 +105,13 @@ class TestQubxOnWholeBars:
 
 class IndicatorSignals(PlannedSignals):
     """
-    Long where rsi(14) of the close is under 35 while super_trend(22, 3) is up, short where rsi is over 65 while it is
-    down; both made at the first decision on the series the context holds.
+    Qubx strategy trading on rsi(14) of the close and super_trend(22, 3).
+
+    The strategy goes long where rsi is under 35 while super_trend is up, and short where rsi is over 65 while
+    super_trend is down. Both indicators are made at the first decision, on the series the context holds.
     """
+
+    _made: dict  # - rsi and super_trend per instrument, created at the instrument's first decision
 
     def on_start(self, ctx: IStrategyContext) -> None:
         self._made = {}
@@ -125,8 +131,8 @@ class IndicatorSignals(PlannedSignals):
 
 
 class TestQubxInARun:
-    panel = Panel()
-    volatility = {"BTCUSDT": 90.0, "ETHUSDT": 7.0}
+    panel = Panel()  # - bars shared by the Jet and Qubx runs
+    volatility = {"BTCUSDT": 90.0, "ETHUSDT": 7.0}  # - volatility per symbol (in price) for stops and takes
 
     def jet_strategy(self) -> Strategy:
         p = self.panel

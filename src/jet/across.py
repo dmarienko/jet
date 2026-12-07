@@ -9,9 +9,10 @@ from numba import njit
 @njit(cache=True)
 def median_by_bar(rows, member):
     """
-    Per bar, the median of the known values of the symbols where `member` holds (np.median's: the middle value, or the
-    mean of the two middle ones); NaN when there is none. `rows` and `member` are (bars, symbols): a bar's symbols side by
-    side in memory; the values are sorted in place, the medians as np.median gives them.
+    Per bar, the median of the known values of the symbols where `member` holds (NaN when there is none).
+
+    `rows` and `member` are (bars, symbols), so a bar's symbols sit side by side in memory. The values are sorted in
+    place. The median is np.median's: the middle value, or the mean of the two middle ones.
     """
     bars, n = rows.shape
     out = np.full(bars, np.nan)
@@ -37,7 +38,7 @@ def median_by_bar(rows, member):
 @njit(cache=True)
 def forward_filled(x):
     """
-    Each row of `x` with a NaN replaced by the last known value before it in the row (NaN before the first).
+    Each row of `x`, with a NaN replaced by the last known value before it in the row (NaN before the first).
     """
     out = np.empty_like(x)
     for c in range(x.shape[0]):

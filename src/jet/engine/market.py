@@ -1,21 +1,30 @@
 """
-The Market tactic on the exchange (jet.engine.exchange): a signal sets the symbol's target, the gap is traded at the
-market, sized by fixed risk, with BySide Stop and Take orders resting at the venue. Written after Qubx's FixedRiskSizer
-and its risk trackers controlled on the broker side (qubx.trackers).
+The Market tactic on the exchange (jet.engine.exchange).
 
-At a decision: every symbol with a signal (+1 long, -1 short) and a volatility gets a target first, then each symbol's gap
-is sent as a market order in turn. The target is the capital at risk over the stop's distance: sign x min(equity x risk /
-|stop / entry - 1|, inf) / entry / split, on the lot grid; the entry is the quote (ask for a long), the stop and take
-`stop_mult` and `take_mult` volatilities away from it.
+A signal sets the symbol's target, and the gap is traded at the market. Stop and Take orders from BySide rest at the
+venue. Written after Qubx's FixedRiskSizer, InverseVolatilitySizer and its risk trackers controlled on the broker side
+(qubx.trackers).
 
-A side's Stop and Take are placed once the position reaches that side's target (to within the minimum size), as a
-stop order filled at its own price and a limit; a fill that leaves the position under the minimum size ends that
-side's tracking and cancels its other order.
+At a decision:
 
-Before the signals, on each symbol of the universe: the Exit blocks whose condition holds keep new positions of their
-sides off for their `block_entry` and close a position of their side at the market; then the TimeExit blocks of the
-position's side close it at the market once it is `after` old (its age counted from the bar of the deal that opened
-it, Qubx's episode start). A symbol closed this way can open again on a signal of the same decision.
+  1. On each symbol of the universe, the Exit blocks whose condition holds keep new positions of their sides off for
+     their `block_entry`, and close a position of their side at the market.
+  2. The TimeExit blocks of the position's side close the position at the market once it is `after` old. The age is
+     counted from the bar of the deal that opened the position (Qubx's episode start).
+  3. Every symbol with a signal (+1 long, -1 short), and a volatility when a stop or take is measured in one, gets a
+     target. The entry is the quote (the ask for a long). The stop and take are `stop_mult` and `take_mult` times
+     `vol` away from the entry.
+  4. FixedRisk sizes the target as the capital at risk over the stop's distance: sign x min(equity x risk / |stop /
+     entry - 1|, inf) / entry / split. InverseVolatility sizes the target as equity x risk / volatility x signal /
+     split / close. Either target is rounded down to the lot.
+  5. Each symbol's gap to its target is sent as a market order, symbol by symbol.
+
+`split` is the number of symbols in the universe when the sizer divides by it, else 1. A symbol closed in steps 1 or 2
+can open again on a signal of the same decision.
+
+A side's Stop and Take are placed once the position reaches that side's target (to within the minimum size), as a stop
+order filled at its own price and a limit. A fill that leaves the position under the minimum size ends that side's
+tracking and cancels the other order.
 """
 
 from enum import IntEnum
@@ -28,10 +37,10 @@ from jet.engine.exchange import OrderKind, Rare, Struct, cancel, equity, least_s
 
 
 class Tag(IntEnum):
-    ENTRY = 0
-    STOP = 1
-    TAKE = 2
-    EXIT = 3
+    ENTRY = 0  # - market order moving the position to the target
+    STOP = 1  # - stop-loss order
+    TAKE = 2  # - take-profit limit order
+    EXIT = 3  # - market order closing the position (TimeExit or Exit)
 
 
 @structref.register
@@ -46,22 +55,29 @@ class TrackersType(Struct):
 
 class MarketRules(structref.StructRefProxy):
     """
-    - `signal` (bars x symbols): +1 long, -1 short at the decision closing that bar, 0 none; `vol` (bars x symbols): the
-      volatility the stop and take are measured in at that decision.
-    - `sizing`: 0 FixedRisk (`risk`: share of equity lost at the stop), 1 InverseVolatility (`risk`: the target
-      risk; `volatility`, `price` (bars x symbols): the annualized volatility and the close a decision sizes on).
-    - `divide`: 1 to divide the target by the number of symbols in the universe at the decision.
-    - `stop_mult`, `take_mult`: per side (long, short), volatilities from the entry; NaN or 0 for none.
-    - `time_after` (ns): the TimeExit blocks; `time_side` (blocks x 2, 1: the block applies to longs, shorts).
-    - `exit_when` (blocks x bars x symbols): the Exit blocks' conditions, already read only at their `every`;
-      `exit_block` (ns): how long each keeps new positions off; `exit_side` (blocks x 2) as `time_side`.
-    - `universe` (bars x symbols, 1: in it); `bar_ns`: the bar a position's age counts from.
+    Market strategy parameters as the engine reads them.
     """
 
     FIELDS = (
-        "signal", "vol", "sizing", "risk", "divide", "volatility", "price", "stop_mult", "take_mult", "time_after",
-        "time_side", "exit_when", "exit_block", "exit_side", "universe", "bar_ns",
-    )  # fmt: skip
+        "signal",  # - side at each bar's decision (+1 long, -1 short, 0 none), shape (bars, symbols)
+        "vol",  # - volatility stops and takes are measured in, shape (bars, symbols), empty when not used
+        "sizing",  # - sizer: 0 FixedRisk, 1 InverseVolatility
+        "risk",  # - FixedRisk share of equity lost at the stop, or InverseVolatility target risk
+        "divide",  # - 1 to divide the target by the number of symbols in the universe
+        # - annualized volatility for InverseVolatility sizing, shape (bars, symbols), empty for FixedRisk
+        "volatility",
+        "price",  # - close price for InverseVolatility sizing, shape (bars, symbols), empty for FixedRisk
+        "stop_mult",  # - stop distance from entry in units of vol, for long and short (0: no stop)
+        "take_mult",  # - take distance from entry in units of vol, for long and short (0: no take)
+        "time_after",  # - position age (ns) at which each TimeExit closes the position
+        "time_side",  # - 1 where a TimeExit applies to the side (long, short), shape (blocks, 2)
+        # - conditions of the Exit blocks, shape (blocks, bars, symbols), read only at each block's `every`
+        "exit_when",
+        "exit_block",  # - time (ns) new positions are blocked after each Exit triggers
+        "exit_side",  # - 1 where an Exit applies to the side (long, short), shape (blocks, 2)
+        "universe",  # - 1 where the symbol is in the universe, shape (bars, symbols)
+        "bar_ns",  # - bar length (ns)
+    )
 
     def __new__(cls, signal, vol, sizing, risk, divide, volatility, price, stop_mult, take_mult, time_after, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
@@ -72,15 +88,24 @@ class MarketRules(structref.StructRefProxy):
 
 class Trackers(structref.StructRefProxy):
     """
-    Per symbol and side (long, short): waiting for the position to reach `target`; tracked; `status` (0 open, 1 closed
-    by its stop or take, 2 closed otherwise); the ids of its stop and take and their prices; until when an Exit keeps
-    new positions of the side off. Per symbol: whether this decision trades it and to what.
+    Qubx's broker-side stop and take trackers (BrokerSideRiskController), per symbol and side.
+
+    Per-side arrays have shape (symbols, 2): long, short. act and act_target hold the trades of the current decision.
     """
 
     FIELDS = (
-        "waiting", "tracked", "status", "stop_id", "take_id", "target", "stop", "take", "blocked_until", "act",
-        "act_target",
-    )  # fmt: skip
+        "waiting",  # - 1 while waiting for the position to reach the target before placing stop and take
+        "tracked",  # - 1 while the side tracks a position
+        "status",  # - 0 open, 1 closed by stop or take, 2 closed otherwise
+        "stop_id",  # - order id of the stop (-1: none)
+        "take_id",  # - order id of the take (-1: none)
+        "target",  # - signed target position of the side
+        "stop",  # - stop price (NaN: none)
+        "take",  # - take price (NaN: none)
+        "blocked_until",  # - time (ns) until which new positions of the side are blocked by an Exit
+        "act",  # - 1 if the current decision trades the symbol
+        "act_target",  # - position the current decision trades the symbol to
+    )
 
     @classmethod
     def empty(cls, n: int) -> "Trackers":
@@ -100,7 +125,8 @@ Struct.define(Trackers, TrackersType)
 @njit(cache=True)
 def tracker_fill(ex, v, tr, r, c, tag, level, t):
     """
-    The long, then the short side's tracker on a fill of symbol c (qubx.trackers.riskctrl BrokerSideRiskController).
+    Updates the long, then the short side's tracker on a fill of symbol c (qubx.trackers.riskctrl
+    BrokerSideRiskController).
     """
     pos = ex.qty[c]
     min_size = v.min_size[c]
@@ -159,8 +185,8 @@ def on_leave(ex, v, tr, r, c):
 
 @njit(cache=True)
 def close(ex, v, tr, r, c, t):
-    # - the whole position back at the market (Qubx's ctx.trade(instrument, -position)); the trackers then end and
-    # - cancel its stop and take
+    # - closes the whole position at the market, as Qubx's ctx.trade(instrument, -position). The trackers then end and
+    # - cancel the position's stop and take.
     to_trade = on_grid(-ex.qty[c], v.lot_scale[c], False)
     if abs(to_trade) < least_size(ex, v, c, to_trade):
         ex.counts[Rare.UNDER_MINIMUM_BEFORE_TRADE.value] += 1

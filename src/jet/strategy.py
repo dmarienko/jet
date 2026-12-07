@@ -19,8 +19,8 @@ class Strategy:
     """
     - `schedule`: the timeframe decisions are made on, by default the data's; a decision falls at each bar's close,
       its last second (Qubx's schedule "1Min -1s" on 1m bars).
-    - `universe`: the coins that may be traded at each time (a bool expression over (time, coin), e.g. a Top, whose
-      lists change at the time of day it is rebuilt); None for all coins of the data.
+    - `universe`: the symbols that may be traded at each time (a bool expression over (time, symbol), e.g. a Top, whose
+      lists change at the time of day it is rebuilt); None for all symbols of the data.
     - `entry` + `size`: when to open and how much, as a fraction of a fixed equity of 1 (strategies with a ladder).
     - `target`: weight or leverage to hold (all others; not built yet).
     - `execution`: a named tactic.
@@ -57,7 +57,7 @@ class Strategy:
     @cached_property
     def entries(self) -> Expr:
         """
-        Where the entry rule may open: `entry` on a coin in the universe, outside the `block_entry` of an Exit whose
+        Where the entry rule may open: `entry` on a symbol in the universe, outside the `block_entry` of an Exit whose
         condition held there (read at its `every`).
         """
         listed = InUniverse()

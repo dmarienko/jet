@@ -1,5 +1,5 @@
 """
-A made-up panel of 1m bars for the parity tests: each coin a random walk on its venue's tick grid. The same bars run
+A made-up panel of 1m bars for the parity tests: each symbol a random walk on its venue's tick grid. The same bars run
 through Jet and through a Qubx simulation, and the fills of the two are compared one by one.
 """
 
@@ -76,7 +76,7 @@ class Panel:
         rows = lambda name: np.array([frames[s][name].to_numpy(np.float64) for s in self.symbols])  # noqa: E731
         ins = self.instruments
         return MarketData(
-            self.grid.values.astype(np.int64), list(self.symbols), rows("open"), rows("high"), rows("low"),
+            self.start, "1m", list(self.symbols), rows("open"), rows("high"), rows("low"),
             rows("close"), tick=np.array([i.tick_size for i in ins]), lot=np.array([i.lot_size for i in ins]),
             min_size=np.array([i.min_size for i in ins]), min_notional=np.array([i.min_notional for i in ins]),
         )  # fmt: skip
@@ -89,7 +89,7 @@ class Panel:
         """
         Jet's fills of `strategy`: time, symbol, signed quantity, price, fee.
         """
-        fills = self.jet_result(strategy).fills.rename(columns={"coin": "symbol"})
+        fills = self.jet_result(strategy).fills.rename(columns={"symbol": "symbol"})
         return self._sorted(fills[["time", "symbol", "qty", "price", "fee"]])
 
     def qubx_result(self, strategy):

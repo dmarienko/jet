@@ -2,10 +2,10 @@
 The Ladder tactic on the exchange (jet.engine.exchange), with the risk blocks and limit a ladder reads: Take, TimeExit,
 Exit and MaxPositions.
 
-At a decision (the end of a bar of the clock), in Qubx's order: the Exit blocks on every coin of the universe; then each
+At a decision (the end of a bar of the clock), in Qubx's order: the Exit blocks on every symbol of the universe; then each
 open ladder: the TimeExit blocks that close part of it (the adds still to come shrink by that part), the TimeExit
 blocks that close all of it, the adds not filled or resting, the take; then a first bid `first_below` under the last
-price on each coin whose `entry` holds (no position, not blocked, fewer than MaxPositions open), moved in place when one
+price on each symbol whose `entry` holds (no position, not blocked, fewer than MaxPositions open), moved in place when one
 already rests; first bids of the last decision whose entry no longer holds are cancelled.
 
 On a fill: a first buy starts a ladder with its adds at `add_levels` under the fill price, sized `add_sizes` times the
@@ -49,10 +49,10 @@ class LadderRules(structref.StructRefProxy):
     - `take_by_adds`: the Take's price as the average entry times this, one per number of adds filled (empty: no
       Take).
     - `time_after` (ns), `time_part`: the TimeExit blocks, those closing part first.
-    - `exit_when` (blocks x bars x coins): the Exit blocks' conditions, already read only at their `every`;
+    - `exit_when` (blocks x bars x symbols): the Exit blocks' conditions, already read only at their `every`;
       `exit_block` (ns): how long each keeps new entries off after it acts.
-    - `max_positions`; `entry` (bars x coins), `notional` (bars x coins: the first bid's size in cash);
-      `universe` (bars x coins, 1: in it); `bar_ns`: the clock's bar (a ladder's age counts from its first fill's bar).
+    - `max_positions`; `entry` (bars x symbols), `notional` (bars x symbols: the first bid's size in cash);
+      `universe` (bars x symbols, 1: in it); `bar_ns`: the clock's bar (a ladder's age counts from its first fill's bar).
     """
 
     FIELDS = (
@@ -69,10 +69,10 @@ class LadderRules(structref.StructRefProxy):
 
 class Ladders(structref.StructRefProxy):
     """
-    Per coin: whether a ladder is open, its bar, whether it takes adds, its first price and first-bid notional
-    (`unit`); the notional of the first bid resting (NaN: none) and whether one was made since the coin joined; the
+    Per symbol: whether a ladder is open, its bar, whether it takes adds, its first price and first-bid notional
+    (`unit`); the notional of the first bid resting (NaN: none) and whether one was made since the symbol joined; the
     ids of the first bid and the take; until when entries are blocked; whether this decision placed a first bid.
-    Per coin and TimeExit block: whether it acted; per coin, when the next TimeExit block acts (`due`). Per coin and level: price, quantity, quantity filled, the resting
+    Per symbol and TimeExit block: whether it acted; per symbol, when the next TimeExit block acts (`due`). Per symbol and level: price, quantity, quantity filled, the resting
     add's id, and the quantity filled under the add's order since the last first bid.
     """
 
@@ -141,7 +141,7 @@ def start(lad, r, c, price, qty, t):
 
 
 @njit(cache=True)
-def leave_coin(ex, lad, c):
+def leave_symbol(ex, lad, c):
     leave(ex, c)
     lad.on[c] = 0
 
@@ -150,7 +150,7 @@ def leave_coin(ex, lad, c):
 def after_fill(ex, v, lad, r, c, qty, price, tag, level, t):
     """
     The fill counted under its order's tag; a first buy starts a ladder, a sale that leaves less than the minimum size
-    ends it (and a coin asked to leave goes once flat). True when the fill started a ladder.
+    ends it (and a symbol asked to leave goes once flat). True when the fill started a ladder.
     """
     if tag == Tag.ADD:
         lad.tag_filled[c, level] += qty
@@ -167,7 +167,7 @@ def after_fill(ex, v, lad, r, c, qty, price, tag, level, t):
             cancel_all(ex, c)
             lad.on[c] = 0
     if ex.leaving[c] == 1 and ex.qty[c] == 0.0:
-        leave_coin(ex, lad, c)
+        leave_symbol(ex, lad, c)
     return started
 
 
@@ -369,7 +369,7 @@ def decide(ex, v, lad, r, k, t):
 
 @njit(cache=True)
 def on_join(ex, v, lad, r, c):
-    # - a coin joining the universe starts with no ladder and no first bid
+    # - a symbol joining the universe starts with no ladder and no first bid
     lad.on[c] = 0
     lad.entry_notional[c] = np.nan
     lad.entry_made[c] = 0

@@ -1,7 +1,7 @@
 """
-Values over (time, coin), written as expressions and computed only when a run evaluates them on market data.
+Values over (time, symbol), written as expressions and computed only when a run evaluates them on market data.
 
-An expression evaluates to a numpy array of shape (coins, bars), (1, bars) for a value shared by all coins, or a Python
+An expression evaluates to a numpy array of shape (symbols, bars), (1, bars) for a value shared by all symbols, or a Python
 number. Numbers stay Python numbers until they meet an array, so numpy treats them as having no dtype of their own: a
 float32 array compared with -0.15 is compared in float32, as the same line written on numpy arrays would be.
 """
@@ -53,12 +53,12 @@ class Expr:
             return Const(value.item() if isinstance(value, np.generic) else value)
         raise TypeError(f"{type(value).__name__} is not an expression; wrap numpy arrays in jet.Array")
 
-    def _binary(self, symbol: str, other: Any, reflected: bool = False) -> "Expr":
+    def _binary(self, op: str, other: Any, reflected: bool = False) -> "Expr":
         if not isinstance(other, (Expr, bool, int, float, str, np.number, np.bool_)):
             # - another kind of block (e.g. a sizing) takes the operation
             return NotImplemented
         other = Expr.wrap(other)
-        return Binary(symbol, other, self) if reflected else Binary(symbol, self, other)
+        return Binary(op, other, self) if reflected else Binary(op, self, other)
 
     def __add__(self, other):
         return self._binary("+", other)
@@ -122,7 +122,7 @@ class Expr:
 
     def median(self, across: str = "universe") -> "Expr":
         """
-        Per bar, the median over the coins in the universe at that bar, of those with a value.
+        Per bar, the median over the symbols in the universe at that bar, of those with a value.
         """
         if across != "universe":
             raise NotImplementedError("median(across=...): the universe is built so far")
@@ -144,7 +144,7 @@ class Expr:
 @dataclass(frozen=True, eq=False)
 class Const(Expr):
     """
-    A number or a bool, the same at every time and coin.
+    A number or a bool, the same at every time and symbol.
     """
 
     value: bool | int | float
@@ -159,8 +159,8 @@ class Const(Expr):
 @dataclass(frozen=True, eq=False)
 class Array(Expr):
     """
-    Values computed elsewhere, already on the data's bars: shape (bars,) for one value per time shared by all coins,
-    or (coins, bars) in the data's coin order.
+    Values computed elsewhere, already on the data's bars: shape (bars,) for one value per time shared by all symbols,
+    or (symbols, bars) in the data's symbol order.
     """
 
     values: np.ndarray
@@ -170,11 +170,11 @@ class Array(Expr):
         v = self.values
         if v.ndim == 1 and v.shape[0] == data.bars:
             return v.reshape(1, -1)
-        if v.ndim == 2 and v.shape == (data.n_coins, data.bars):
+        if v.ndim == 2 and v.shape == (data.n_symbols, data.bars):
             return v
         raise ValueError(
-            f"{self.name}: shape {v.shape} is neither (bars,) = ({data.bars},) nor (coins, bars) = "
-            f"({data.n_coins}, {data.bars})"
+            f"{self.name}: shape {v.shape} is neither (bars,) = ({data.bars},) nor (symbols, bars) = "
+            f"({data.n_symbols}, {data.bars})"
         )
 
     def __repr__(self) -> str:
@@ -183,7 +183,7 @@ class Array(Expr):
 
 @dataclass(frozen=True, eq=False)
 class Binary(Expr):
-    symbol: str
+    op: str
     left: Expr
     right: Expr
 
@@ -201,29 +201,29 @@ class Binary(Expr):
     }
 
     def evaluate(self, data: Any) -> Any:
-        return self.FUNCTIONS[self.symbol](data.value(self.left), data.value(self.right))
+        return self.FUNCTIONS[self.op](data.value(self.left), data.value(self.right))
 
     def children(self) -> tuple[Expr, ...]:
         return (self.left, self.right)
 
     def __repr__(self) -> str:
-        return f"({self.left!r} {self.symbol} {self.right!r})"
+        return f"({self.left!r} {self.op} {self.right!r})"
 
 
 @dataclass(frozen=True, eq=False)
 class Unary(Expr):
-    symbol: str
+    op: str
     operand: Expr
 
     def evaluate(self, data: Any) -> Any:
         value = data.value(self.operand)
-        return -value if self.symbol == "-" else ~value
+        return -value if self.op == "-" else ~value
 
     def children(self) -> tuple[Expr, ...]:
         return (self.operand,)
 
     def __repr__(self) -> str:
-        return f"{self.symbol}{self.operand!r}"
+        return f"{self.op}{self.operand!r}"
 
 
 @dataclass(frozen=True, eq=False)
@@ -266,7 +266,7 @@ class PositionValue(Expr):
 @dataclass(frozen=True, eq=False)
 class Column(Expr):
     """
-    A column of the bars (`close`, `high`, ...) as a strategy reads it at its decisions: the coin's last value, carried
+    A column of the bars (`close`, `high`, ...) as a strategy reads it at its decisions: the symbol's last value, carried
     over bars with no data.
     """
 
@@ -282,7 +282,7 @@ class Column(Expr):
 @dataclass(frozen=True, eq=False)
 class QubxIndicator(Expr):
     """
-    A Qubx streaming indicator (`function` of qubx.ta.indicators) over `length` of a column of the coin's series, as a
+    A Qubx streaming indicator (`function` of qubx.ta.indicators) over `length` of a column of the symbol's series, as a
     Qubx strategy reads it at its decisions: the series is rebuilt as Qubx's context builds it (jet.qx.SeriesReplay).
     """
 
@@ -321,7 +321,7 @@ class Highest:
 @dataclass(frozen=True, eq=False)
 class Age(Expr):
     """
-    How much history the coin's series holds at a decision: from its oldest bar's open to the decision (ns), as a
+    How much history the symbol's series holds at a decision: from its oldest bar's open to the decision (ns), as a
     Qubx strategy reads it; compared with a length of time, e.g. `age >= "24h"`.
     """
 
@@ -360,7 +360,7 @@ class Lag(Expr):
 @dataclass(frozen=True, eq=False)
 class AcrossMedian(Expr):
     """
-    Per bar, the median of `x` over the coins in the universe at that bar that have a value.
+    Per bar, the median of `x` over the symbols in the universe at that bar that have a value.
     """
 
     x: Expr
@@ -368,7 +368,7 @@ class AcrossMedian(Expr):
     def evaluate(self, data: Any) -> np.ndarray:
         from jet.across import median_by_bar
 
-        v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_coins, data.bars))
+        v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
         return median_by_bar(np.ascontiguousarray(v.T), np.ascontiguousarray(data.universe.T))[None, :]
 
     def children(self) -> tuple[Expr, ...]:
@@ -398,7 +398,7 @@ class TrueWithin(Expr):
     length: str
 
     def evaluate(self, data: Any) -> np.ndarray:
-        flag = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.bool_), (data.n_coins, data.bars))
+        flag = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.bool_), (data.n_symbols, data.bars))
         n = data.bars_in(self.length)
         c = np.cumsum(flag, axis=1, dtype=np.int32)
         out = c.copy()
@@ -412,7 +412,7 @@ class TrueWithin(Expr):
 @dataclass(frozen=True, eq=False)
 class InUniverse(Expr):
     """
-    True where the coin is in the strategy's universe.
+    True where the symbol is in the strategy's universe.
     """
 
     def evaluate(self, data: Any) -> np.ndarray:
@@ -440,12 +440,12 @@ class Buckets(Expr):
 
     def evaluate(self, data: Any) -> np.ndarray:
         day = 86_400 * 1_000_000_000
-        v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_coins, data.bars))
+        v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
         kept = np.broadcast_to(np.asarray(data.value(self.among), dtype=np.bool_), v.shape) & ~np.isnan(v)
         days = (data.grid + data.decide_at) // day
         over = int(convert_tf_str_td64(self.over) // np.timedelta64(1, "ns")) // day
         out = np.full(v.shape, self.default)
-        # - the kept values in time order (a bar's coins in their order) and their days; a day's bars and the values of
+        # - the kept values in time order (a bar's symbols in their order) and their days; a day's bars and the values of
         # - the `over` days before it are slices of these
         k, c = np.nonzero(kept.T)
         if len(k) == 0:
@@ -468,7 +468,7 @@ class Buckets(Expr):
 
 class TakerImbalance:
     """
-    The coin's taker imbalance over `length`: (taker buy volume - taker sell volume) / volume of its last bars, the bar
+    The symbol's taker imbalance over `length`: (taker buy volume - taker sell volume) / volume of its last bars, the bar
     at the decision included, e.g. `TakerImbalance("15m")`.
     """
 
@@ -478,7 +478,7 @@ class TakerImbalance:
 
 class Ret:
     """
-    The coin's return over `length`: its close over its close `length` earlier, minus 1, e.g. `Ret("24h")`.
+    The symbol's return over `length`: its close over its close `length` earlier, minus 1, e.g. `Ret("24h")`.
     """
 
     def __new__(cls, length: str) -> Expr:
@@ -487,14 +487,14 @@ class Ret:
 
 class Bars:
     """
-    One coin's bars of `timeframe` from the data's series (MarketData `series`, e.g. daily bars read from storage with
-    more history than the data's own bars), e.g. `Bars("1d", coin="BTCUSDT")`. Values over them are computed on their
+    One symbol's bars of `timeframe` from the data's series (MarketData `series`, e.g. daily bars read from storage with
+    more history than the data's own bars), e.g. `Bars("1d", symbol="BTCUSDT")`. Values over them are computed on their
     own grid and read at each decision as of the last bar finished by then.
     """
 
-    def __init__(self, timeframe: str, coin: str) -> None:
+    def __init__(self, timeframe: str, symbol: str) -> None:
         self.timeframe = timeframe
-        self.coin = coin
+        self.symbol = symbol
 
     @property
     def close(self) -> "SeriesColumn":
@@ -543,7 +543,7 @@ class SeriesColumn(SeriesExpr):
         return data.series_frame(self.bars)[self.name].to_numpy(np.float64)
 
     def __repr__(self) -> str:
-        return f"Bars({self.bars.timeframe!r}, {self.bars.coin!r}).{self.name}"
+        return f"Bars({self.bars.timeframe!r}, {self.bars.symbol!r}).{self.name}"
 
 
 @dataclass(frozen=True, eq=False)

@@ -13,12 +13,12 @@ from jet.stats import CurveStats
 
 class Result:
     """
-    - `fills`: one row per fill: time, coin, signed quantity, price, fee, taker (bool), `tag` (the tactic's name for
+    - `fills`: one row per fill: time, symbol, signed quantity, price, fee, taker (bool), `tag` (the tactic's name for
       the order: a Ladder's first, add, take, sell; Market's entry, stop, take) and its `level`.
     - `equity`: per bar, cash plus the open positions at their marks, after the bar's decision; `pnl`: equity over
       the starting capital, minus 1.
     - `counts`: how often the engine's rare paths ran.
-    - `funding`: one row per funding payment: time, coin, amount received (negative when paid).
+    - `funding`: one row per funding payment: time, symbol, amount received (negative when paid).
     - `capital`, `first` (the first bar run), `maker`, `taker`: the run's.
     """
 
@@ -34,7 +34,7 @@ class Result:
         self.fills = pd.DataFrame(
             {
                 "time": pd.to_datetime(f[:, Fill.TIME].astype(np.int64)),
-                "coin": pd.Series(f[:, Fill.COIN].astype(np.int64)).map(dict(enumerate(data.coins))),
+                "symbol": pd.Series(f[:, Fill.SYMBOL].astype(np.int64)).map(dict(enumerate(data.symbols))),
                 "qty": f[:, Fill.QTY],
                 "price": f[:, Fill.PRICE],
                 "fee": f[:, Fill.FEE],
@@ -50,7 +50,7 @@ class Result:
         self.funding = pd.DataFrame(
             {
                 "time": pd.to_datetime(paid[:, 0].astype(np.int64)),
-                "coin": pd.Series(paid[:, 1].astype(np.int64)).map(dict(enumerate(data.coins))),
+                "symbol": pd.Series(paid[:, 1].astype(np.int64)).map(dict(enumerate(data.symbols))),
                 "amount": paid[:, 2],
             }
         )

@@ -1,8 +1,8 @@
 """
-Ladder against Qubx: while a coin's entry holds, a first bid rests under the last close (moved each decision); once it
+Ladder against Qubx: while a symbol's entry holds, a first bid rests under the last close (moved each decision); once it
 fills, two adds rest under the first fill's price and a take over the average entry, its price set by the adds filled
 (a buy cancels the take until the next decision); after 40 minutes half the position is sold at the market (the adds
-still to come halve), after 90 minutes all of it. One ladder open at a time: when one opens, the other coin's first
+still to come halve), after 90 minutes all of it. One ladder open at a time: when one opens, the other symbol's first
 bid is cancelled. Decisions one second before a bar's end.
 """
 
@@ -18,9 +18,9 @@ from jet import Array, Fees, Ladder, MaxPositions, Strategy, Take, TimeExit, pos
 
 
 @dataclass
-class CoinLadder:
+class SymbolLadder:
     """
-    One coin's ladder: open or not, its first fill's bar, its first-bid notional, its levels (price, quantity to buy,
+    One symbol's ladder: open or not, its first fill's bar, its first-bid notional, its levels (price, quantity to buy,
     filled, resting order) and what was bought under add orders; the first bid and the take resting; whether the half
     exit acted.
     """
@@ -43,7 +43,7 @@ class CoinLadder:
 class PlannedLadder(IStrategy):
     """
     The ladder above, with the first bid's notional a fixed share of the starting capital and the entry planned per
-    decision time and coin.
+    decision time and symbol.
     """
 
     plan: set = set()
@@ -63,8 +63,8 @@ class PlannedLadder(IStrategy):
 
     def on_start(self, ctx: IStrategyContext) -> None:
         n = len(self.levels)
-        self._coins = {
-            i: CoinLadder(
+        self._symbols = {
+            i: SymbolLadder(
                 level_price=[0.0] * n,
                 level_qty=[0.0] * n,
                 level_filled=[0.0] * n,
@@ -78,12 +78,12 @@ class PlannedLadder(IStrategy):
 
     def on_event(self, ctx: IStrategyContext, event) -> None:
         now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
-        for i, x in self._coins.items():
+        for i, x in self._symbols.items():
             if x.on:
                 self._run(ctx, i, x, now)
         opened = self._opened()
         entered = set()
-        for i, x in self._coins.items():
+        for i, x in self._symbols.items():
             if (now, i.symbol) not in self.plan or opened >= self.max_positions or x.on:
                 continue
             if any(self._tags.get(o.client_order_id, ("", 0))[0] != "first" for o in ctx.get_orders(i).values()):
@@ -91,7 +91,7 @@ class PlannedLadder(IStrategy):
             entered.add(i)
             self._first_bid(ctx, i, x, ctx.ohlc(i, "1Min")[0].close * (1 - self.first_below), self.capital * self.size)
             opened = self._opened()
-        for i, x in self._coins.items():
+        for i, x in self._symbols.items():
             if x.first is None or i in entered or x.on:
                 continue
             if self._live(ctx, i, x.first):
@@ -102,20 +102,20 @@ class PlannedLadder(IStrategy):
     def on_execution(self, ctx: IStrategyContext, instrument: Instrument, deal: Deal) -> None:
         order = ctx.find_order_by_id(deal.order_id)
         tag, level = self._placing if order is None or order.client_order_id not in self._tags else self._tags[order.client_order_id]  # fmt: skip
-        x = self._coins[instrument]
+        x = self._symbols[instrument]
         started = self._after_fill(ctx, instrument, x, deal, tag, level)
         if deal.amount <= 0:
             return
         if started:
             if self._opened() >= self.max_positions:
-                for o, y in self._coins.items():
+                for o, y in self._symbols.items():
                     if not y.on:
                         self._cancel(ctx, o, y.first)
                         y.notional = np.nan
             self._place_adds(ctx, instrument, x)
         self._cancel(ctx, instrument, x.take)
 
-    def _after_fill(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder, deal: Deal, tag: str, level: int) -> bool:  # fmt: skip
+    def _after_fill(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder, deal: Deal, tag: str, level: int) -> bool:  # fmt: skip
         if tag == "add":
             x.add_filled[level] += deal.amount
         started = False
@@ -129,7 +129,7 @@ class PlannedLadder(IStrategy):
                 x.on = False
         return started
 
-    def _start(self, x: CoinLadder, deal: Deal) -> None:
+    def _start(self, x: SymbolLadder, deal: Deal) -> None:
         t = deal.time.astype("datetime64[ns]").astype(np.int64).item()
         x.on, x.started, x.half_done = True, t - t % 60_000_000_000, False
         x.unit = deal.amount * deal.price if np.isnan(x.notional) else x.notional
@@ -138,7 +138,7 @@ class PlannedLadder(IStrategy):
             x.level_qty[k] = x.unit * size / x.level_price[k]
             x.level_filled[k] = 0.0
 
-    def _run(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder, now: int) -> None:
+    def _run(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder, now: int) -> None:
         age = now - x.started
         if not x.half_done and age >= pd.Timedelta(self.half_after).value:
             x.half_done = True
@@ -159,7 +159,7 @@ class PlannedLadder(IStrategy):
         self._place_adds(ctx, i, x)
         self._place_take(ctx, i, x)
 
-    def _place_adds(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder) -> None:
+    def _place_adds(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder) -> None:
         for k in range(len(self.levels)):
             if self._done(i, x, k) or self._live(ctx, i, x.level_order[k]):
                 continue
@@ -172,7 +172,7 @@ class PlannedLadder(IStrategy):
             x.level_order[k] = order
             x.level_qty[k] = x.level_filled[k] + order.quantity
 
-    def _place_take(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder) -> None:
+    def _place_take(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder) -> None:
         p = ctx.get_position(i)
         if self._live(ctx, i, x.take) or p.quantity < i.min_size:
             return
@@ -181,7 +181,7 @@ class PlannedLadder(IStrategy):
             n += 1
         x.take = self._send(ctx, i, -p.quantity, p.position_avg_price * self.takes[min(n, len(self.takes) - 1)], ("take", 0))  # fmt: skip
 
-    def _first_bid(self, ctx: IStrategyContext, i: Instrument, x: CoinLadder, price: float, notional: float) -> None:
+    def _first_bid(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder, price: float, notional: float) -> None:
         if self._live(ctx, i, x.first):
             ctx.cancel_order(client_order_id=x.first.client_order_id)
             order = self._send(ctx, i, notional / price, price, ("first", 0))
@@ -205,11 +205,11 @@ class PlannedLadder(IStrategy):
             self._tags[order.client_order_id] = tag
         return order
 
-    def _done(self, i: Instrument, x: CoinLadder, k: int) -> bool:
+    def _done(self, i: Instrument, x: SymbolLadder, k: int) -> bool:
         return x.level_qty[k] - x.level_filled[k] < i.lot_size / 2 or x.level_filled[k] >= x.level_qty[k]
 
     def _opened(self) -> int:
-        return sum(x.on for x in self._coins.values())
+        return sum(x.on for x in self._symbols.values())
 
     @staticmethod
     def _live(ctx: IStrategyContext, i: Instrument, order: Order | None) -> bool:
@@ -222,7 +222,7 @@ class PlannedLadder(IStrategy):
 
 class TestLadder:
     panel = Panel(seed=5)
-    # - (coin, first decision, last decision) of each stretch the entry holds, as "hours:minutes" into the panel
+    # - (symbol, first decision, last decision) of each stretch the entry holds, as "hours:minutes" into the panel
     entries = (
         ("BTCUSDT", "2:00", "2:30"), ("ETHUSDT", "2:10", "2:40"), ("ETHUSDT", "6:00", "6:20"),
         ("BTCUSDT", "6:05", "6:25"), ("BTCUSDT", "11:00", "11:20"), ("ETHUSDT", "15:00", "15:20"),
@@ -232,7 +232,7 @@ class TestLadder:
 
     def decisions(self) -> set[tuple[int, str]]:
         """
-        Decision times (ns, one second before a bar's end) and coins where the entry holds.
+        Decision times (ns, one second before a bar's end) and symbols where the entry holds.
         """
         day = pd.Timestamp(self.panel.start)
         at = lambda hm: day + pd.Timedelta(hours=int(hm.split(":")[0]), minutes=int(hm.split(":")[1]), seconds=59)  # noqa: E731

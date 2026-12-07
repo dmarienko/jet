@@ -5,7 +5,7 @@ order at the last price; the order left from the last decision is cancelled firs
 
 At a decision with a leverage for the deciding book: the equity is recorded; the book's leverage, set on the equity
 `lag` earlier, is restated on today's equity, zeroed when within `flat_band`, capped at `max_leverage` (0: no cap); the
-book holds that leverage of its share of today's equity in coins.
+book holds that leverage of its share of today's equity in symbols.
 """
 
 from enum import IntEnum
@@ -33,10 +33,10 @@ class BooksType(Struct):
 
 class LimitRules(structref.StructRefProxy):
     """
-    - `leverage` (bars x coins): the deciding book's leverage at the decision closing that bar, NaN for none (the
+    - `leverage` (bars x symbols): the deciding book's leverage at the decision closing that bar, NaN for none (the
       decision then does nothing); `book` (bars): which of the `books` decides then.
     - `lag` (ns): how far back the equity the leverage is set on is; `flat_band`; `max_leverage` (0: none).
-    - `universe` (bars x coins, 1: in it).
+    - `universe` (bars x symbols, 1: in it).
     """
 
     FIELDS = ("leverage", "book", "books", "lag", "flat_band", "max_leverage", "universe")
@@ -49,7 +49,7 @@ class LimitRules(structref.StructRefProxy):
 
 class Books(structref.StructRefProxy):
     """
-    `held` (coins x books): each book's quantity; the equity at each decision (`hist_time`, `hist_equity`, `n_hist` of
+    `held` (symbols x books): each book's quantity; the equity at each decision (`hist_time`, `hist_equity`, `n_hist` of
     them).
     """
 

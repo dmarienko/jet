@@ -19,7 +19,7 @@ from jet import Array, Fees, Limit, Stagger, Strategy, TimeExit
 
 class PlannedBooks(IStrategy):
     """
-    At each decision with a planned leverage for a coin: the equity is recorded, the deciding book holds the leverage
+    At each decision with a planned leverage for a symbol: the equity is recorded, the deciding book holds the leverage
     (on the equity `lag` earlier, restated on today's, zeroed within `flat_band`, capped at `max_leverage`) of its
     share of today's equity, and the gap to the books' total is sent as a limit at the last close.
     """
@@ -68,7 +68,7 @@ class PlannedBooks(IStrategy):
 class TestLimit:
     # - with bars at one price, an order can rest until the next decision, which cancels it
     panel = Panel(seed=11, flat=0.6)
-    # - decision minutes of each hour (one second before the bar's end); leverages drawn per coin, some left out
+    # - decision minutes of each hour (one second before the bar's end); leverages drawn per symbol, some left out
     minutes = (29, 58, 59)
     hours = range(2, 34)
 

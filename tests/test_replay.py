@@ -1,5 +1,5 @@
 """
-A coin's series and its indicators at a strategy's decisions, computed on whole bars (jet.qx.SeriesReplay), equal to
+A symbol's series and its indicators at a strategy's decisions, computed on whole bars (jet.qx.SeriesReplay), equal to
 feeding Qubx's own series and indicators update by update as a Qubx simulation does: history with a gap, minutes with
 no bar (flat bars), a join inside a minute, a span starting after a rejoin.
 """
@@ -65,7 +65,7 @@ class TestSeriesReplay:
     M = 60_000_000_000
     indicators = (("ema", "close", 10), ("highest", "high", 7), ("taker_imbalance", "volume", 5))
 
-    def coin(self) -> tuple[np.ndarray, np.ndarray]:
+    def symbol(self) -> tuple[np.ndarray, np.ndarray]:
         rng = np.random.default_rng(4)
         minutes = np.arange(400)
         # - missing minutes: one in the history, a run of three later, and single ones
@@ -83,7 +83,7 @@ class TestSeriesReplay:
         off = tuple(int(o) for o in QubxReplay("", 5).update_offsets(self.M))
         fast = SeriesReplay("1Min", self.M, off, self.M - 1_000_000_000)
         slow = PerUpdate(fast)
-        times, values = self.coin()
+        times, values = self.symbol()
         # - (joined, history_from, left): a join inside a minute with history before it, and a later span
         for joined, history_from, left in ((40 * self.M + 30_000_000_000, 0, 260 * self.M), (280 * self.M, 270 * self.M, 400 * self.M)):  # fmt: skip
             got = fast.span(times, values, joined, history_from, left, self.indicators)

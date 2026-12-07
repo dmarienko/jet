@@ -8,7 +8,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class MaxPositions:
     """
-    At most `n` coins held at once.
+    At most `n` symbols held at once.
     """
 
     n: int

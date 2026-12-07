@@ -13,8 +13,8 @@ class Ladder:
     fills, adds rest at `add_levels` from the first fill's price (fractions, negative for a long), each sized
     `add_sizes` times the first buy. Used with the `entry` and `size` slots.
 
-    - A bid is placed only on a coin with no position, while fewer than the position limit are open; bids that could
-      fill on the same bar fill in the coins' order until the limit is reached, the rest are dropped.
+    - A bid is placed only on a symbol with no position, while fewer than the position limit are open; bids that could
+      fill on the same bar fill in the symbols' order until the limit is reached, the rest are dropped.
     - The first bid and the adds fill as maker when the bar's low reaches them; several adds can fill on one bar.
     - After a risk block closes part of the position, the adds still to come shrink by the same fraction.
     """
@@ -42,7 +42,7 @@ class Market:
 @dataclass(frozen=True)
 class Limit:
     """
-    Trades the gap between the `target` and the position with one limit order at `price` ("close": the coin's last
+    Trades the gap between the `target` and the position with one limit order at `price` ("close": the symbol's last
     close), at each decision; what is left of the last one is cancelled first. Used with the `target` slot.
     """
 

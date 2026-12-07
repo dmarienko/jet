@@ -25,8 +25,8 @@ class Refuse:
 @dataclass(frozen=True)
 class LoadFromFolder:
     """
-    - `folder`; `top`: the universe's size (MarketCap of 7 stamps, coins quoted per thousand named "1000..." left out);
-    - `start`, `stop`; `series`: coins whose daily bars are read, from `series_history` before `start`.
+    - `folder`; `top`: the universe's size (MarketCap of 7 stamps, symbols quoted per thousand named "1000..." left out);
+    - `start`, `stop`; `series`: symbols whose daily bars are read, from `series_history` before `start`.
     """
 
     folder: Path
@@ -42,11 +42,11 @@ class LoadFromFolder:
         )
         t0 = time.perf_counter()
         data = load(
-            universe=universe, timeframe="1m", volumes=True, funding=True, series=tuple(Bars("1d", coin=c) for c in self.series),
+            universe=universe, timeframe="1m", volumes=True, funding=True, series=tuple(Bars("1d", symbol=c) for c in self.series),
             series_history=self.series_history, storage=Refuse(), aux=Refuse(), start=self.start, stop=self.stop,
             folder=str(self.folder),
         )  # fmt: skip
-        print(f"top {self.top}: {time.perf_counter() - t0:.0f} s from {self.folder}, {len(data.coins)} coins, {data.bars:,} bars, {len(data.funding.time):,} funding records")  # fmt: skip
+        print(f"top {self.top}: {time.perf_counter() - t0:.0f} s from {self.folder}, {len(data.symbols)} symbols, {data.bars:,} bars, {len(data.funding.time):,} funding records")  # fmt: skip
 
 
 if __name__ == "__main__":
@@ -55,7 +55,7 @@ if __name__ == "__main__":
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--start", required=True)
     ap.add_argument("--stop", required=True)
-    ap.add_argument("--series", nargs="*", default=(), help="coins whose daily bars are read too")
+    ap.add_argument("--series", nargs="*", default=(), help="symbols whose daily bars are read too")
     ap.add_argument("--series-history", default="0d")
     a = ap.parse_args()
     LoadFromFolder(a.folder.expanduser(), a.top, a.start, a.stop, tuple(a.series), a.series_history).run()

@@ -12,7 +12,7 @@ from jet.expressions import Expr
 class FixedRisk:
     """
     The share `risk` of equity lost if the position's stop is hit: equity x risk / the stop's distance from the entry,
-    divided by the number of coins when `per_symbol` (Qubx's FixedRiskSizer with divide_by_symbols). Written as
+    divided by the number of symbols when `per_symbol` (Qubx's FixedRiskSizer with divide_by_symbols). Written as
     `side * FixedRisk(0.04, per_symbol=True)`.
     """
 

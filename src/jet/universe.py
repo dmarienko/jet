@@ -1,5 +1,5 @@
 """
-Universes built from data outside the bars: the largest coins of a venue by market cap.
+Universes built from data outside the bars: the perpetuals of a venue's largest assets by market cap.
 """
 
 import re
@@ -56,9 +56,9 @@ _DEFAULT_BLACKLIST = (
 @dataclass(frozen=True)
 class MarketCap:
     """
-    A coin's market cap as a ranking reads it before a day: the median of its last `stamps` stamps, a stamp under
-    1 / `clean_factor` or over `clean_factor` times the coin's median over the last `clean_stamps` stamps left out first
-    (that longer median when all are left out); a coin needs a stamp at the last one. Written
+    An asset's market cap as a ranking reads it before a day: the median of its last `stamps` stamps, a stamp under
+    1 / `clean_factor` or over `clean_factor` times the asset's median over the last `clean_stamps` stamps left out first
+    (that longer median when all are left out); an asset needs a stamp at the last one. Written
     `MarketCap(stamps=7)`; read from the data's `aux["caps"]` (timestamp, asset, value).
     """
 
@@ -174,17 +174,17 @@ class RebuildTimes:
 @dataclass(frozen=True, eq=False)
 class Top(Expr):
     """
-    The `n` largest coins `by` market cap among a venue's perpetuals quoted in `quote`, rebuilt at the times of `every`
-    (RebuildTimes: "1d at 00:00:30", "1w on SUN at 00:00:30", "1mo at 00:00:30"), each list ranked on the caps stamped
-    before its rebuild day:
+    The perpetuals quoted in `quote` of the `n` largest assets `by` market cap among the venue's, rebuilt at the times
+    of `every` (RebuildTimes: "1d at 00:00:30", "1w on SUN at 00:00:30", "1mo at 00:00:30"), each list ranked on the
+    caps stamped before its rebuild day:
 
-    - the venue's own perpetuals listed then (Qubx's lookup), one per coin (its plain-unit one when it has two; a
-      `per_thousand` prefix names a coin quoted per thousand units), cap rows starting with an `excluded_prefixes`
+    - the venue's own perpetuals listed then (Qubx's lookup), one per asset (its plain-unit one when it has two; a
+      `per_thousand` prefix names an asset quoted per thousand units), cap rows starting with an `excluded_prefixes`
       left out;
     - with daily bars in the last `history` (aux["daily_bars"]), not all at one price over the last `stale`;
-    - listed at least `min_age`; no stablecoin (USD twice in the symbol); no coin of `blacklist`.
+    - listed at least `min_age`; no stablecoin (USD twice in the symbol); no asset of `blacklist`.
 
-    Evaluates to coins x bars: a list holds from the bar its rebuild time falls in (the first bar for the list of the
+    Evaluates to symbols x bars: a list holds from the bar its rebuild time falls in (the first bar for the list of the
     period the data starts in) to the bar of the next rebuild.
     """
 
@@ -219,8 +219,8 @@ class Top(Expr):
     def evaluate(self, data: Any) -> np.ndarray:
         if "caps" not in data.aux or "daily_bars" not in data.aux:
             raise KeyError("Top ranks on the market caps and the venue's daily bars: the data has no aux 'caps' or 'daily_bars' (load(..., aux=...) reads them)")  # fmt: skip
-        out = np.zeros((data.n_coins, data.bars), dtype=np.bool_)
-        pos = {c: j for j, c in enumerate(data.coins)}
+        out = np.zeros((data.n_symbols, data.bars), dtype=np.bool_)
+        pos = {c: j for j, c in enumerate(data.symbols)}
         lists = self.lists_between(data.aux["caps"], data.aux["daily_bars"], int(data.grid[0]), int(data.grid[-1]))
         # - a rebuild after the last bar's end is not reached
         times = [t for t in lists if t.value < data.grid[-1] + data.bar_ns]

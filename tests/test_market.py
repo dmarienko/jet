@@ -1,7 +1,7 @@
 """
 Market against Qubx: signals at set minutes, sized by fixed risk, with a stop and a take per side resting at the venue
 (Qubx's FixedRiskSizer and AtrRiskTracker per side, controlled on the broker side). The volatility the stops are
-measured in is a fixed number per coin.
+measured in is a fixed number per symbol.
 """
 
 import numpy as np
@@ -33,7 +33,7 @@ class FixedVolatility(AtrRiskTracker):
 
 class PlannedSignals(IStrategy):
     """
-    Emits the planned signal of each coin at each decision time (a bar's last second), 1m bars.
+    Emits the planned signal of each symbol at each decision time (a bar's last second), 1m bars.
     """
 
     plan: dict = {}
@@ -110,7 +110,7 @@ class TestMarket:
 
 class PlannedWithExits(PlannedSignals):
     """
-    PlannedSignals with exits the strategy makes at its decisions, before its signals: on a planned exit of a coin,
+    PlannedSignals with exits the strategy makes at its decisions, before its signals: on a planned exit of a symbol,
     new positions of the exit's sides are kept off for `block` (ns) and a position of those sides is traded out at the
     market; a position of a side in `hold` is traded out once that old (ns, counted from the bar of its opening deal).
     """

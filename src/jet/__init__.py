@@ -1,5 +1,5 @@
 """
-Jet: strategies written as expressions over (time, coin) and named blocks, simulated bar by bar on plain arrays.
+Jet: strategies written as expressions over (time, symbol) and named blocks, simulated bar by bar on plain arrays.
 """
 
 from jet.data import MarketData

@@ -13,7 +13,7 @@ class TestTakePrices:
         bars = 5
         close = np.full((1, bars), 100.0)
         one = np.ones(1)
-        data = MarketData(np.arange(bars, dtype=np.int64) * 60_000_000_000, ["A"], close, close, close, close, 0.01 * one, 0.001 * one, 0.001 * one, 5.0 * one)  # fmt: skip
+        data = MarketData(0, "1m", ["A"], close, close, close, close, 0.01 * one, 0.001 * one, 0.001 * one, 5.0 * one)  # fmt: skip
         ladder = Ladder(first_below=0.001, add_levels=(-0.02,) * n_adds, add_sizes=(1.0,) * n_adds)
         strategy = Strategy(entry=Array(np.ones(bars, dtype=bool)), size=0.01, execution=ladder, risk=take)
         return Simulator(data).inputs(strategy)

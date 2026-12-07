@@ -115,7 +115,7 @@ class Exit(RiskBlock):
     Sells at the close (taker) on a bar where `when` is true.
 
     - `every`: `when` is read only on bars whose close ends such a period (e.g. "1h": the last bar of each hour).
-    - `block_entry`: no new position on the coin while `when` (as read with `every`) was true at that bar or any bar
+    - `block_entry`: no new position on the symbol while `when` (as read with `every`) was true at that bar or any bar
       within that duration before it.
     """
 

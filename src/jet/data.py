@@ -1,5 +1,5 @@
 """
-Market data on one bar grid shared by all coins: what a run reads.
+Market data on one bar grid shared by all symbols: what a run reads.
 """
 
 from dataclasses import dataclass
@@ -7,52 +7,55 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from qubx.utils.time import convert_tf_str_td64
 
 
 @dataclass(frozen=True)
 class Funding:
     """
-    Funding records: `time` (ns), `coin` (index in the data's coins), `rate` charged on the position open then. A venue
+    Funding records: `time` (ns), `symbol` (index in the data's symbols), `rate` charged on the position open then. A venue
     can record one payment twice a few milliseconds apart; Qubx books both, so both stay.
     """
 
     time: np.ndarray
-    coin: np.ndarray
+    symbol: np.ndarray
     rate: np.ndarray
 
     @classmethod
     def of(cls, records: list[tuple[np.ndarray, int, np.ndarray]]) -> "Funding":
         """
-        From (times, coin, rates) per coin.
+        From (times, symbol, rates) per symbol.
         """
         if not records:
             return cls(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0))
         time = np.concatenate([np.asarray(t, dtype=np.int64) for t, _, _ in records])
-        coin = np.concatenate([np.full(len(t), c, dtype=np.int64) for t, c, _ in records])
+        symbol = np.concatenate([np.full(len(t), c, dtype=np.int64) for t, c, _ in records])
         rate = np.concatenate([np.asarray(r, dtype=np.float64) for _, _, r in records])
-        order = np.lexsort((coin, time))
-        return cls(time[order], coin[order], rate[order])
+        order = np.lexsort((symbol, time))
+        return cls(time[order], symbol[order], rate[order])
 
 
 class MarketData:
     """
-    Bars of several coins on one grid of open times (ns, equal steps), and each coin's venue rules.
+    Bars of several symbols of one `timeframe` from `start`, and each symbol's venue rules.
 
-    - `open`, `high`, `low`, `close`: (coins, bars), NaN where a coin has no bar (the engine then has no update).
-    - `tick`, `lot`, `min_size`, `min_notional`: per coin, as the venue has them (Qubx's instrument lookup).
-    - `funding`: the funding records, `Funding` (time, coin, rate); None when not loaded.
-    - `series`: other bars, keyed by (coin, timeframe), each a frame indexed by bar open time (e.g. daily bars read
+    - `grid`: the bars' open times (ns), `start` plus a bar per column of `open`; `bar_ns`: the bar's length.
+    - `open`, `high`, `low`, `close`: (symbols, bars), NaN where a symbol has no bar (the engine then has no update).
+    - `tick`, `lot`, `min_size`, `min_notional`: per symbol, as the venue has them (Qubx's instrument lookup).
+    - `funding`: the funding records, `Funding` (time, symbol, rate); None when not loaded.
+    - `series`: other bars, keyed by (symbol, timeframe), each a frame indexed by bar open time (e.g. daily bars read
       from storage with more history than the data's own bars).
     - `aux`: other tables by name (e.g. "caps": market caps, "daily_bars": a venue's daily bars), read by universes.
-    - `volume`, `bought_volume`: (coins, bars) volume and taker buy volume, None when not loaded.
+    - `volume`, `bought_volume`: (symbols, bars) volume and taker buy volume, None when not loaded.
     """
 
     DAY_NS = 86_400 * 1_000_000_000
 
     def __init__(
         self,
-        grid: np.ndarray,
-        coins: list[str],
+        start: Any,
+        timeframe: str,
+        symbols: list[str],
         open: np.ndarray,
         high: np.ndarray,
         low: np.ndarray,
@@ -67,16 +70,14 @@ class MarketData:
         volume: np.ndarray | None = None,
         bought_volume: np.ndarray | None = None,
     ) -> None:
-        self.grid = np.ascontiguousarray(grid, dtype=np.int64)
-        self.coins = list(coins)
-        shape = (len(self.coins), len(self.grid))
+        self.timeframe = timeframe
+        self.bar_ns = int(convert_tf_str_td64(timeframe) // np.timedelta64(1, "ns"))
+        self.symbols = list(symbols)
+        self.grid = pd.Timestamp(start).value + np.arange(np.shape(open)[-1], dtype=np.int64) * self.bar_ns
+        shape = (len(self.symbols), len(self.grid))
         for name, a in (("open", open), ("high", high), ("low", low), ("close", close)):
             if a.shape != shape:
-                raise ValueError(f"{name} has shape {a.shape}, expected (coins, bars) = {shape}")
-        steps = np.unique(np.diff(self.grid))
-        if len(steps) != 1:
-            raise ValueError("the grid's open times must be equally spaced")
-        self.bar_ns = int(steps[0])
+                raise ValueError(f"{name} has shape {a.shape}, expected (symbols, bars) = {shape}")
         self.open, self.high, self.low, self.close = (np.ascontiguousarray(a, dtype=np.float64) for a in (open, high, low, close))  # fmt: skip
         self.tick, self.lot, self.min_size, self.min_notional = (np.asarray(a, dtype=np.float64) for a in (tick, lot, min_size, min_notional))  # fmt: skip
         self.funding = funding
@@ -88,8 +89,8 @@ class MarketData:
         self.simulators: dict = {}
 
     @property
-    def n_coins(self) -> int:
-        return len(self.coins)
+    def n_symbols(self) -> int:
+        return len(self.symbols)
 
     @property
     def bars(self) -> int:

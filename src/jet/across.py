@@ -1,5 +1,5 @@
 """
-Values across the coins at each bar, as numba functions over (coins, bars) arrays.
+Values across the symbols at each bar, as numba functions over (symbols, bars) arrays.
 """
 
 import numpy as np
@@ -9,8 +9,8 @@ from numba import njit
 @njit(cache=True)
 def median_by_bar(rows, member):
     """
-    Per bar, the median of the known values of the coins where `member` holds (np.median's: the middle value, or the
-    mean of the two middle ones); NaN when there is none. `rows` and `member` are (bars, coins): a bar's coins side by
+    Per bar, the median of the known values of the symbols where `member` holds (np.median's: the middle value, or the
+    mean of the two middle ones); NaN when there is none. `rows` and `member` are (bars, symbols): a bar's symbols side by
     side in memory; the values are sorted in place, the medians as np.median gives them.
     """
     bars, n = rows.shape
@@ -21,7 +21,7 @@ def median_by_bar(rows, member):
         for c in range(n):
             v = rows[k, c]
             if member[k, c] and not np.isnan(v):
-                # - insertion sort: a bar holds a few dozen coins
+                # - insertion sort: a bar holds a few dozen symbols
                 j = m
                 while j > 0 and buf[j - 1] > v:
                     buf[j] = buf[j - 1]

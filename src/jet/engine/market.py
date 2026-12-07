@@ -1,9 +1,9 @@
 """
-The Market tactic on the exchange (jet.engine.exchange): a signal sets the coin's target, the gap is traded at the
+The Market tactic on the exchange (jet.engine.exchange): a signal sets the symbol's target, the gap is traded at the
 market, sized by fixed risk, with BySide Stop and Take orders resting at the venue. Written after Qubx's FixedRiskSizer
 and its risk trackers controlled on the broker side (qubx.trackers).
 
-At a decision: every coin with a signal (+1 long, -1 short) and a volatility gets a target first, then each coin's gap
+At a decision: every symbol with a signal (+1 long, -1 short) and a volatility gets a target first, then each symbol's gap
 is sent as a market order in turn. The target is the capital at risk over the stop's distance: sign x min(equity x risk /
 |stop / entry - 1|, inf) / entry / split, on the lot grid; the entry is the quote (ask for a long), the stop and take
 `stop_mult` and `take_mult` volatilities away from it.
@@ -12,10 +12,10 @@ A side's Stop and Take are placed once the position reaches that side's target (
 stop order filled at its own price and a limit; a fill that leaves the position under the minimum size ends that
 side's tracking and cancels its other order.
 
-Before the signals, on each coin of the universe: the Exit blocks whose condition holds keep new positions of their
+Before the signals, on each symbol of the universe: the Exit blocks whose condition holds keep new positions of their
 sides off for their `block_entry` and close a position of their side at the market; then the TimeExit blocks of the
 position's side close it at the market once it is `after` old (its age counted from the bar of the deal that opened
-it, Qubx's episode start). A coin closed this way can open again on a signal of the same decision.
+it, Qubx's episode start). A symbol closed this way can open again on a signal of the same decision.
 """
 
 from enum import IntEnum
@@ -46,14 +46,14 @@ class TrackersType(Struct):
 
 class MarketRules(structref.StructRefProxy):
     """
-    - `signal` (bars x coins): +1 long, -1 short at the decision closing that bar, 0 none; `vol` (bars x coins): the
+    - `signal` (bars x symbols): +1 long, -1 short at the decision closing that bar, 0 none; `vol` (bars x symbols): the
       volatility the stop and take are measured in at that decision.
     - `risk`: share of equity lost at the stop; `split`: the target divided by this (Qubx's divide_by_symbols).
     - `stop_mult`, `take_mult`: per side (long, short), volatilities from the entry; NaN or 0 for none.
     - `time_after` (ns): the TimeExit blocks; `time_side` (blocks x 2, 1: the block applies to longs, shorts).
-    - `exit_when` (blocks x bars x coins): the Exit blocks' conditions, already read only at their `every`;
+    - `exit_when` (blocks x bars x symbols): the Exit blocks' conditions, already read only at their `every`;
       `exit_block` (ns): how long each keeps new positions off; `exit_side` (blocks x 2) as `time_side`.
-    - `universe` (bars x coins, 1: in it); `bar_ns`: the bar a position's age counts from.
+    - `universe` (bars x symbols, 1: in it); `bar_ns`: the bar a position's age counts from.
     """
 
     FIELDS = (
@@ -70,9 +70,9 @@ class MarketRules(structref.StructRefProxy):
 
 class Trackers(structref.StructRefProxy):
     """
-    Per coin and side (long, short): waiting for the position to reach `target`; tracked; `status` (0 open, 1 closed
+    Per symbol and side (long, short): waiting for the position to reach `target`; tracked; `status` (0 open, 1 closed
     by its stop or take, 2 closed otherwise); the ids of its stop and take and their prices; until when an Exit keeps
-    new positions of the side off. Per coin: whether this decision trades it and to what.
+    new positions of the side off. Per symbol: whether this decision trades it and to what.
     """
 
     FIELDS = (
@@ -98,7 +98,7 @@ Struct.define(Trackers, TrackersType)
 @njit(cache=True)
 def tracker_fill(ex, v, tr, r, c, tag, level, t):
     """
-    The long, then the short side's tracker on a fill of coin c (qubx.trackers.riskctrl BrokerSideRiskController).
+    The long, then the short side's tracker on a fill of symbol c (qubx.trackers.riskctrl BrokerSideRiskController).
     """
     pos = ex.qty[c]
     min_size = v.min_size[c]

@@ -1,10 +1,10 @@
 """
 The one bar-by-bar engine: Qubx's simulated exchange and account (jet.engine.exchange) with a tactic placing and
 cancelling orders on it (jet.engine.ladder: Ladder). A tactic is numba functions the run calls: `on_join`,
-`on_leave` (a coin joins or leaves the universe), `on_fill` (each fill of a resting order) and `decide` (at the clock's
+`on_leave` (a symbol joins or leaves the universe), `on_fill` (each fill of a resting order) and `decide` (at the clock's
 decision times); the exchange never calls them.
 
-Each bar, from `bars.first`: the funding records in it for coins in the universe, before its first update; its four updates, each setting the coin's
+Each bar, from `bars.first`: the funding records in it for symbols in the universe, before its first update; its four updates, each setting the symbol's
 quote and matching its resting orders (the fills booked and handed to the tactic one by one); then the decision, one
 second before the bar's end (Qubx's schedule "-1s"), on every bar but the last; then the equity.
 """
@@ -36,7 +36,7 @@ from jet.engine.market import MarketRules, Trackers
 
 @njit(cache=True)
 def next_update(bars, c, k, u):
-    # - the time of coin c's update after update u of bar k; int64's largest when none
+    # - the time of symbol c's update after update u of bar k; int64's largest when none
     if u < 3:
         return bars.time[k] + bars.offsets[u + 1]
     for j in range(k + 1, len(bars.time)):
@@ -47,7 +47,7 @@ def next_update(bars, c, k, u):
 
 @njit(cache=True)
 def first_update(bars, c, k, u):
-    # - the time of coin c's first update at or after update u of bar k
+    # - the time of symbol c's first update at or after update u of bar k
     if not np.isnan(bars.open[k, c]):
         return bars.time[k] + bars.offsets[u]
     return next_update(bars, c, k, 3)
@@ -55,7 +55,7 @@ def first_update(bars, c, k, u):
 
 @njit(cache=True)
 def pop_next(ex):
-    # - the coin whose update the iterator hands out next: the earliest, the first in its order on a tie; -1 when none
+    # - the symbol whose update the iterator hands out next: the earliest, the first in its order on a tie; -1 when none
     best = -1
     for i in range(ex.n_order[0]):
         c = ex.order[i]
@@ -68,7 +68,7 @@ def pop_next(ex):
 @njit
 def update(ex, v, bars, state, rules, prices, c, k, u, on_fill):
     """
-    Update u of bar k for coin c: its quote, its resting orders matched, the fills booked and handed to the tactic.
+    Update u of bar k for symbol c: its quote, its resting orders matched, the fills booked and handed to the tactic.
     """
     t = bars.time[k] + bars.offsets[u]
     ex.next_time[c] = next_update(bars, c, k, u)
@@ -98,11 +98,11 @@ def update(ex, v, bars, state, rules, prices, c, k, u, on_fill):
 @njit
 def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, on_join, on_leave):
     """
-    Bar k's universe, as Qubx's set_universe: coins join (their data from their first update from now on), then a coin
+    Bar k's universe, as Qubx's set_universe: symbols join (their data from their first update from now on), then a symbol
     asked to leave goes now when flat, else once flat (the tactic calls `leave`). Each step rebuilds the iterator's
-    order. A joining coin's stream starts with its warmup history (the bars opening from `warmup` before its first
-    update), so the rebuild after the joins puts it first; when coins also leave, that history has been read by then
-    and the last rebuild sorts it by its first live update. `joined` marks the coins that joined.
+    order. A joining symbol's stream starts with its warmup history (the bars opening from `warmup` before its first
+    update), so the rebuild after the joins puts it first; when symbols also leave, that history has been read by then
+    and the last rebuild sorts it by its first live update. `joined` marks the symbols that joined.
     """
     bar_ns = bars.time[1] - bars.time[0]
     n_joined, n_left = 0, 0
@@ -150,12 +150,12 @@ def wants_change(ex, rules, k):
 @njit(nogil=True)
 def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, decide_at, decide_on, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
     """
-    Bar by bar from `bars.first`. Coins' updates at one time come in the iterator's order. A scheduled event (a
+    Bar by bar from `bars.first`. Symbols' updates at one time come in the iterator's order. A scheduled event (a
     universe change, a decision) runs once the iterator has handed out the first update at or after its time: that
     update counts as handed out when the order is rebuilt, and is processed right after the event.
     """
     n_bars, n = bars.close.shape
-    f_bar, f_time, f_coin, f_rate = funding.bar, funding.time, funding.coin, funding.rate
+    f_bar, f_time, f_symbol, f_rate = funding.bar, funding.time, funding.symbol, funding.rate
     fi = 0
     prices = np.empty((n, 4))
     joined = np.zeros(n, dtype=np.int64)
@@ -181,7 +181,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
             prices[c, 3] = cl
         # - the funding records in this bar, before its first update, each at its own time
         while fi < len(f_bar) and f_bar[fi] <= k:
-            c = f_coin[fi]
+            c = f_symbol[fi]
             if f_bar[fi] == k and member[c] == 1:
                 charge_funding(ex, c, f_rate[fi], f_time[fi])
             fi += 1
@@ -228,11 +228,11 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
                 i += 1
         if k < n_bars - 1 and decide_on[k]:
             # - the decision runs once the next record is handed out: a funding record at the next bar's open, else
-            # - the first coin's next update
+            # - the first symbol's next update
             x = -1
             j = fi
             while j < len(f_bar) and f_bar[j] == k + 1:
-                if member[f_coin[j]] == 1:
+                if member[f_symbol[j]] == 1:
                     x = -2
                 j += 1
             if x == -1:
@@ -250,10 +250,10 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
 class RunInputs:
     """
     What the engine runs: `bars`, `venue`, `funding` (FundingRecords), the tactic's `rules`, `capital` in
-    cash at the start; `start_coins`: the coins in the universe before its first change (Qubx's
+    cash at the start; `start_symbols`: the symbols in the universe before its first change (Qubx's
     simulate(instruments=...)); `universe_slot`: the update (0-3) the universe changes before, `universe_changes`: per
     bar, whether its universe differs from the bar before; `warmup`: ns of history a
-    joining coin's stream starts with; `decide_at`: ns after a bar's open of its decision; `decide_on`: per bar, whether
+    joining symbol's stream starts with; `decide_at`: ns after a bar's open of its decision; `decide_on`: per bar, whether
     the clock decides on it.
     """
 
@@ -262,7 +262,7 @@ class RunInputs:
     funding: FundingRecords
     rules: LadderRules | MarketRules | LimitRules
     capital: float
-    start_coins: np.ndarray
+    start_symbols: np.ndarray
     universe_slot: int
     universe_changes: np.ndarray
     warmup: int
@@ -275,7 +275,7 @@ class EngineOutput:
     """
     `fills`: one row per fill (exchange.Fill columns); `equity`: per bar, after its decision; `counts`: how often the
     rare paths ran (exchange.Rare); `tags`: the tactic's names of its orders' tags; `funding`: one row per funding
-    payment (time, coin, amount received).
+    payment (time, symbol, amount received).
     """
 
     fills: np.ndarray
@@ -296,7 +296,7 @@ class Engine:
         n = x.bars.close.shape[1]
         tactic, state = self.tactic(x.rules, n)
         ex = Exchange.empty(n, x.capital, self.ORDER_SLOTS, 1024)
-        for c in x.start_coins:
+        for c in x.start_symbols:
             ex.member[c] = 1
             ex.next_time[c] = first_update(x.bars, c, x.bars.first, 0)
         reorder(ex)

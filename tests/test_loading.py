@@ -1,5 +1,5 @@
 """
-load(...) reads what it is told: the bars of the timeframe for the coins, their volumes when asked, other bars from the
+load(...) reads what it is told: the bars of the timeframe for the symbols, their volumes when asked, other bars from the
 history asked; tables kept in a folder are read back instead of the storage.
 """
 
@@ -65,7 +65,7 @@ class TestLoad:
 
     def settings(self, **more) -> dict:
         # - folder=None: a test keeps nothing unless it says where
-        base = dict(storage=self.storage(), start=self.start, stop=self.stop, coins=("BTCUSDT", "ETHUSDT"), exchange="BINANCE.UM", folder=None)  # fmt: skip
+        base = dict(storage=self.storage(), start=self.start, stop=self.stop, symbols=("BTCUSDT", "ETHUSDT"), exchange="BINANCE.UM", folder=None)  # fmt: skip
         return base | more
 
     def test_bars_and_volumes_on_the_timeframes_grid(self) -> None:
@@ -73,12 +73,12 @@ class TestLoad:
         f = self.frames()
         grid = pd.date_range(self.start, self.stop, freq="1min", inclusive="left")
         assert data.grid.tolist() == grid.values.astype(np.int64).tolist()
-        for j, s in enumerate(data.coins):
+        for j, s in enumerate(data.symbols):
             assert np.array_equal(data.close[j], f[s]["close"].reindex(grid).to_numpy())
             assert np.array_equal(data.bought_volume[j], f[s]["taker_buy_volume"].reindex(grid).to_numpy())
 
     def test_series_from_the_history_asked(self) -> None:
-        data = load(series=(Bars("1d", coin="BTCUSDT"),), series_history="4d", **self.settings())
+        data = load(series=(Bars("1d", symbol="BTCUSDT"),), series_history="4d", **self.settings())
         assert data.series[("BTCUSDT", "1d")].index[0] == pd.Timestamp("2024-02-26")
 
     def test_kept_tables_read_back(self, tmp_path) -> None:
@@ -102,9 +102,9 @@ class TestLoad:
         fresh = load(**self.settings())
         assert np.array_equal(wider.close, fresh.close, equal_nan=True)
 
-    def test_no_universe_and_no_coins(self) -> None:
-        with pytest.raises(ValueError, match="no coins to load"):
-            load(**self.settings(coins=()))
+    def test_no_universe_and_no_symbols(self) -> None:
+        with pytest.raises(ValueError, match="no symbols to load"):
+            load(**self.settings(symbols=()))
 
 
 class FundamentalStorage:

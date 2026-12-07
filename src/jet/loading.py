@@ -58,25 +58,25 @@ class Kept:
 class Loader:
     """
     What to read:
-    - `universe`: a `Top`; its coins are those on any of its daily lists from `start` to `stop`, each list ranked on
-      the caps and daily bars known before its day. `coins`: coins read besides (the only ones without a universe).
-    - `timeframe`: the bars read for every coin ("1m"); `volumes`: their volume and taker buy volume too; `funding`: each
-      coin's funding records.
-    - `series`: other bars (`Bars("1d", coin="BTCUSDT")`), read from `series_history` before `start` (midnight).
+    - `universe`: a `Top`; its symbols are those on any of its lists from `start` to `stop`, each list ranked on
+      the caps and daily bars known before its day. `symbols`: symbols read besides (the only ones without a universe).
+    - `timeframe`: the bars read for every symbol ("1m"); `volumes`: their volume and taker buy volume too; `funding`: each
+      symbol's funding records.
+    - `series`: other bars (`Bars("1d", symbol="BTCUSDT")`), read from `series_history` before `start` (midnight).
     - `start`, `stop`: the bars read, `stop` excluded (a run's warmup comes from bars after `start`).
 
     Where from:
-    - `storage`: the coins' bars and funding and the series (a Qubx storage: a URI as StorageRegistry takes it, or an
+    - `storage`: the symbols' bars and funding and the series (a Qubx storage: a URI as StorageRegistry takes it, or an
       IStorage); `aux`: a universe's market caps (`caps_source`) and the venue's daily bars.
     - `exchange`, `market`: the venue (by default the universe's); `folder`: where read tables are kept and read back
-      (~/.jet/cache by default; None: nowhere); `batch`: coins read from storage in one query; `workers`: queries at once.
+      (~/.jet/cache by default; None: nowhere); `batch`: symbols read from storage in one query; `workers`: queries at once.
     """
 
     storage: Any
     start: str
     stop: str
     universe: Top | None = None
-    coins: tuple[str, ...] = ()
+    symbols: tuple[str, ...] = ()
     timeframe: str = "1m"
     volumes: bool = False
     funding: bool = False
@@ -102,44 +102,44 @@ class Loader:
 
     def data(self) -> MarketData:
         """
-        The bars of the timeframe for the coins, with volumes and funding when asked, the series, and a universe's tables.
+        The bars of the timeframe for the symbols, with volumes and funding when asked, the series, and a universe's tables.
         """
         from qubx.core.lookups import lookup
 
         exchange = self._exchange()
         start, stop = pd.Timestamp(self.start), pd.Timestamp(self.stop)
-        aux, coins = {}, set(self.coins)
+        aux, symbols = {}, set(self.symbols)
         if self.universe is not None:
             if self.aux is None:
                 raise ValueError("a Top universe ranks on market caps and daily bars: give load(..., aux=<storage>)")
             since = self.universe.reads_from(start.value)
             aux = {"caps": self._caps(since), "daily_bars": self._daily_bars(exchange, since)}
             lists = self.universe.lists_between(aux["caps"], aux["daily_bars"], start.value, stop.value - 1)
-            coins |= {s for chosen in lists.values() for s in chosen}
-        if not coins:
-            raise ValueError("no coins to load: give load(..., universe=Top(...)) or load(..., coins=...)")
-        coins = sorted(coins)
+            symbols |= {s for chosen in lists.values() for s in chosen}
+        if not symbols:
+            raise ValueError("no symbols to load: give load(..., universe=Top(...)) or load(..., symbols=...)")
+        symbols = sorted(symbols)
         bar_ns = self._ns(self.timeframe)
         columns = self.OHLC + (self.VOLUMES if self.volumes else ())
         grid = np.arange(start.value, stop.value, bar_ns, dtype=np.int64)
-        rows = {c: np.full((len(coins), len(grid)), np.nan) for c in columns}
-        # - each coin's table is copied into the arrays as it comes and then dropped
-        for j, frame in self._each(exchange, self._ohlc(self.timeframe), coins, start, stop, columns):
+        rows = {c: np.full((len(symbols), len(grid)), np.nan) for c in columns}
+        # - each symbol's table is copied into the arrays as it comes and then dropped
+        for j, frame in self._each(exchange, self._ohlc(self.timeframe), symbols, start, stop, columns):
             k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns
             inside = (k >= 0) & (k < len(grid))
             for c in columns:
                 rows[c][j, k[inside]] = frame[c].to_numpy(np.float64)[inside]
         funding = None
         if self.funding:
-            records = self._each(exchange, "funding_payment", coins, start, stop, ("funding_rate",))
+            records = self._each(exchange, "funding_payment", symbols, start, stop, ("funding_rate",))
             funding = Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy(np.float64)) for j, f in records])  # fmt: skip
         since = (start - pd.Timedelta(self._ns(self.series_history))).normalize()
-        series = {(b.coin, b.timeframe): next(self._each(exchange, self._ohlc(b.timeframe), [b.coin], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
-        venue = [lookup.find_symbol(exchange, c) for c in coins]
+        series = {(b.symbol, b.timeframe): next(self._each(exchange, self._ohlc(b.timeframe), [b.symbol], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
+        venue = [lookup.find_symbol(exchange, c) for c in symbols]
         if any(v is None for v in venue):
-            raise ValueError(f"no instrument in Qubx's lookup for {[c for c, v in zip(coins, venue) if v is None]} on {exchange}")  # fmt: skip
+            raise ValueError(f"no instrument in Qubx's lookup for {[c for c, v in zip(symbols, venue) if v is None]} on {exchange}")  # fmt: skip
         return MarketData(
-            grid, coins, rows["open"], rows["high"], rows["low"], rows["close"],
+            start, self.timeframe, symbols, rows["open"], rows["high"], rows["low"], rows["close"],
             tick=np.array([v.tick_size for v in venue]), lot=np.array([v.lot_size for v in venue]),
             min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
             funding=funding, series=series, aux=aux,
@@ -156,17 +156,17 @@ class Loader:
             raise ValueError("give load(..., exchange=...): there is no universe to name the venue")
         return venue
 
-    def _each(self, exchange: str, dtype: str, coins: list[str], since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...]) -> Iterator[tuple[int, pd.DataFrame]]:  # fmt: skip
+    def _each(self, exchange: str, dtype: str, symbols: list[str], since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...]) -> Iterator[tuple[int, pd.DataFrame]]:  # fmt: skip
         """
-        (index in `coins`, table of `dtype` from `since` to `stop`) per coin, one at a time: what a kept table covers
-        read back, the rest read from storage `batch` coins per query (those missing the same spans together), a year
-        per query, `workers` queries at once, then kept. A lake that stores all coins of a day in one file then reads
+        (index in `symbols`, table of `dtype` from `since` to `stop`) per symbol, one at a time: what a kept table covers
+        read back, the rest read from storage `batch` symbols per query (those missing the same spans together), a year
+        per query, `workers` queries at once, then kept. A lake that stores all symbols of a day in one file then reads
         each file once for a batch.
         """
         place = f"{exchange}.{self.market}"
-        plans = {c: self._plan(self._path(place, dtype, c), since, stop, columns) for c in coins}
+        plans = {c: self._plan(self._path(place, dtype, c), since, stop, columns) for c in symbols}
         by_spans: dict[tuple, list[int]] = {}
-        for j, c in enumerate(coins):
+        for j, c in enumerate(symbols):
             reuse, spans, _ = plans[c]
             if spans:
                 by_spans.setdefault(tuple(spans), []).append(j)
@@ -176,19 +176,19 @@ class Loader:
         for spans, todo in by_spans.items():
             for g in range(0, len(todo), self.batch):
                 group = todo[g : g + self.batch]
-                read = self._read_many(reader, [coins[j] for j in group], dtype, list(spans), columns)
+                read = self._read_many(reader, [symbols[j] for j in group], dtype, list(spans), columns)
                 for j in group:
-                    coin = coins[j]
-                    reuse, _, (lo, hi) = plans[coin]
-                    path = self._path(place, dtype, coin)
-                    frame = self._join(read.pop(coin), Kept(path).read() if reuse else None, spans)
-                    frame = self._columns(frame, columns, exchange, coin, dtype)
+                    symbol = symbols[j]
+                    reuse, _, (lo, hi) = plans[symbol]
+                    path = self._path(place, dtype, symbol)
+                    frame = self._join(read.pop(symbol), Kept(path).read() if reuse else None, spans)
+                    frame = self._columns(frame, columns, exchange, symbol, dtype)
                     self._keep(path, frame, lo, hi)
                     yield j, self._slice(frame[list(columns)], since, stop)
 
     def _read_many(self, reader: Any, group: list[str], dtype: str, spans: list[tuple], columns: tuple[str, ...]) -> dict[str, list[pd.DataFrame]]:  # fmt: skip
         """
-        Per coin of `group`, its rows of each span (a list, one table per span, in the spans' order).
+        Per symbol of `group`, its rows of each span (a list, one table per span, in the spans' order).
         """
         jobs = [(i, a, b) for i, span in enumerate(spans) for a, b in self._years(*span)]
 
@@ -199,16 +199,16 @@ class Loader:
             if len(part):
                 when = part.index.get_level_values(0)
                 part = part[(when >= a) & (when < b)]
-            print(f"{dtype} {a.date()} to {b.date()}: {len(group)} coins, {len(part):,} rows read in {time.perf_counter() - t0:.0f} s", flush=True)  # fmt: skip
+            print(f"{dtype} {a.date()} to {b.date()}: {len(group)} symbols, {len(part):,} rows read in {time.perf_counter() - t0:.0f} s", flush=True)  # fmt: skip
             return i, part
 
         pieces: dict[str, list[list[pd.DataFrame]]] = {c: [[] for _ in spans] for c in group}
         with ThreadPoolExecutor(max_workers=max(1, self.workers)) as pool:
             for i, part in pool.map(year, jobs):
                 if len(part):
-                    for coin, piece in part.groupby(level=1, sort=False):
-                        if coin in pieces:
-                            pieces[coin][i].append(piece.droplevel(1))
+                    for symbol, piece in part.groupby(level=1, sort=False):
+                        if symbol in pieces:
+                            pieces[symbol][i].append(piece.droplevel(1))
         return {c: [pd.concat(p) if p else pd.DataFrame(columns=list(columns)) for p in pieces[c]] for c in group}
 
     def _plan(self, path: Path | None, since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...] = ()) -> tuple[bool, list[tuple], tuple]:  # fmt: skip
@@ -242,10 +242,10 @@ class Loader:
         parts = [p for p in parts if len(p)]
         return pd.concat(parts) if parts else read[0]
 
-    def _columns(self, frame: pd.DataFrame, columns: tuple[str, ...], exchange: str, coin: str, dtype: str) -> pd.DataFrame:  # fmt: skip
+    def _columns(self, frame: pd.DataFrame, columns: tuple[str, ...], exchange: str, symbol: str, dtype: str) -> pd.DataFrame:  # fmt: skip
         missing = [c for c in columns if c not in frame.columns]
         if missing and len(frame):
-            raise KeyError(f"{exchange} {coin} {dtype} has no {missing} in {self.storage}; it has {list(frame.columns)}")  # fmt: skip
+            raise KeyError(f"{exchange} {symbol} {dtype} has no {missing} in {self.storage}; it has {list(frame.columns)}")  # fmt: skip
         return frame.reindex(columns=list(columns)) if missing else frame
 
     @staticmethod

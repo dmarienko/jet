@@ -1,6 +1,6 @@
 """
 What a strategy's expressions are evaluated on: the market data and, for values a Qubx strategy reads at its decisions,
-when each coin is in the universe and when the decisions are.
+when each symbol is in the universe and when the decisions are.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -17,14 +17,14 @@ from jet.qx import SeriesReplay
 
 class Evaluation:
     """
-    - `data`; `universe` (coins x bars, bool): the coins in the universe at each bar; `first`: the first bar run;
-      `start_coins`: the coins in it before its first change, which applies at the first record.
+    - `data`; `universe` (symbols x bars, bool): the symbols in the universe at each bar; `first`: the first bar run;
+      `start_symbols`: the symbols in it before its first change, which applies at the first record.
     - `offsets`: ns after a bar's open of its four updates; `universe_at`: ns into a bar a change of the universe
-      applies; `warmup`: the history a joining coin's series starts with; `decide_at`: ns after a bar's open of its
+      applies; `warmup`: the history a joining symbol's series starts with; `decide_at`: ns after a bar's open of its
       decision.
     - `indicators`: the QubxIndicator expressions, computed together.
 
-    A coin's series exists while it is in the universe: from its join (the start for a start coin, the first record for
+    A symbol's series exists while it is in the universe: from its join (the start for a start symbol, the first record for
     one joining at the boot, else `universe_at` into the bar) with the bars from `warmup` before its first live update,
     up to its leaving.
     """
@@ -34,7 +34,7 @@ class Evaluation:
         data: MarketData,
         universe: np.ndarray,
         first: int,
-        start_coins: tuple[int, ...],
+        start_symbols: tuple[int, ...],
         offsets: np.ndarray,
         universe_at: int,
         warmup: int,
@@ -44,7 +44,7 @@ class Evaluation:
         self.data = data
         self.universe = universe
         self.first = first
-        self.start_coins = start_coins
+        self.start_symbols = start_symbols
         self.offsets = offsets
         self.universe_at = universe_at
         self.warmup = warmup
@@ -61,16 +61,16 @@ class Evaluation:
         return self.data.bars
 
     @property
-    def n_coins(self) -> int:
-        return self.data.n_coins
+    def n_symbols(self) -> int:
+        return self.data.n_symbols
 
     @property
     def grid(self) -> np.ndarray:
         return self.data.grid
 
     @property
-    def coins(self) -> list[str]:
-        return self.data.coins
+    def symbols(self) -> list[str]:
+        return self.data.symbols
 
     def column(self, name: str) -> np.ndarray:
         if name not in self._columns:
@@ -81,10 +81,10 @@ class Evaluation:
         return self._periods(length)
 
     def series_frame(self, bars) -> pd.DataFrame:
-        key = (bars.coin, bars.timeframe)
+        key = (bars.symbol, bars.timeframe)
         if key not in self.data.series:
             raise KeyError(
-                f"the data has no {bars.timeframe} bars of {bars.coin} (load(..., series=[Bars(...)]) reads it)"
+                f"the data has no {bars.timeframe} bars of {bars.symbol} (load(..., series=[Bars(...)]) reads it)"
             )
         return self.data.series[key]
 
@@ -142,14 +142,14 @@ class Evaluation:
 
     def spans(self, c: int) -> list[tuple[int, int, int]]:
         """
-        The coin's spans in the universe: (joined, first bar of its history, left), ns.
+        The symbol's spans in the universe: (joined, first bar of its history, left), ns.
         """
         grid, off = self.data.grid, self.offsets
         inside = np.concatenate([[False], self.universe[c, self.first :], [False]])
         edges = np.flatnonzero(inside[1:] != inside[:-1])
         out = []
         for k0, k1 in zip(edges[::2] + self.first, edges[1::2] + self.first):
-            if k0 == self.first and c in self.start_coins:
+            if k0 == self.first and c in self.start_symbols:
                 joined = history_from = int(grid[k0])
                 history_from -= self.warmup
             else:
@@ -163,14 +163,14 @@ class Evaluation:
 
     def _replay(self) -> None:
         """
-        The indicators not computed yet, per coin over its spans (jet.qx.SeriesReplay), those read from prices and those
+        The indicators not computed yet, per symbol over its spans (jet.qx.SeriesReplay), those read from prices and those
         read from volumes apart; the series' age with the first time.
         """
         todo = [x for x in self.indicators if id(x) not in self._values]
         if self._age is not None and not todo:
             return
         data = self.data
-        n, bars = data.n_coins, data.bars
+        n, bars = data.n_symbols, data.bars
         groups = [[x for x in todo if x.source.name != "volume"], [x for x in todo if x.source.name == "volume"]]
         for g, nodes in enumerate(groups):
             if not nodes and (g == 1 or self._age is not None):
@@ -193,7 +193,7 @@ class Evaluation:
         specs = tuple((x.function, x.source.name, self._periods(x.length)) for x in nodes)
         replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, tuple(int(o) for o in self.offsets), self.decide_at)  # fmt: skip
 
-        def coin(c: int) -> dict[str, np.ndarray]:
+        def symbol(c: int) -> dict[str, np.ndarray]:
             ok = ~np.isnan(data.open[c])
             columns = [data.open[c, ok], data.high[c, ok], data.low[c, ok], data.close[c, ok]]
             if with_volume:
@@ -204,9 +204,9 @@ class Evaluation:
                 parts = [dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(specs))))]  # fmt: skip
             return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
-        # - coins in threads: the kernels and numpy's work on long arrays run without Python's lock
-        with ThreadPoolExecutor(max_workers=min(8, data.n_coins)) as pool:
-            return list(pool.map(coin, range(data.n_coins)))
+        # - symbols in threads: the kernels and numpy's work on long arrays run without Python's lock
+        with ThreadPoolExecutor(max_workers=min(8, data.n_symbols)) as pool:
+            return list(pool.map(symbol, range(data.n_symbols)))
 
     def _periods(self, length: str) -> int:
         from qubx.utils.time import convert_tf_str_td64

@@ -2,7 +2,7 @@
 Qubx indicators on history, with the values a Qubx simulation would have shown a strategy.
 
 A Qubx simulator does not hand a strategy whole bars: each base bar arrives as four updates (open; then low and high
-for a rising bar, high and low for a falling one; then the close with the volumes), and every series of the coin,
+for a rising bar, high and low for a falling one; then the close with the volumes), and every series of the symbol,
 higher timeframes included, is updated by each of them. Indicators that keep running state (Sma's running sum, for
 one) end a bar with values that depend on those updates, so they are replayed here the same way.
 """
@@ -89,11 +89,11 @@ class QubxReplay:
 
 class SeriesReplay:
     """
-    One coin's series as a Qubx strategy's context builds it, read at the strategy's decisions (traced on
-    Qubx 5.2.1): while the coin is in the universe, its bars from `history_from` up to its first decision arrive as
+    One symbol's series as a Qubx strategy's context builds it, read at the strategy's decisions (traced on
+    Qubx 5.2.1): while the symbol is in the universe, its bars from `history_from` up to its first decision arrive as
     history, gaps kept; from then on each decision first gives a minute with no bar a flat one at the last close
-    (qubx.core.mixins.market finalize); the indicators are created at the coin's first decision over the bars held
-    then; a coin that leaves loses its series, and one that joins again starts anew.
+    (qubx.core.mixins.market finalize); the indicators are created at the symbol's first decision over the bars held
+    then; a symbol that leaves loses its series, and one that joins again starts anew.
 
     The series is built here as whole bars and the indicators computed on it at once (numba kernels written after
     qubx.ta.indicators): a bar's four updates leave Qubx's indicators with the value the whole bar gives.
@@ -113,7 +113,7 @@ class SeriesReplay:
     def span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, indicators: tuple[tuple[str, str, int], ...]) -> dict[str, np.ndarray]:  # fmt: skip
         """
         Per decision from the first at or after `joined` to the last before `left`: its time, the series' close, the
-        open time of its oldest bar, and each indicator's value. `times`, `values`: the coin's bars (open times; open,
+        open time of its oldest bar, and each indicator's value. `times`, `values`: the symbol's bars (open times; open,
         high, low, close; with six columns, volume and taker buy volume after them); `indicators`: (qubx.ta.indicators
         function: "ema", "highest" or "taker_imbalance", series it reads, period) each; "taker_imbalance" over `period`
         bars is (2 x bought - volume) / volume of the series' last bars, NaN with fewer bars, a gap among them or no
@@ -171,7 +171,7 @@ class SeriesReplay:
 @njit(cache=True, nogil=True)
 def series_after_qubx(t, v, cols, first, n_minutes, bar):
     # - the series a strategy's context holds: the bars before `first` as they are (gaps kept), then from `first` one per
-    # - minute, the coin's bar or, once a bar is held, a flat one at the last close with no volume; columns `cols` of
+    # - minute, the symbol's bar or, once a bar is held, a flat one at the last close with no volume; columns `cols` of
     # - the bars (open, high, low, close, volume, bought volume; one past the data's reads 0). Returns its times, its
     # - columns and how many bars came before `first`.
     n_hist = np.searchsorted(t, first)

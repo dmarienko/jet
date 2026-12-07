@@ -15,7 +15,7 @@ class TestFills:
         o, h, lo, c = (np.array([[b[i] for b in bars]]) for i in range(4))
         n = len(bars)
         one = np.ones(1)
-        data = MarketData(np.arange(n, dtype=np.int64) * 60_000_000_000, ["A"], o, h, lo, c, 0.01 * one, 0.001 * one, 0.001 * one, 1.0 * one)  # fmt: skip
+        data = MarketData(0, "1m", ["A"], o, h, lo, c, 0.01 * one, 0.001 * one, 0.001 * one, 1.0 * one)  # fmt: skip
         entry = np.zeros(n, dtype=bool)
         entry[:entry_bars] = True
         strategy = Strategy(

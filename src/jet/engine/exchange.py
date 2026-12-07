@@ -2,7 +2,7 @@
 Qubx's simulated exchange and account as numba functions (Qubx 5.0.2 - 5.2.1 share this code: qubx.backtester.ome
 and simulated_exchange, qubx.core.mixins.trading, qubx.core.basics Position, the account's cash booking).
 
-- Each bar arrives as four updates (`Bars`); a coin's quote is its last update's price +- half a tick, its mark the
+- Each bar arrives as four updates (`Bars`); a symbol's quote is its last update's price +- half a tick, its mark the
   quote's middle.
 - Market orders fill at the quote (taker). A limit that crosses the quote when placed fills there (taker); otherwise it
   rests and fills at its own price (maker) once the opposite side reaches it. A stop fills at the quote, or at its own
@@ -63,8 +63,8 @@ class FundingRecordsType(Struct):
 
 class Bars(structref.StructRefProxy):
     """
-    `time`: bar open times (ns, one grid for all coins); `open` ... `close`: bars x coins (a bar's coins side by side
-    in memory), NaN where a coin has no bar (no update then); `offsets`: ns after the open of the four updates; `first`: the first bar run.
+    `time`: bar open times (ns, one grid for all symbols); `open` ... `close`: bars x symbols (a bar's symbols side by side
+    in memory), NaN where a symbol has no bar (no update then); `offsets`: ns after the open of the four updates; `first`: the first bar run.
     """
 
     FIELDS = ("time", "open", "high", "low", "close", "offsets", "first")
@@ -75,7 +75,7 @@ class Bars(structref.StructRefProxy):
 
 class Venue(structref.StructRefProxy):
     """
-    Per coin: half the tick, the exact whole reciprocals of the tick and the lot (as qubx.core.utils finds them), the
+    Per symbol: half the tick, the exact whole reciprocals of the tick and the lot (as qubx.core.utils finds them), the
     lot, the minimum size and notional. Fees: `maker` for resting orders, `taker` for the rest.
     """
 
@@ -102,37 +102,37 @@ class Venue(structref.StructRefProxy):
 
 class FundingRecords(structref.StructRefProxy):
     """
-    Funding records sorted by time: the `bar` each falls in, its `time` (ns), `coin` and `rate`.
+    Funding records sorted by time: the `bar` each falls in, its `time` (ns), `symbol` and `rate`.
     """
 
-    FIELDS = ("bar", "time", "coin", "rate")
+    FIELDS = ("bar", "time", "symbol", "rate")
 
-    def __new__(cls, bar, time, coin, rate):
-        return structref.StructRefProxy.__new__(cls, bar, time, coin, rate)
+    def __new__(cls, bar, time, symbol, rate):
+        return structref.StructRefProxy.__new__(cls, bar, time, symbol, rate)
 
 
 class Exchange(structref.StructRefProxy):
     """
     The exchange and the account during a run.
 
-    Per coin: position `qty` and `avg_price`, `opened_qty` (added since it was last flat, Position.__pos_incr_qty),
+    Per symbol: position `qty` and `avg_price`, `opened_qty` (added since it was last flat, Position.__pos_incr_qty),
     `mark`, `last` update price, quote `bid` / `ask`, `episode_start` (when the position last opened),
     `last_funding`, `open_orders` and, among them, the highest buy limit (`buy_max`), the lowest sell limit
     (`sell_min`) and the number of stops (`stops`), so a quote that can fill nothing skips matching; `changed`, set
-    when one of the coin's orders fills or ends (a tactic clears it once it has acted on it); `member` (in the
+    when one of the symbol's orders fills or ends (a tactic clears it once it has acted on it); `member` (in the
     universe: Qubx delivers its data and funding) and `leaving` (asked to leave while holding a position: it stays
     until flat, as Qubx's universe change waits).
 
-    Qubx's data iterator (qubx.backtester.iteratedstream): `next_time`, each coin's next update not yet handed out;
-    `order`, the first `n_order` of them the coins in the universe in the iterator's order (updates at one time come in
-    this order), `members` the same coins in index order; `reordered`, set when the order was rebuilt; `popped`, a coin whose update at `popped_time` the
+    Qubx's data iterator (qubx.backtester.iteratedstream): `next_time`, each symbol's next update not yet handed out;
+    `order`, the first `n_order` of them the symbols in the universe in the iterator's order (updates at one time come in
+    this order), `members` the same symbols in index order; `reordered`, set when the order was rebuilt; `popped`, a symbol whose update at `popped_time` the
     iterator handed out before a scheduled event ran (-1: none).
 
-    Per coin and order slot: the resting orders. Run-wide, as one-element arrays: `cash`, `next_id`, the size of the
+    Per symbol and order slot: the resting orders. Run-wide, as one-element arrays: `cash`, `next_id`, the size of the
     order just placed (`placed_size`), whether it filled at once (`filled_now`) and that fill's signed quantity and
     price. `fills`: one row per fill (`Fill` columns), `n_fills` of them, the table doubling when full. `pending`: fills `match` collected
     (`Pending` columns). `counts`: how often the rare paths ran (`Rare`). `paid`: one row per funding payment (time,
-    coin, amount received, negative when paid), `n_paid` of them, doubling when full.
+    symbol, amount received, negative when paid), `n_paid` of them, doubling when full.
     """
 
     FIELDS = (
@@ -146,7 +146,7 @@ class Exchange(structref.StructRefProxy):
     @classmethod
     def empty(cls, n: int, capital: float, slots: int = 8, fill_cap: int = 1024) -> "Exchange":
         lowest, highest = np.iinfo(np.int64).min, np.iinfo(np.int64).max
-        coins = dict(
+        symbols = dict(
             qty=np.zeros(n), avg_price=np.zeros(n), opened_qty=np.zeros(n), mark=np.full(n, np.nan),
             last=np.full(n, np.nan), bid=np.full(n, np.nan), ask=np.full(n, np.nan),
             episode_start=np.full(n, lowest), last_funding=np.full(n, lowest), open_orders=np.zeros(n, dtype=np.int64),
@@ -167,7 +167,7 @@ class Exchange(structref.StructRefProxy):
             n_pending=np.zeros(1, dtype=np.int64), counts=np.zeros(len(Rare), dtype=np.int64),
             paid=np.empty((fill_cap, 3)), n_paid=np.zeros(1, dtype=np.int64),
         )  # fmt: skip
-        values = coins | orders | run
+        values = symbols | orders | run
         return structref.StructRefProxy.__new__(cls, *(values[f] for f in cls.FIELDS))
 
 
@@ -179,7 +179,7 @@ class OrderKind(IntEnum):
 
 class Fill(IntEnum):
     TIME = 0
-    COIN = 1
+    SYMBOL = 1
     QTY = 2
     PRICE = 3
     FEE = 4
@@ -190,7 +190,7 @@ class Fill(IntEnum):
 
 
 class Pending(IntEnum):
-    COIN = 0
+    SYMBOL = 0
     QTY = 1
     PRICE = 2
     TAKER = 3
@@ -208,7 +208,7 @@ class Rare(IntEnum):
     STOP_CROSSED_AT_PLACEMENT = 1
     REFUSED_BY_TRADE = 2
     ORDER_SLOTS_FULL = 3
-    POSITION_LEFT_WITH_ITS_COIN = 4
+    POSITION_LEFT_WITH_ITS_SYMBOL = 4
     ADD_FILLED_AT_PLACEMENT = 5
     BUY_BEFORE_ANY_FIRST_ENTRY = 6
     UNDER_MINIMUM_BEFORE_TRADE = 7
@@ -253,7 +253,7 @@ def set_quote(ex, v, c, price):
 
 @njit(cache=True)
 def set_quotes(ex, v):
-    # - every coin's quote in the universe from its last update, for decisions between updates
+    # - every symbol's quote in the universe from its last update, for decisions between updates
     last, bid, ask, half_tick, members = ex.last, ex.bid, ex.ask, v.half_tick, ex.members
     for i in range(ex.n_order[0]):
         c = members[i]
@@ -356,7 +356,7 @@ def place(ex, v, c, kind, amount, price, tag, level, at_price, t):
 
 @njit(cache=True)
 def bounds(ex, c):
-    # - the coin's highest buy limit, lowest sell limit and number of stops, from its resting orders
+    # - the symbol's highest buy limit, lowest sell limit and number of stops, from its resting orders
     buy, sell, stops = -np.inf, np.inf, 0
     for s in range(ex.order_on.shape[1]):
         if ex.order_on[c, s] == 1:
@@ -381,7 +381,7 @@ def close_slot(ex, c, s):
 
 @njit(cache=True)
 def can_fill(ex, c):
-    # - whether matching the coin's quote can fill anything
+    # - whether matching the symbol's quote can fill anything
     return ex.stops[c] > 0 or ex.ask[c] <= ex.buy_max[c] or ex.bid[c] >= ex.sell_min[c]
 
 
@@ -422,7 +422,7 @@ def has_orders_besides(ex, c, tag):
 @njit(cache=True)
 def collect(ex, c, s, price, taker):
     k = ex.n_pending[0]
-    ex.pending[k, Pending.COIN.value] = c
+    ex.pending[k, Pending.SYMBOL.value] = c
     ex.pending[k, Pending.QTY.value] = ex.order_qty[c, s]
     ex.pending[k, Pending.PRICE.value] = price
     ex.pending[k, Pending.TAKER.value] = 1.0 if taker else 0.0
@@ -436,7 +436,7 @@ def collect(ex, c, s, price, taker):
 @njit(cache=True)
 def match(ex, c):
     """
-    Coin c's resting orders against its quote, in qubx.backtester.ome's order: stops filled at placement, sell limits
+    Symbol c's resting orders against its quote, in qubx.backtester.ome's order: stops filled at placement, sell limits
     from the lowest price, buy limits from the highest, then stops by age. The fills go to `pending`.
     """
     ex.n_pending[0] = 0
@@ -522,7 +522,7 @@ def book(ex, v, c, qty, price, taker, oid, tag, level, t):
         ex.fills = grown
     if k < ex.fills.shape[0]:
         ex.fills[k, Fill.TIME.value] = t
-        ex.fills[k, Fill.COIN.value] = c
+        ex.fills[k, Fill.SYMBOL.value] = c
         ex.fills[k, Fill.QTY.value] = qty
         ex.fills[k, Fill.PRICE.value] = price
         ex.fills[k, Fill.FEE.value] = fee
@@ -556,7 +556,7 @@ def charge_funding(ex, c, rate, t):
 def reorder(ex):
     """
     The iterator's order rebuilt, as Qubx does whenever a stream is added or removed: by next update time, then by
-    stream key (the coins' index order, which is their symbols' order).
+    stream key (the symbols' index order: they are sorted by name).
     """
     m = 0
     for c in range(len(ex.member)):
@@ -574,10 +574,10 @@ def reorder(ex):
 
 @njit(cache=True)
 def leave(ex, c):
-    # - the coin leaves the universe: its orders are cancelled, its data and funding stop
+    # - the symbol leaves the universe: its orders are cancelled, its data and funding stop
     cancel_all(ex, c)
     if ex.qty[c] != 0.0:
-        ex.counts[Rare.POSITION_LEFT_WITH_ITS_COIN.value] += 1
+        ex.counts[Rare.POSITION_LEFT_WITH_ITS_SYMBOL.value] += 1
     ex.member[c] = 0
     ex.leaving[c] = 0
     reorder(ex)

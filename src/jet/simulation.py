@@ -31,9 +31,9 @@ class SimulationSettings:
     - `start`, `stop`: the engine runs from the first bar opening at or after `start` and decides only on bars opening
       before `stop` (UTC); None for the data's first bar and past its last. Bars before `start` are history only.
     - `capital`: cash at the start; `size` is a share of it.
-    - `instruments`: the coins in the universe before its first change, which applies at the first record (Qubx's
+    - `instruments`: the symbols in the universe before its first change, which applies at the first record (Qubx's
       simulate(instruments=...) and its fit at boot).
-    - `warmup`: the history a coin joining the universe gets (Qubx's subscription warmup); its stream starts with it.
+    - `warmup`: the history a symbol joining the universe gets (Qubx's subscription warmup); its stream starts with it.
       None: Qubx's default, 5 bars under an hour's timeframe, 2 bars otherwise.
     - `indent`: how far after a bar's open its first update comes and before its end its last (a Qubx simulation on
       1m bars: 5 s).
@@ -125,7 +125,7 @@ class Simulator:
             funding=funding,
             rules=rules,
             capital=s.capital,
-            start_coins=np.array([data.coins.index(c) for c in s.instruments], dtype=np.int64),
+            start_symbols=np.array([data.symbols.index(c) for c in s.instruments], dtype=np.int64),
             universe_slot=int((offsets <= self._universe_at(strategy)).sum()),
             universe_changes=np.concatenate([[True], (rules.universe[1:] != rules.universe[:-1]).any(axis=1)]),
             warmup=self._warmup_ns(),
@@ -167,12 +167,12 @@ class Simulator:
             time_after=np.array([self._length_ns(b.after) for b in times], dtype=np.int64),
             time_part=np.array([b.part for b in times], dtype=np.float64),
             exit_when=np.array([self._exit_condition(b) for b in exits], dtype=np.bool_).reshape(
-                len(exits), data.bars, data.n_coins
+                len(exits), data.bars, data.n_symbols
             ),  # fmt: skip
             exit_block=np.array(
                 [0 if b.block_entry is None else self._length_ns(b.block_entry) for b in exits], dtype=np.int64
             ),  # fmt: skip
-            max_positions=strategy.limits.n if strategy.limits else data.n_coins,
+            max_positions=strategy.limits.n if strategy.limits else data.n_symbols,
             entry=self._cached("entry", (strategy.entry,), lambda: self._full(strategy.entry, np.bool_).T.copy()),
             notional=self._cached(
                 "size",
@@ -218,13 +218,13 @@ class Simulator:
             signal=self._cached("signal", (target.side,), lambda: self._full(target.side, np.float64).T.copy()),
             vol=self._cached("vol", (vol,), lambda: self._full(vol, np.float64).T.copy()),
             risk=target.sizer.risk,
-            split=data.n_coins if target.sizer.per_symbol else 1,
+            split=data.n_symbols if target.sizer.per_symbol else 1,
             stop_mult=mults["stop"],
             take_mult=mults["take"],
             time_after=np.array([after for after, _ in times], dtype=np.int64),
             time_side=np.array([sides for _, sides in times], dtype=np.int64).reshape(len(times), 2),
             exit_when=np.array([self._exit_condition(b) for b, _ in exits], dtype=np.bool_).reshape(
-                len(exits), data.bars, data.n_coins
+                len(exits), data.bars, data.n_symbols
             ),  # fmt: skip
             exit_block=np.array(
                 [0 if b.block_entry is None else self._length_ns(b.block_entry) for b, _ in exits], dtype=np.int64
@@ -275,9 +275,9 @@ class Simulator:
         a long, a stop is below and a take above; for a short the reverse.
         """
         below = (side == 0) == (kind == "stop")
-        if isinstance(price, Binary) and price.symbol == ("-" if below else "+"):
+        if isinstance(price, Binary) and price.op == ("-" if below else "+"):
             value, offset = price.left, price.right
-            if isinstance(value, PositionValue) and value.name == "open_price" and isinstance(offset, Binary) and offset.symbol == "*":  # fmt: skip
+            if isinstance(value, PositionValue) and value.name == "open_price" and isinstance(offset, Binary) and offset.op == "*":  # fmt: skip
                 for number, vol in ((offset.left, offset.right), (offset.right, offset.left)):
                     if isinstance(number, Const):
                         return float(number.value), vol
@@ -316,7 +316,7 @@ class Simulator:
         f = self.data.funding
         bar = np.searchsorted(self.data.grid, f.time, side="right") - 1
         keep = bar >= 0
-        return FundingRecords(bar[keep].astype(np.int64), f.time[keep], f.coin[keep], f.rate[keep])
+        return FundingRecords(bar[keep].astype(np.int64), f.time[keep], f.symbol[keep], f.rate[keep])
 
     def _universe(self, universe: Expr | None) -> np.ndarray:
         # - evaluated once, with the strategy's Evaluation
@@ -330,7 +330,7 @@ class Simulator:
         """
         if isinstance(size, Const):
             return Const(capital * size.value)
-        if isinstance(size, Binary) and size.symbol == "*":
+        if isinstance(size, Binary) and size.op == "*":
             return Binary("*", Simulator._times_capital(size.left, capital), size.right)
         return Binary("*", Const(capital), size)
 
@@ -370,18 +370,18 @@ class Simulator:
         """
         if isinstance(price, PositionValue):
             return price, 1.0
-        if isinstance(price, Binary) and price.symbol == "*":
+        if isinstance(price, Binary) and price.op == "*":
             for value, factor in ((price.left, price.right), (price.right, price.left)):
                 if isinstance(value, PositionValue) and not any(isinstance(n, PositionValue) for n in factor.nodes()):
                     v = factor.evaluate(self.data)
                     if np.ndim(v) != 0:
-                        raise NotImplementedError(f"Take(price={price!r}): multipliers that vary by coin or bar are not built yet")  # fmt: skip
+                        raise NotImplementedError(f"Take(price={price!r}): multipliers that vary by symbol or bar are not built yet")  # fmt: skip
                     return value, float(v)
         raise NotImplementedError(f"Take(price={price!r}): only a position value times a number is built yet")
 
     def _rows(self, name: str, a: np.ndarray) -> np.ndarray:
         """
-        A (coins, bars) array of the data as the engine reads it: (bars, coins), a bar's coins side by side in memory.
+        A (symbols, bars) array of the data as the engine reads it: (bars, symbols), a bar's symbols side by side in memory.
         """
         return self._cached(name, (a,), lambda: np.ascontiguousarray(a.T))
 
@@ -402,11 +402,11 @@ class Simulator:
             ev.need(indicators)
             self._cache[key] = ((*sources, *indicators), ev)
         else:
-            universe = np.ones((self.data.n_coins, self.data.bars), dtype=np.bool_)
+            universe = np.ones((self.data.n_symbols, self.data.bars), dtype=np.bool_)
             if strategy.universe is not None:
                 universe = np.broadcast_to(np.asarray(strategy.universe.evaluate(self.data), dtype=np.bool_), universe.shape)  # fmt: skip
             ev = Evaluation(
-                self.data, universe, first, tuple(self.data.coins.index(c) for c in s.instruments), offsets,
+                self.data, universe, first, tuple(self.data.symbols.index(c) for c in s.instruments), offsets,
                 self._universe_at(strategy), self._warmup_ns(), self._decide_at(), indicators,
             )  # fmt: skip
             self._cache[key] = ((strategy.universe, *indicators), ev)
@@ -422,14 +422,14 @@ class Simulator:
 
     def _full(self, expr: Expr, dtype: Any) -> np.ndarray:
         """
-        An expression evaluated as a (coins, bars) array of `dtype`.
+        An expression evaluated as a (symbols, bars) array of `dtype`.
         """
         value = np.asarray(self._ev.value(expr, keep=True))
         if value.dtype != dtype:
             if dtype == np.bool_ and value.dtype != np.bool_:
                 raise TypeError(f"{expr!r} gives {value.dtype}, a true / false value is needed")
             value = value.astype(dtype)
-        shape = (self.data.n_coins, self.data.bars)
+        shape = (self.data.n_symbols, self.data.bars)
         return np.ascontiguousarray(np.broadcast_to(value, shape))
 
     def _bars(self, length: str) -> int:

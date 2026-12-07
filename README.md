@@ -90,6 +90,10 @@ extra: Qubx 5.2.1 imports ccxt when its data package loads.
 uv sync
 ```
 
+Extras: `viz` (Qubx's charts and tearsheets, and its `%qubxd` notebook setup) and `iceberg` (Qubx's iceberg storage).
+`uv sync` installs both with the dev group, which the notebooks in `demo/` need; a Jupyter kernel for this environment:
+`uv run python -m ipykernel install --user --name jet --display-name Jet`.
+
 ## Layout
 
 - `src/jet/`: the package; `src/jet/engine/` the engine. `tests/`.

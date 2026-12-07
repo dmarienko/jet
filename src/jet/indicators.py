@@ -241,13 +241,21 @@ class QubxFunctions:
     """
 
     def __getattr__(self, name: str) -> Any:
-        function = getattr(qubx_ta, name, None)
-        if name.startswith("_") or not name.islower() or not callable(function):
+        if not self.is_indicator(name):
             raise AttributeError(f"qubx.ta.indicators has no indicator {name!r}")
-        return partial(Qubx, function)
+        return partial(Qubx, getattr(qubx_ta, name))
 
     def __dir__(self) -> list[str]:
-        return sorted(n for n in dir(qubx_ta) if not n.startswith("_") and n.islower() and callable(getattr(qubx_ta, n)))
+        return sorted(n for n in dir(qubx_ta) if self.is_indicator(n))
+
+    @staticmethod
+    def is_indicator(name: str) -> bool:
+        """
+        True for an indicator function of qubx.ta.indicators: a lowercase function defined in qubx.ta, not a helper
+        the module imports or one of its classes.
+        """
+        f = getattr(qubx_ta, name, None)
+        return name.islower() and not name.startswith("_") and callable(f) and not isinstance(f, type) and getattr(f, "__module__", "").startswith("qubx.ta")  # fmt: skip
 
 
 # - `ta.ema(close, 48)`: Qubx's indicators on jet's values

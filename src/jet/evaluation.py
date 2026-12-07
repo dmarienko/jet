@@ -12,8 +12,7 @@ import pandas as pd
 from jet.across import forward_filled
 from jet.data import MarketData
 from jet.expressions import AcrossMedian, Buckets, Every, Expr, Lag, TrueWithin
-from jet.indicators import Qubx, QubxIndicator, QubxOutput
-from jet.qx import SeriesReplay
+from jet.indicators import Qubx, QubxIndicator, QubxOutput, SeriesReplay
 
 
 class Evaluation:
@@ -196,7 +195,7 @@ class Evaluation:
 
     def _replay(self) -> None:
         """
-        Computes the indicators not computed yet, per symbol over its spans (jet.qx.SeriesReplay). Indicators read from
+        Computes the indicators not computed yet, per symbol over its spans (jet.indicators.SeriesReplay). Indicators read from
         prices and those read from volumes are computed apart. The series' age is computed with the first group.
         """
         todo = [x for x in self.indicators if isinstance(x, QubxIndicator) and id(x) not in self._values]
@@ -243,7 +242,7 @@ class Evaluation:
 
     def _replay_qubx(self, node: Qubx, names: list[tuple[str | None, int]]) -> dict[tuple[str | None, int], np.ndarray]:
         """
-        Outputs `names` of a Qubx indicator per symbol over its spans (jet.qx.SeriesReplay.qubx_span). Symbols are done
+        Outputs `names` of a Qubx indicator per symbol over its spans (jet.indicators.SeriesReplay.qubx_span). Symbols are done
         one by one, since Qubx's code holds Python's lock.
         """
         data = self.data

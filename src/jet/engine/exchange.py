@@ -88,6 +88,21 @@ class Bars(structref.StructRefProxy):
     def __new__(cls, time, open, high, low, close, offsets, first):
         return structref.StructRefProxy.__new__(cls, time, open, high, low, close, offsets, int(first))
 
+    @staticmethod
+    def update_offsets(bar_ns: int, indent_secs: int) -> tuple[int, int, int, int]:
+        """
+        Times of a bar's four updates in ns after its open, as qubx.backtester.simulated_data computes them.
+
+        `indent_secs` is the time from the bar's open to its first update and from its last update to its end (5 on
+        1m bars). It is shortened when the bar is too short for it.
+        """
+        second = 1_000_000_000
+        dt10 = bar_ns // 10
+        indent = indent_secs
+        if indent * second >= bar_ns // 2 - dt10:
+            indent = (bar_ns // 2 - 2 * dt10) // second
+        return indent * second, bar_ns // 2 - dt10, bar_ns // 2 + dt10, bar_ns - indent * second
+
 
 class Venue(structref.StructRefProxy):
     """

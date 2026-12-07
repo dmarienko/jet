@@ -2,7 +2,7 @@
 Qubx's indicators through `Qubx(function, source, ...)`.
 
   1. Each indicator equals the same indicator made by a Qubx strategy at its first decision and fed the series update
-     by update (jet.qx.SeriesReplay.qubx_span against PerUpdate).
+     by update (jet.indicators.SeriesReplay.qubx_span against PerUpdate).
   2. A strategy trading on indicators gives the same fills as a Qubx run of the strategy.
 """
 
@@ -17,7 +17,8 @@ from test_replay import PerUpdate
 
 from jet import Array, BySide, Fees, FixedRisk, Market, Qubx, Stop, Strategy, Take, Where, close, high, low, ohlc
 from jet import position
-from jet.qx import QubxReplay, SeriesReplay
+from jet.engine.exchange import Bars
+from jet.indicators import SeriesReplay
 
 
 class TestQubxOnWholeBars:
@@ -79,7 +80,7 @@ class TestQubxOnWholeBars:
     def test_equal_to_qubx_fed_update_by_update(self, name: str) -> None:
         q, outputs = self.cases[name]
         names = [(None, 0), (None, 1), *((n, 0) for n in outputs)]
-        off = tuple(int(o) for o in QubxReplay("", 5).update_offsets(self.M))
+        off = tuple(int(o) for o in Bars.update_offsets(self.M, 5))
         fast = SeriesReplay("1Min", self.M, off, self.M - 1_000_000_000)
         slow = PerUpdate(fast)
         times, values = self.symbol()

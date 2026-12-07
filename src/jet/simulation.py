@@ -20,7 +20,6 @@ from jet.execution import Ladder, Limit, Market
 from jet.evaluation import Evaluation
 from jet.expressions import Age, Binary, Const, Expr, PositionValue, close
 from jet.indicators import Qubx, QubxIndicator, QubxOutput
-from jet.qx import QubxReplay
 from jet.result import Result
 from jet.risk import BySide, Exit, Stop, Take, TimeExit
 from jet.sizing import FixedRisk, InverseVolatility
@@ -112,7 +111,7 @@ class Simulator:
             raise NotImplementedError(
                 f"schedule {strategy.schedule!r} differs from the data's bars; only equal is built"
             )
-        offsets = np.array(QubxReplay("", self._length_ns(s.indent) // self.SECOND).update_offsets(data.bar_ns), dtype=np.int64)  # fmt: skip
+        offsets = np.array(Bars.update_offsets(data.bar_ns, self._length_ns(s.indent) // self.SECOND), dtype=np.int64)
         first = 0 if s.start is None else data.position_of(self._time(s.start))
         self._ev = self._evaluation(strategy, offsets, first)
         if isinstance(strategy.execution, Ladder):

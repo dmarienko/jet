@@ -1,5 +1,5 @@
 """
-Whole-bar replay of a symbol's series and indicators (jet.qx.SeriesReplay) against Qubx.
+Whole-bar replay of a symbol's series and indicators (jet.indicators.SeriesReplay) against Qubx.
 
 The values at a strategy's decisions equal what Qubx gives when its own series and indicators are fed update by
 update, as a Qubx simulation does. The data covers history with a gap, minutes with no bar (flat bars), a join inside
@@ -10,7 +10,8 @@ import numpy as np
 from qubx.core.series import OHLCV
 from qubx.ta import indicators as ta
 
-from jet.qx import QubxReplay, SeriesReplay
+from jet.engine.exchange import Bars
+from jet.indicators import SeriesReplay
 
 
 class PerUpdate:
@@ -99,7 +100,7 @@ class TestSeriesReplay:
         return times, np.stack([open_, high, low, close, volume, bought], axis=1)
 
     def test_equal_to_qubx_fed_update_by_update(self) -> None:
-        off = tuple(int(o) for o in QubxReplay("", 5).update_offsets(self.M))
+        off = tuple(int(o) for o in Bars.update_offsets(self.M, 5))
         fast = SeriesReplay("1Min", self.M, off, self.M - 1_000_000_000)
         slow = PerUpdate(fast)
         times, values = self.symbol()

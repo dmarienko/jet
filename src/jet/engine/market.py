@@ -34,6 +34,7 @@ from numba import njit
 from numba.experimental import structref
 
 from jet.engine.exchange import OrderKind, Rare, Struct, cancel, equity, least_size, on_grid, place, set_quotes
+from jet.engine.risk import exit_hit, time_exit
 
 
 class Tag(IntEnum):
@@ -70,6 +71,7 @@ class MarketRules(structref.StructRefProxy):
         "stop_mult",  # - stop distance from entry in units of vol, for long and short (0: no stop)
         "take_mult",  # - take distance from entry in units of vol, for long and short (0: no take)
         "time_after",  # - position age (ns) at which each TimeExit closes the position
+        "time_part",  # - fraction of the position each TimeExit closes (always 1.0: Market refuses part=)
         "time_side",  # - 1 where a TimeExit applies to the side (long, short), shape (blocks, 2)
         # - conditions of the Exit blocks, shape (blocks, bars, symbols), read only at each block's `every`
         "exit_when",
@@ -79,10 +81,10 @@ class MarketRules(structref.StructRefProxy):
         "bar_ns",  # - bar length (ns)
     )
 
-    def __new__(cls, signal, vol, sizing, risk, divide, volatility, price, stop_mult, take_mult, time_after, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
+    def __new__(cls, signal, vol, sizing, risk, divide, volatility, price, stop_mult, take_mult, time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
             cls, signal, vol, int(sizing), float(risk), int(divide), volatility, price, stop_mult, take_mult,
-            time_after, time_side, exit_when, exit_block, exit_side, universe, int(bar_ns),
+            time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, int(bar_ns),
         )  # fmt: skip
 
 
@@ -103,17 +105,19 @@ class Trackers(structref.StructRefProxy):
         "stop",  # - stop price (NaN: none)
         "take",  # - take price (NaN: none)
         "blocked_until",  # - time (ns) until which new positions of the side are blocked by an Exit
+        "time_done",  # - 1 once a TimeExit block closing part has acted, shape (symbols, blocks)
         "act",  # - 1 if the current decision trades the symbol
         "act_target",  # - position the current decision trades the symbol to
     )
 
     @classmethod
-    def empty(cls, n: int) -> "Trackers":
+    def empty(cls, n: int, n_time: int) -> "Trackers":
         ints = {f: np.zeros((n, 2), dtype=np.int64) for f in ("waiting", "tracked", "status")}
         values = ints | dict(
             stop_id=np.full((n, 2), -1, dtype=np.int64), take_id=np.full((n, 2), -1, dtype=np.int64),
             target=np.zeros((n, 2)), stop=np.full((n, 2), np.nan), take=np.full((n, 2), np.nan),
-            blocked_until=np.full((n, 2), np.iinfo(np.int64).min), act=np.zeros(n, dtype=np.int64), act_target=np.zeros(n),
+            blocked_until=np.full((n, 2), np.iinfo(np.int64).min), time_done=np.zeros((n, n_time), dtype=np.int64),
+            act=np.zeros(n, dtype=np.int64), act_target=np.zeros(n),
         )  # fmt: skip
         return structref.StructRefProxy.__new__(cls, *(values[f] for f in cls.FIELDS))
 
@@ -207,27 +211,20 @@ def held_side(ex, v, c):
 
 @njit(cache=True)
 def exits(ex, v, tr, r, k, t):
-    exit_when, n_time = r.exit_when, len(r.time_after)
+    # - per symbol of the universe, the Exit blocks then the TimeExit blocks (jet.engine.risk), the position's age
+    # - counted from the bar of its opening deal
     for c in range(len(ex.qty)):
         if ex.member[c] == 0:
             continue
         side = held_side(ex, v, c)
-        for e in range(exit_when.shape[0]):
-            if exit_when[e, k, c]:
-                for x in range(2):
-                    if r.exit_side[e, x] == 1:
-                        tr.blocked_until[c, x] = max(tr.blocked_until[c, x], t + r.exit_block[e])
-                if side >= 0 and r.exit_side[e, side] == 1:
-                    close(ex, v, tr, r, c, t)
-                    side = held_side(ex, v, c)
-        if side < 0 or n_time == 0:
+        if exit_hit(r.exit_when, r.exit_block, r.exit_side, tr.blocked_until, k, c, t, side):
+            close(ex, v, tr, r, c, t)
+            side = held_side(ex, v, c)
+        if side < 0 or len(r.time_after) == 0:
             continue
         start = ex.episode_start[c]
-        age = t - (start - start % r.bar_ns)
-        for j in range(n_time):
-            if r.time_side[j, side] == 1 and age >= r.time_after[j]:
-                close(ex, v, tr, r, c, t)
-                break
+        if time_exit(r.time_after, r.time_part, r.time_side, tr.time_done, c, t - (start - start % r.bar_ns), side) > 0:
+            close(ex, v, tr, r, c, t)
 
 
 @njit(cache=True)

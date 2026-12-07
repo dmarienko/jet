@@ -29,6 +29,7 @@ from numba.experimental import structref
 
 from jet.engine.exchange import OrderKind, Rare, Struct, cancel, cancel_all, has_orders_besides, is_live, leave, place
 from jet.engine.exchange import adjust_size, set_quotes
+from jet.engine.risk import exit_hit, time_due, time_exit
 
 
 class Tag(IntEnum):
@@ -64,9 +65,11 @@ class LadderRules(structref.StructRefProxy):
         "take_by_adds",  # - take price as a multiple of the average entry, by number of adds filled (empty: no take)
         "time_after",  # - position age (ns) at which each TimeExit acts, partial exits listed first
         "time_part",  # - fraction of the position each TimeExit sells
+        "time_side",  # - 1 where a TimeExit applies to the side (long, short), shape (blocks, 2)
         # - conditions of the Exit blocks, shape (blocks, bars, symbols), read only at each block's `every`
         "exit_when",
         "exit_block",  # - time (ns) new entries are blocked after each Exit triggers
+        "exit_side",  # - 1 where an Exit applies to the side (long, short), shape (blocks, 2)
         "max_positions",  # - max number of open ladders (MaxPositions)
         "entry",  # - 1 where a first bid may be placed at the bar's decision, shape (bars, symbols)
         "notional",  # - first bid notional in cash, shape (bars, symbols)
@@ -74,10 +77,10 @@ class LadderRules(structref.StructRefProxy):
         "bar_ns",  # - bar length (ns)
     )
 
-    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, time_after, time_part, exit_when, exit_block, max_positions, entry, notional, universe, bar_ns):  # fmt: skip
+    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, time_after, time_part, time_side, exit_when, exit_block, exit_side, max_positions, entry, notional, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
-            cls, float(first_below), add_levels, add_sizes, take_by_adds, time_after, time_part, exit_when, exit_block,
-            int(max_positions), entry, notional, universe, int(bar_ns),
+            cls, float(first_below), add_levels, add_sizes, take_by_adds, time_after, time_part, time_side, exit_when,
+            exit_block, exit_side, int(max_positions), entry, notional, universe, int(bar_ns),
         )  # fmt: skip
 
 
@@ -96,7 +99,7 @@ class Ladders(structref.StructRefProxy):
         "entry_made",  # - 1 if a first bid was made since the symbol joined
         "first_id",  # - order id of the first bid (-1: none)
         "take_id",  # - order id of the take (-1: none)
-        "blocked_until",  # - time (ns) until which new entries are blocked (Exit's block_entry)
+        "blocked_until",  # - time (ns) until which new positions of each side are blocked (Exit's block_entry), (symbols, 2)
         "entered",  # - 1 if the current decision placed a first bid
         "time_done",  # - 1 once a TimeExit block has acted, shape (symbols, blocks)
         "due",  # - time (ns) when the next TimeExit acts
@@ -113,7 +116,7 @@ class Ladders(structref.StructRefProxy):
         values = ints | dict(
             first_price=np.zeros(n), unit=np.zeros(n), entry_notional=np.full(n, np.nan),
             first_id=np.full(n, -1, dtype=np.int64), take_id=np.full(n, -1, dtype=np.int64),
-            blocked_until=np.full(n, np.iinfo(np.int64).min), time_done=np.zeros((n, n_time), dtype=np.int64),
+            blocked_until=np.full((n, 2), np.iinfo(np.int64).min), time_done=np.zeros((n, n_time), dtype=np.int64),
             due=np.full(n, np.iinfo(np.int64).max),
             level_price=np.zeros((n, n_levels)), level_qty=np.zeros((n, n_levels)), level_filled=np.zeros((n, n_levels)),
             level_id=np.full((n, n_levels), -1, dtype=np.int64), tag_filled=np.zeros((n, n_levels)),
@@ -158,7 +161,7 @@ def start(lad, r, c, price, qty, t):
     lad.first_price[c] = price
     lad.unit[c] = unit
     lad.time_done[c, :] = 0
-    lad.due[c] = next_due(lad, r, c)
+    lad.due[c] = time_due(r.time_after, r.time_part, lad.time_done, c, lad.started[c])
     for k in range(lad.level_qty.shape[1]):
         lp = price * (1 + r.add_levels[k])
         lad.level_price[c, k] = lp
@@ -295,28 +298,19 @@ def on_fill(ex, v, lad, r, c, qty, price, tag, level, t):
 
 
 @njit(cache=True)
-def next_due(lad, r, c):
-    # - time when the ladder's next TimeExit block acts. Blocks closing part of the position act once.
-    due = np.iinfo(np.int64).max
-    for j in range(len(r.time_after)):
-        if r.time_part[j] >= 1.0 or lad.time_done[c, j] == 0:
-            due = min(due, lad.started[c] + r.time_after[j])
-    return due
-
-
-@njit(cache=True)
 def run_ladder(ex, v, lad, r, c, t):
+    # - the TimeExit blocks (jet.engine.risk) on the ladder, long: those closing part first, then one closing all
     age = t - lad.started[c]
-    for j in range(len(r.time_after)):
-        if r.time_part[j] < 1.0 and lad.time_done[c, j] == 0 and age >= r.time_after[j]:
-            lad.time_done[c, j] = 1
-            lad.due[c] = next_due(lad, r, c)
-            close_part(ex, v, lad, r, c, r.time_part[j], t)
-            if lad.on[c] == 0:
-                return
-    for j in range(len(r.time_after)):
-        if r.time_part[j] >= 1.0 and age >= r.time_after[j]:
+    while True:
+        part = time_exit(r.time_after, r.time_part, r.time_side, lad.time_done, c, age, 0)
+        if part >= 1.0:
             close_all(ex, v, lad, r, c, t)
+            return
+        if part == 0.0:
+            break
+        lad.due[c] = time_due(r.time_after, r.time_part, lad.time_done, c, lad.started[c])
+        close_part(ex, v, lad, r, c, part, t)
+        if lad.on[c] == 0:
             return
     place_adds(ex, v, lad, r, c, t)
     place_take(ex, v, lad, r, c, t)
@@ -364,11 +358,9 @@ def decide(ex, v, lad, r, k, t):
     for c in range(n):
         if member[c] == 0:
             continue
-        for e in range(exit_when.shape[0]):
-            if exit_when[e, k, c]:
-                blocked[c] = t + r.exit_block[e]
-                if on[c] == 1:
-                    close_all(ex, v, lad, r, c, t)
+        # - the Exit blocks (jet.engine.risk) on every symbol of the universe, an open ladder held long
+        if exit_hit(exit_when, r.exit_block, r.exit_side, blocked, k, c, t, 0 if on[c] == 1 else -1):
+            close_all(ex, v, lad, r, c, t)
     for c in range(n):
         # - a ladder whose orders have not changed since it was last run, with no TimeExit due, has nothing to place
         if member[c] == 1 and on[c] == 1 and (changed[c] == 1 or t >= due[c]):
@@ -379,7 +371,7 @@ def decide(ex, v, lad, r, k, t):
         entered[c] = 0
         if member[c] == 0 or not entry[k, c]:
             continue
-        if opened >= r.max_positions or on[c] == 1 or blocked[c] >= t:
+        if opened >= r.max_positions or on[c] == 1 or blocked[c, 0] >= t:
             continue
         if has_orders_besides(ex, c, Tag.FIRST.value):
             continue

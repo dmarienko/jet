@@ -175,7 +175,7 @@ class Simulator:
         if ladder.first_lives.bars(data.bar_ns) != 1:
             raise NotImplementedError("Ladder(first_lives=...): a first bid living one bar is built so far")
         takes = [b for b in strategy.risk.blocks if isinstance(b, Take)]
-        times = sorted((b for b in strategy.risk.blocks if isinstance(b, TimeExit)), key=lambda b: b.part >= 1.0)
+        times = [b for b in strategy.risk.blocks if isinstance(b, TimeExit)]
         exits = [b for b in strategy.risk.blocks if isinstance(b, Exit)]
         if len(takes) + len(times) + len(exits) != len(strategy.risk.blocks):
             raise NotImplementedError("a Ladder reads Take, TimeExit and Exit so far")
@@ -186,14 +186,7 @@ class Simulator:
             add_levels=np.array(ladder.add_levels, dtype=np.float64),
             add_sizes=np.array(ladder.add_sizes, dtype=np.float64),
             take_by_adds=self._take_by_adds(takes[0], len(ladder.add_levels)) if takes else np.zeros(0),
-            time_after=np.array([b.after.ns for b in times], dtype=np.int64),
-            time_part=np.array([b.part for b in times], dtype=np.float64),
-            exit_when=np.array([self._exit_condition(b) for b in exits], dtype=np.bool_).reshape(
-                len(exits), data.bars, data.n_symbols
-            ),  # fmt: skip
-            exit_block=np.array(
-                [0 if b.block_entry is None else b.block_entry.ns for b in exits], dtype=np.int64
-            ),  # fmt: skip
+            **self._exit_arrays(self._by_side(strategy.risk.blocks)),
             max_positions=strategy.limits.n if strategy.limits else data.n_symbols,
             entry=self._cached("entry", (strategy.entry,), lambda: self._full(strategy.entry, np.bool_).T.copy()),
             notional=self._cached(
@@ -216,15 +209,13 @@ class Simulator:
         """
         data, target = self.data, strategy.target
         mults = {"stop": np.zeros(2), "take": np.zeros(2)}
-        vols, times, exits = set(), [], []
+        vols = set()
         for block, sides in self._by_side(strategy.risk.blocks):
             if block.part != 1.0:
                 raise NotImplementedError(f"{block.label()}: part= with Market is not built (Qubx's stop and take orders keep the whole position's quantity after a partial close)")  # fmt: skip
-            if isinstance(block, TimeExit):
-                times.append((block.after.ns, sides))
-            elif isinstance(block, Exit):
-                exits.append((block, sides))
-            elif isinstance(block, (Stop, Take)):
+            if isinstance(block, (TimeExit, Exit)):
+                continue
+            if isinstance(block, (Stop, Take)):
                 kind = "stop" if isinstance(block, Stop) else "take"
                 if sides == (1, 1):
                     raise NotImplementedError(f"Market reads {block.label()} inside BySide(long=..., short=...) so far: its price is below a long's entry and above a short's, or the reverse")  # fmt: skip
@@ -258,17 +249,31 @@ class Simulator:
             price=self._cached("close", (close,), lambda: self._full(close, np.float64).T.copy()) if inverse else none,
             stop_mult=mults["stop"],
             take_mult=mults["take"],
-            time_after=np.array([after for after, _ in times], dtype=np.int64),
-            time_side=np.array([sides for _, sides in times], dtype=np.int64).reshape(len(times), 2),
+            **self._exit_arrays(self._by_side(strategy.risk.blocks)),
+            universe=self._universe_rows(strategy),
+            bar_ns=data.bar_ns,
+        )
+
+    def _exit_arrays(self, blocks: list[tuple[Any, tuple[int, int]]]) -> dict[str, np.ndarray]:
+        """
+        TimeExit and Exit blocks of `blocks` as the arrays the engine's risk checks read (jet.engine.risk).
+
+          1. `blocks` are risk blocks with their sides, as `_by_side` gives them. Other kinds of block are left out.
+          2. TimeExit blocks closing part of the position come first, then those closing all of it, each in the order
+             written.
+        """
+        data = self.data
+        times = sorted(((b, x) for b, x in blocks if isinstance(b, TimeExit)), key=lambda bx: bx[0].part >= 1.0)
+        exits = [(b, x) for b, x in blocks if isinstance(b, Exit)]
+        return dict(
+            time_after=np.array([b.after.ns for b, _ in times], dtype=np.int64),
+            time_part=np.array([b.part for b, _ in times], dtype=np.float64),
+            time_side=np.array([x for _, x in times], dtype=np.int64).reshape(len(times), 2),
             exit_when=np.array([self._exit_condition(b) for b, _ in exits], dtype=np.bool_).reshape(
                 len(exits), data.bars, data.n_symbols
             ),  # fmt: skip
-            exit_block=np.array(
-                [0 if b.block_entry is None else b.block_entry.ns for b, _ in exits], dtype=np.int64
-            ),  # fmt: skip
-            exit_side=np.array([sides for _, sides in exits], dtype=np.int64).reshape(len(exits), 2),
-            universe=self._universe_rows(strategy),
-            bar_ns=data.bar_ns,
+            exit_block=np.array([0 if b.block_entry is None else b.block_entry.ns for b, _ in exits], dtype=np.int64),
+            exit_side=np.array([x for _, x in exits], dtype=np.int64).reshape(len(exits), 2),
         )
 
     @staticmethod

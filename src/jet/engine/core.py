@@ -323,7 +323,7 @@ class Engine:
         if isinstance(rules, LadderRules):
             return ladder, Ladders.empty(n, len(rules.add_levels), len(rules.time_after))
         if isinstance(rules, MarketRules):
-            return market, Trackers.empty(n)
+            return market, Trackers.empty(n, len(rules.time_after))
         if isinstance(rules, LimitRules):
             return limit, Books.empty(n, rules.books, int(np.isfinite(rules.leverage).sum()))
         raise TypeError(f"no tactic reads {type(rules).__name__}")

@@ -5,11 +5,10 @@ Targets: what a strategy holds, a side sized by FixedRisk or InverseVolatility, 
 from dataclasses import dataclass, field
 from typing import Any
 
-from qubx.ta import indicators as ta
 from qubx.trackers.sizers import annual_factor_sqrt
 
 from jet.expressions import Expr, ohlc
-from jet.indicators import Qubx
+from jet.indicators import Qubx, ta
 
 
 @dataclass(frozen=True)
@@ -54,7 +53,7 @@ class InverseVolatility:
 
     def __post_init__(self) -> None:
         Qubx.check_period(self.period, "InverseVolatility(period=...)")
-        object.__setattr__(self, "atr", Qubx(ta.atr, ohlc, self.period, self.smoother, percentage=True))
+        object.__setattr__(self, "atr", ta.atr(ohlc, self.period, self.smoother, percentage=True))
 
     def volatility(self, timeframe: str) -> Expr:
         """

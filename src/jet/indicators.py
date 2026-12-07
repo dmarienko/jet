@@ -3,9 +3,10 @@ Indicators as a Qubx strategy reads them at its decisions, with periods in bars 
 
 What a strategy writes:
 
-  1. Qubx(function, source, *args, **kwargs): any indicator of qubx.ta.indicators, run with Qubx's own code.
-  2. Ema, Highest, TakerImbalance: numba versions of Qubx's code, with the same values and faster.
-  3. Ret: a return over a length of time.
+  1. ta.<name>(source, ...): any indicator of qubx.ta.indicators under its Qubx name, e.g. ta.ema(close, 48).
+     ta.ema and ta.highest with a plain period run jet's numba copy of Qubx's code, with the same values and faster.
+     The others run Qubx's own code.
+  2. TakerImbalance(period): the taker imbalance of the last bars, jet's own.
 
 How they are computed (SeriesReplay): a symbol's series is built as a Qubx strategy's context builds it, and the
 indicators are read on it at the strategy's decisions. In a Qubx simulation each bar arrives as four updates:
@@ -17,84 +18,44 @@ indicators are read on it at the strategy's decisions. In a Qubx simulation each
 """
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import numpy as np
 from numba import njit
 from qubx.core.series import OHLCV, TimeSeries
+from qubx.ta import indicators as qubx_ta
 
-from jet.expressions import Column, Expr, Lag, Ohlc, close
+from jet.expressions import Column, Expr, Ohlc
 
 
 @dataclass(frozen=True, eq=False)
-class QubxIndicator(Expr):
+class TakerImbalance(Expr):
     """
-    One of the indicators the numba kernels compute (SeriesReplay), with Qubx's values.
-    """
+    Taker imbalance of the symbol over its last `period` bars, the bar at the decision included.
 
-    function: str  # - name of the indicator: "ema", "highest" or "taker_imbalance"
-    source: Column  # - column the indicator is computed on (volume for taker_imbalance)
-    period: int  # - number of bars the indicator is computed over
-
-    def __post_init__(self) -> None:
-        Qubx.check_period(self.period, f"{self.function}({self.source!r}, ...)")
-
-    def evaluate(self, data: Any) -> Any:
-        return data.indicator(self)
-
-    def children(self) -> tuple[Expr, ...]:
-        return (self.source,)
-
-    def __repr__(self) -> str:
-        return f"{self.function}({self.source!r}, {self.period})"
-
-
-class Ema:
-    """
-    Qubx's ema over `period` bars of `source`.
-
-    Example: Ema(close, 48)
-    """
-
-    def __new__(cls, source: Column, period: int) -> QubxIndicator:
-        return QubxIndicator("ema", source, period)
-
-
-class Highest:
-    """
-    Qubx's highest over `period` bars of `source`.
-
-    Example: Highest(high, 600)
-    """
-
-    def __new__(cls, source: Column, period: int) -> QubxIndicator:
-        return QubxIndicator("highest", source, period)
-
-
-class TakerImbalance:
-    """
-    The symbol's taker imbalance over its last `period` bars, the bar at the decision included.
-
-    Calculated as (taker buy volume - taker sell volume) / volume.
+    Calculated as (taker buy volume - taker sell volume) / volume. Needs load(..., volumes=True).
 
     Example: TakerImbalance(15)
     """
 
-    def __new__(cls, period: int) -> QubxIndicator:
-        return QubxIndicator("taker_imbalance", Column("volume"), period)
+    period: int  # - number of bars the imbalance is calculated over
 
+    def __post_init__(self) -> None:
+        Qubx.check_period(self.period, "TakerImbalance(period)")
 
-class Ret:
-    """
-    The symbol's return over a length of time: its close over its close `length` earlier, minus 1.
+    @property
+    def numba(self) -> tuple[str, str, int]:
+        """
+        The numba kernel SeriesReplay.span computes it with: (kernel name, column read, period).
+        """
+        return "taker_imbalance", "volume", self.period
 
-    `length` is a length of time, as `lag` takes it.
+    def evaluate(self, data: Any) -> Any:
+        return data.indicator(self)
 
-    Example: Ret("24h")
-    """
-
-    def __new__(cls, length: str) -> Expr:
-        return close / Lag(close, length) - 1
+    def __repr__(self) -> str:
+        return f"TakerImbalance({self.period})"
 
 
 @dataclass(frozen=True, eq=False, init=False)
@@ -114,11 +75,14 @@ class Qubx(Expr):
     Adding bars whole leaves the indicators that keep running sums (sma, std, bollinger_bands, zscore, vwma, adx,
     stochastic) within 2e-9 relative of a Qubx run, which updates each bar four times (measured).
 
-    Examples:
-        Qubx(ta.rsi, close, 14)
-        Qubx(ta.super_trend, ohlc, 22, 3.0).utl
-        Qubx(ta.atr, ohlc, 40)[1]
-        Qubx(ta.ema, Qubx(ta.rsi, close, 14), 9)
+    ta.ema and ta.highest on a column with a plain period, e.g. ta.ema(close, 48), run jet's numba copy instead
+    (SeriesReplay.span), which gives the same values.
+
+    Usually written through `ta`, which makes these expressions:
+        ta.rsi(close, 14)
+        ta.super_trend(ohlc, 22, 3.0).utl
+        ta.atr(ohlc, 40)[1]
+        ta.ema(ta.rsi(close, 14), 9)
     """
 
     function: Any  # - indicator function from qubx.ta.indicators, e.g. ta.rsi
@@ -169,6 +133,24 @@ class Qubx(Expr):
     @property
     def per_update(self) -> bool:
         return any(getattr(n.function, "__name__", "") in self.PER_UPDATE for n in self.nodes() if isinstance(n, Qubx))
+
+    # - Qubx functions with a numba copy, by name, for a column and a period given alone
+    NUMBA = ("ema", "highest")
+
+    @property
+    def numba(self) -> tuple[str, str, int] | None:
+        """
+        The numba kernel SeriesReplay.span computes the main output with: (kernel name, column read, period), or None.
+        """
+        name = getattr(self.function, "__name__", "")
+        if name not in self.NUMBA or getattr(qubx_ta, name) is not self.function or self.kwargs:
+            return None
+        if not isinstance(self.source, Column) or len(self.args) != 1:
+            return None
+        period = self.args[0]
+        if isinstance(period, bool) or not isinstance(period, int) or period < 1:
+            return None
+        return name, self.source.name, period
 
     def make(self, series: Any, made: dict | None = None) -> Any:
         """
@@ -246,6 +228,30 @@ class QubxOutput(Expr):
     def __repr__(self) -> str:
         name = "" if self.name is None else f".{self.name}"
         return f"{self.indicator!r}{name}{'' if self.index == 0 else f'[{self.index}]'}"
+
+
+class QubxFunctions:
+    """
+    Qubx's indicators (qubx.ta.indicators) called on jet's values: each call gives a Qubx expression.
+
+    Examples:
+        ta.ema(close, 48)
+        ta.super_trend(ohlc, 22, 3.0).utl
+        ta.cusum_filter(close, ta.std(close, 20))
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        function = getattr(qubx_ta, name, None)
+        if name.startswith("_") or not name.islower() or not callable(function):
+            raise AttributeError(f"qubx.ta.indicators has no indicator {name!r}")
+        return partial(Qubx, function)
+
+    def __dir__(self) -> list[str]:
+        return sorted(n for n in dir(qubx_ta) if not n.startswith("_") and n.islower() and callable(getattr(qubx_ta, n)))
+
+
+# - `ta.ema(close, 48)`: Qubx's indicators on jet's values
+ta = QubxFunctions()
 
 
 class SeriesReplay:

@@ -19,7 +19,7 @@ from jet.engine.market import MarketRules
 from jet.execution import Ladder, Limit, Market
 from jet.evaluation import Evaluation
 from jet.expressions import Age, Binary, Const, Expr, PositionValue, close
-from jet.indicators import Qubx, QubxIndicator, QubxOutput
+from jet.indicators import Qubx, QubxOutput, TakerImbalance
 from jet.result import Result
 from jet.risk import BySide, Exit, Stop, Take, TimeExit
 from jet.targets import FixedRisk, InverseVolatility
@@ -427,9 +427,9 @@ class Simulator:
         kept. A strategy on an Evaluation already made adds its indicators to it.
         """
         s = self.settings
-        indicators = tuple({id(n): n for e in strategy.expressions() for n in e.nodes() if isinstance(n, (QubxIndicator, Qubx, QubxOutput))}.values())  # fmt: skip
+        indicators = tuple({id(n): n for e in strategy.expressions() for n in e.nodes() if isinstance(n, (Qubx, QubxOutput, TakerImbalance))}.values())  # fmt: skip
         if strategy.universe is not None and any(
-            isinstance(n, (QubxIndicator, Qubx, Age)) for n in strategy.universe.nodes()
+            isinstance(n, (Qubx, TakerImbalance, Age)) for n in strategy.universe.nodes()
         ):
             raise NotImplementedError("a universe over values read at decisions is not built yet")
         key = ("evaluation", id(strategy.universe))

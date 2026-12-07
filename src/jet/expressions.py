@@ -124,6 +124,12 @@ class Expr:
         """
         return Lag(self, length)
 
+    def ret(self, length: str) -> "Expr":
+        """
+        Return over `length`: the value over its value `length` earlier, minus 1, e.g. close.ret("24h").
+        """
+        return self / Lag(self, length) - 1
+
     def median(self, across: str = "universe") -> "Expr":
         """
         Per bar, the median over the symbols in the universe at that bar that have a value.
@@ -189,7 +195,7 @@ class Binary(Expr):
     """
     Two values combined by an operator.
 
-    Example: close > Ema(close, 48)
+    Example: close > ta.ema(close, 48)
     """
 
     op: str  # - operator, one of + - * / < <= > >= & |
@@ -527,6 +533,9 @@ class SeriesExpr(Expr):
 
     def lag(self, length: str) -> "SeriesExpr":
         return SeriesLag(self, length)
+
+    def ret(self, length: str) -> "SeriesExpr":
+        return SeriesRet(self, length)
 
     def quantile(self, q: float, over: str, min_count: int = 1) -> "SeriesExpr":
         return SeriesQuantile(self, q, over, min_count)

@@ -12,7 +12,7 @@ import pandas as pd
 
 from jet.data import MarketData
 from jet.expressions import AcrossMedian, Buckets, Every, Expr, Lag, TrueWithin
-from jet.indicators import Qubx, QubxIndicator, QubxOutput, SeriesReplay
+from jet.indicators import Qubx, QubxOutput, SeriesReplay, TakerImbalance
 
 
 class Evaluation:
@@ -26,7 +26,7 @@ class Evaluation:
       2. The series begins with the bars from `warmup` before the symbol's first live update.
       3. The series ends when the symbol leaves.
 
-    QubxIndicators are computed in one pass. A Qubx indicator is computed once, with all the outputs the strategies
+    Indicators with a numba kernel are computed in one pass. A Qubx indicator is computed once, with all the outputs the strategies
     read.
     """
 
@@ -38,9 +38,9 @@ class Evaluation:
     universe_at: int  # - time a universe change applies, ns from the bar's open
     warmup: int  # - history a joining symbol's series starts with (ns)
     decide_at: int  # - time of a bar's decision, ns from its open
-    indicators: tuple[Expr, ...]  # - indicator expressions the strategies read (QubxIndicator, Qubx, QubxOutput)
+    indicators: tuple[Expr, ...]  # - indicator expressions the strategies read (Qubx, QubxOutput, TakerImbalance)
     _columns: dict[str, np.ndarray]  # - forward-filled data columns, by name
-    _values: dict[int, np.ndarray]  # - (symbols, bars) values of each QubxIndicator, by expression id
+    _values: dict[int, np.ndarray]  # - (symbols, bars) values of each indicator a numba kernel computes, by expression id
     # - values of each Qubx indicator by id: the indicator and its outputs by (name, index), None naming the main output
     _qubx: dict[int, tuple[Qubx, dict[tuple[str | None, int], np.ndarray]]]
     # - kept expression values by id, stored with the expression so the id is not reused
@@ -153,7 +153,12 @@ class Evaluation:
         known = {id(x) for x in self.indicators}
         self.indicators = self.indicators + tuple(x for x in indicators if id(x) not in known)
 
-    def indicator(self, node: QubxIndicator) -> np.ndarray:
+    def indicator(self, node: Qubx | TakerImbalance) -> np.ndarray:
+        """
+        Values at each decision of an indicator computed by a numba kernel (its `numba`), NaN elsewhere.
+        """
+        if id(node) not in self._values:
+            self.need((node,))
         self._replay()
         return self._values[id(node)]
 
@@ -162,6 +167,8 @@ class Evaluation:
         Output `name` (None: the main output) at `index` (0: the last value) of a Qubx indicator at each decision, NaN
         elsewhere. Computed together with the indicator's other outputs the strategies read.
         """
+        if name is None and index == 0 and node.numba is not None:
+            return self.indicator(node)
         held = self._qubx.get(id(node))
         if held is None or (name, index) not in held[1]:
             asked = {(None, 0), (name, index)} | {(x.name, x.index) for x in self.indicators if isinstance(x, QubxOutput) and x.indicator is node}  # fmt: skip
@@ -198,12 +205,12 @@ class Evaluation:
         Computes the indicators not computed yet, per symbol over its spans (jet.indicators.SeriesReplay). Indicators read from
         prices and those read from volumes are computed apart. The series' age is computed with the first group.
         """
-        todo = [x for x in self.indicators if isinstance(x, QubxIndicator) and id(x) not in self._values]
+        todo = [x for x in self.indicators if self._numba(x) is not None and id(x) not in self._values]
         if self._age is not None and not todo:
             return
         data = self.data
         n, bars = data.n_symbols, data.bars
-        groups = [[x for x in todo if x.source.name != "volume"], [x for x in todo if x.source.name == "volume"]]
+        groups = [[x for x in todo if x.numba[1] != "volume"], [x for x in todo if x.numba[1] == "volume"]]
         for g, nodes in enumerate(groups):
             if not nodes and (g == 1 or self._age is not None):
                 continue
@@ -220,9 +227,14 @@ class Evaluation:
                     self._age[c, k] = r["time"] - r["oldest"]
             self._values |= {id(node): values[i] for i, node in enumerate(nodes)}
 
-    def _replay_group(self, nodes: list[QubxIndicator], with_volume: bool) -> list[dict[str, np.ndarray]]:
+    @staticmethod
+    def _numba(x: Expr) -> tuple[str, str, int] | None:
+        # - the numba kernel of an indicator computed by one (Qubx with a numba copy, TakerImbalance), or None
+        return x.numba if isinstance(x, (Qubx, TakerImbalance)) else None
+
+    def _replay_group(self, nodes: list[Qubx | TakerImbalance], with_volume: bool) -> list[dict[str, np.ndarray]]:
         data = self.data
-        specs = tuple((x.function, x.source.name, x.period) for x in nodes)
+        specs = tuple(x.numba for x in nodes)
         replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, tuple(int(o) for o in self.offsets), self.decide_at)  # fmt: skip
 
         def symbol(c: int) -> dict[str, np.ndarray]:

@@ -48,19 +48,26 @@ class Costs:
     """
 
     fees: Fees = Fees(0.0, 0.0)  # - fee rates, none by default
-    funding: bool = False  # - whether funding is paid on open positions
+    funding: bool = False  # - True to charge funding on open positions
 
     def __add__(self, other: "Fees | Funding | Costs") -> "Costs":
-        if isinstance(other, Fees):
-            return Costs(fees=other, funding=self.funding)
-        if isinstance(other, Funding):
-            return Costs(fees=self.fees, funding=True)
-        if isinstance(other, Costs):
-            return Costs(fees=other.fees if other.fees != Fees(0.0, 0.0) else self.fees, funding=self.funding or other.funding)  # fmt: skip
-        raise TypeError(f"cannot add {type(other).__name__} to costs")
+        match other:
+            case Fees():
+                return Costs(fees=other, funding=self.funding)
+            case Funding():
+                return Costs(fees=self.fees, funding=True)
+            case Costs(fees=fees, funding=funding):
+                # - the added fees replace these, unless they are none
+                return Costs(fees=self.fees if fees == Fees(0.0, 0.0) else fees, funding=self.funding or funding)
+            case _:
+                raise TypeError(f"cannot add {type(other).__name__} to costs")
 
     @staticmethod
     def of(value: "Fees | Funding | Costs | None") -> "Costs":
-        if value is None:
-            return Costs()
-        return value if isinstance(value, Costs) else Costs() + value
+        match value:
+            case None:
+                return Costs()
+            case Costs():
+                return value
+            case _:
+                return Costs() + value

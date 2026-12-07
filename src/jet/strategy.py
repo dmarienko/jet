@@ -11,7 +11,7 @@ from jet.execution import Ladder, Limit, Market
 from jet.expressions import Every, Expr, InUniverse, PositionValue, TrueWithin
 from jet.portfolio import Costs, MaxPositions
 from jet.risk import BySide, Exit, Risk, RiskBlock, Stop, Take
-from jet.sizing import SizedTarget, Stagger
+from jet.targets import SizedTarget, Stagger
 
 
 @dataclass(frozen=True, eq=False)

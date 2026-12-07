@@ -1,5 +1,5 @@
 """
-Sizing of a `target`: how a side (+1 long, -1 short, 0 none) becomes a quantity, read by the engine at each decision.
+Targets: what a strategy holds, a side sized by FixedRisk or InverseVolatility, or a Stagger of books.
 """
 
 from dataclasses import dataclass, field

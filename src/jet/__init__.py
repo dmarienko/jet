@@ -11,7 +11,7 @@ from jet.loading import Loader
 from jet.portfolio import Fees, Funding, MaxPositions
 from jet.result import Result
 from jet.risk import BySide, Exit, Stop, Take, TimeExit
-from jet.sizing import FixedRisk, InverseVolatility, Stagger
+from jet.targets import FixedRisk, InverseVolatility, Stagger
 from jet.simulation import SimulationSettings, Simulator
 from jet.strategy import Strategy
 from jet.universe import MarketCap, Top

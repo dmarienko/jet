@@ -22,7 +22,7 @@ from jet.expressions import Age, Binary, Const, Expr, PositionValue, close
 from jet.indicators import Qubx, QubxIndicator, QubxOutput
 from jet.result import Result
 from jet.risk import BySide, Exit, Stop, Take, TimeExit
-from jet.sizing import FixedRisk, InverseVolatility
+from jet.targets import FixedRisk, InverseVolatility
 from jet.strategy import Strategy
 from jet.universe import Top
 

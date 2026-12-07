@@ -77,7 +77,7 @@ class Panel:
         ins = self.instruments
         return MarketData(
             self.start, "1m", list(self.symbols), rows("open"), rows("high"), rows("low"),
-            rows("close"), tick=np.array([i.tick_size for i in ins]), lot=np.array([i.lot_size for i in ins]),
+            rows("close"), tick_size=np.array([i.tick_size for i in ins]), lot_size=np.array([i.lot_size for i in ins]),
             min_size=np.array([i.min_size for i in ins]), min_notional=np.array([i.min_notional for i in ins]),
         )  # fmt: skip
 

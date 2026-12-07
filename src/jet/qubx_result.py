@@ -55,7 +55,7 @@ class QubxSession:
         values = np.zeros((len(times), 4))
         values[: len(f)] = f[:, 2:6]
         values[len(f) :, 0] = paid[:, 2]
-        venue = Venue.of(data.tick, data.lot, data.min_size, data.min_notional, result.maker, result.taker)
+        venue = Venue.of(data.tick_size, data.lot_size, data.min_size, data.min_notional, result.maker, result.taker)
         # - laid out as the frame keeps its columns (each column's rows side by side), so it takes them without a copy
         rows = np.zeros((data.n_symbols, len(self.FIELDS), len(samples)))
         episodes = np.zeros((data.n_symbols, len(samples)), dtype=np.int64)

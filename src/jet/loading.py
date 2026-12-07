@@ -140,10 +140,10 @@ class Loader:
             raise ValueError(f"no instrument in Qubx's lookup for {[c for c, v in zip(symbols, venue) if v is None]} on {exchange}")  # fmt: skip
         return MarketData(
             start, self.timeframe, symbols, rows["open"], rows["high"], rows["low"], rows["close"],
-            tick=np.array([v.tick_size for v in venue]), lot=np.array([v.lot_size for v in venue]),
+            tick_size=np.array([v.tick_size for v in venue]), lot_size=np.array([v.lot_size for v in venue]),
             min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
-            funding=funding, series=series, aux=aux,
-            volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"),
+            volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"), funding=funding, series=series,
+            aux=aux,
         )  # fmt: skip
 
     def _exchange(self) -> str:

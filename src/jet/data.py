@@ -2,7 +2,7 @@
 Market data on one bar grid shared by all symbols: what a run reads.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -35,58 +35,54 @@ class Funding:
         return cls(time[order], symbol[order], rate[order])
 
 
+@dataclass(eq=False, repr=False)
 class MarketData:
     """
-    Bars of several symbols of one `timeframe` from `start`, and each symbol's venue rules.
-
-    - `grid`: the bars' open times (ns), `start` plus a bar per column of `open`; `bar_ns`: the bar's length.
-    - `open`, `high`, `low`, `close`: (symbols, bars), NaN where a symbol has no bar (the engine then has no update).
-    - `tick`, `lot`, `min_size`, `min_notional`: per symbol, as the venue has them (Qubx's instrument lookup).
-    - `funding`: the funding records, `Funding` (time, symbol, rate); None when not loaded.
-    - `series`: other bars, keyed by (symbol, timeframe), each a frame indexed by bar open time (e.g. daily bars read
-      from storage with more history than the data's own bars).
-    - `aux`: other tables by name (e.g. "caps": market caps, "daily_bars": a venue's daily bars), read by universes.
-    - `volume`, `bought_volume`: (symbols, bars) volume and taker buy volume, None when not loaded.
+    Bars of several symbols on one grid of `timeframe` bars from `start`, and each symbol's rules at its venue (as
+    Qubx's instrument lookup gives them). Arrays of bars are (symbols, bars), a row per symbol in `symbols`' order.
     """
 
-    DAY_NS = 86_400 * 1_000_000_000
+    start: Any  # - the first bar's open time (anything pd.Timestamp reads)
+    timeframe: str  # - the bars' length ("1m", "1h")
+    symbols: list[str]  # - the symbols, in the order of the arrays' rows
+    open: np.ndarray  # - (symbols, bars) open prices, NaN where a symbol has no bar (the engine then has no update)
+    high: np.ndarray  # - (symbols, bars) high prices
+    low: np.ndarray  # - (symbols, bars) low prices
+    close: np.ndarray  # - (symbols, bars) close prices
+    tick_size: np.ndarray  # - per symbol: the price step
+    lot_size: np.ndarray  # - per symbol: the quantity step
+    min_size: np.ndarray  # - per symbol: the smallest order quantity
+    min_notional: np.ndarray  # - per symbol: the smallest order value, in the quote currency
+    volume: np.ndarray | None = None  # - (symbols, bars) volume; None when not loaded
+    bought_volume: np.ndarray | None = None  # - (symbols, bars) taker buy volume; None when not loaded
+    funding: Funding | None = None  # - the funding records (time, symbol, rate); None when not loaded
+    series: dict[tuple[str, str], pd.DataFrame] = field(default_factory=dict)  # - other bars by (symbol, timeframe)
+    aux: dict[str, pd.DataFrame] = field(default_factory=dict)  # - other tables by name, read by universes
+    grid: np.ndarray = field(init=False)  # - the bars' open times (ns): `start` plus a bar per column
+    bar_ns: int = field(init=False)  # - the bar's length (ns)
 
-    def __init__(
-        self,
-        start: Any,
-        timeframe: str,
-        symbols: list[str],
-        open: np.ndarray,
-        high: np.ndarray,
-        low: np.ndarray,
-        close: np.ndarray,
-        tick: np.ndarray,
-        lot: np.ndarray,
-        min_size: np.ndarray,
-        min_notional: np.ndarray,
-        funding: Funding | None = None,
-        series: dict[tuple[str, str], pd.DataFrame] | None = None,
-        aux: dict[str, pd.DataFrame] | None = None,
-        volume: np.ndarray | None = None,
-        bought_volume: np.ndarray | None = None,
-    ) -> None:
-        self.timeframe = timeframe
-        self.bar_ns = int(convert_tf_str_td64(timeframe) // np.timedelta64(1, "ns"))
-        self.symbols = list(symbols)
-        self.grid = pd.Timestamp(start).value + np.arange(np.shape(open)[-1], dtype=np.int64) * self.bar_ns
+    DAY_NS = 86_400 * 1_000_000_000  # - a day (ns)
+
+    def __post_init__(self) -> None:
+        self.bar_ns = int(convert_tf_str_td64(self.timeframe) // np.timedelta64(1, "ns"))
+        self.symbols = list(self.symbols)
+        self.grid = pd.Timestamp(self.start).value + np.arange(np.shape(self.open)[-1], dtype=np.int64) * self.bar_ns
         shape = (len(self.symbols), len(self.grid))
-        for name, a in (("open", open), ("high", high), ("low", low), ("close", close)):
-            if a.shape != shape:
-                raise ValueError(f"{name} has shape {a.shape}, expected (symbols, bars) = {shape}")
-        self.open, self.high, self.low, self.close = (np.ascontiguousarray(a, dtype=np.float64) for a in (open, high, low, close))  # fmt: skip
-        self.tick, self.lot, self.min_size, self.min_notional = (np.asarray(a, dtype=np.float64) for a in (tick, lot, min_size, min_notional))  # fmt: skip
-        self.funding = funding
-        self.series = series or {}
-        self.aux = aux or {}
-        self.volume = None if volume is None else np.ascontiguousarray(volume, dtype=np.float64)
-        self.bought_volume = None if bought_volume is None else np.ascontiguousarray(bought_volume, dtype=np.float64)
-        # - simulate(...)'s simulators by settings, so calls on this data share what they evaluate
-        self.simulators: dict = {}
+        for name in ("open", "high", "low", "close", "volume", "bought_volume"):
+            a = getattr(self, name)
+            if a is None:
+                continue
+            if np.shape(a) != shape:
+                raise ValueError(f"{name} has shape {np.shape(a)}, expected (symbols, bars) = {shape}")
+            setattr(self, name, np.ascontiguousarray(a, dtype=np.float64))
+        for name in ("tick_size", "lot_size", "min_size", "min_notional"):
+            a = np.asarray(getattr(self, name), dtype=np.float64)
+            if a.shape != (len(self.symbols),):
+                raise ValueError(f"{name} has shape {a.shape}, expected one value per symbol ({len(self.symbols)},)")
+            setattr(self, name, a)
+
+    def __repr__(self) -> str:
+        return f"MarketData({self.timeframe}, {self.n_symbols} symbols, {self.bars:,} bars from {pd.Timestamp(self.start)})"  # fmt: skip
 
     @property
     def n_symbols(self) -> int:

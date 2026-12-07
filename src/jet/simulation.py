@@ -71,19 +71,16 @@ class Simulator:
         cls, data: MarketData, *strategies: Strategy, **named: Any
     ) -> Result | list[Result] | dict[str, Result]:
         """
-        Strategies run on the data's simulator for these settings (what they share is evaluated once, across calls
-        too): `simulate(data, strategy, **settings)` gives
-        its Result, `simulate(data, strategy, variant, ...)` a list of them, `simulate(data, a=strategy, b=variant, ...)`
-        a dict by name. The other arguments are SimulationSettings'.
+        Strategies run on one new Simulator of the data with these settings, so what they share is evaluated once:
+        `simulate(data, strategy, **settings)` gives its Result, `simulate(data, strategy, variant, ...)` a list of them,
+        `simulate(data, a=strategy, b=variant, ...)` a dict by name. The other arguments are SimulationSettings'. To
+        share across calls, keep a `Simulator(data, SimulationSettings(...))` and call its `run`.
         """
         by_name = {k: v for k, v in named.items() if isinstance(v, Strategy)}
         if strategies and by_name:
             raise TypeError("give the strategies either all by position or all by name")
         settings = SimulationSettings(**{k: v for k, v in named.items() if k not in by_name})
-        # - one simulator per data and settings: a later call reuses what an earlier one evaluated
-        sim = data.simulators.get(settings)
-        if sim is None:
-            sim = data.simulators[settings] = cls(data, settings)
+        sim = cls(data, settings)
         if by_name:
             return {name: sim.run(s) for name, s in by_name.items()}
         runs = [sim.run(s) for s in strategies]
@@ -121,7 +118,9 @@ class Simulator:
             bars=Bars(
                 data.grid, *(self._rows(k, getattr(data, k)) for k in ("open", "high", "low", "close")), offsets, first
             ),  # fmt: skip
-            venue=Venue.of(data.tick, data.lot, data.min_size, data.min_notional, costs.fees.maker, costs.fees.taker),
+            venue=Venue.of(
+                data.tick_size, data.lot_size, data.min_size, data.min_notional, costs.fees.maker, costs.fees.taker
+            ),
             funding=funding,
             rules=rules,
             capital=s.capital,

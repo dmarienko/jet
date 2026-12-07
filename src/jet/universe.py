@@ -2,7 +2,9 @@
 Universes built from data outside the bars: the largest coins of a venue by market cap.
 """
 
+import re
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -117,11 +119,64 @@ class MarketCap:
         return out
 
 
+@dataclass(frozen=True)
+class RebuildTimes:
+    """
+    When a universe's list is rebuilt, as Top's `every` spells it:
+
+    - "1d at HH:MM:SS": each day at that time;
+    - "1w on SUN at HH:MM:SS" (MON, TUE, WED, THU, FRI, SAT or SUN): each week on that day at that time;
+    - "1mo at HH:MM:SS": on the first day of each month at that time.
+
+    HH:MM is read as HH:MM:00. Any other spelling raises, "1M" among them: tools read it as months or as minutes.
+    """
+
+    period: str
+    at_ns: int
+    weekday: int = 0
+
+    DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+    SPELLING = re.compile(r"(1d|1w on (MON|TUE|WED|THU|FRI|SAT|SUN)|1mo) at (\d{1,2}):(\d{2})(?::(\d{2}))?")
+
+    @classmethod
+    def of(cls, every: str) -> "RebuildTimes":
+        m = cls.SPELLING.fullmatch(every.strip())
+        if m is None or int(m[3]) > 23 or int(m[4]) > 59 or int(m[5] or 0) > 59:
+            raise ValueError(f"every={every!r}: write '1d at HH:MM:SS', '1w on SUN at HH:MM:SS' (MON .. SUN) or '1mo at HH:MM:SS' (the first day of each month)")  # fmt: skip
+        at = (int(m[3]) * 60 + int(m[4])) * 60 + int(m[5] or 0)
+        return cls(m[1].split()[0], at * 1_000_000_000, cls.DAYS.index(m[2]) if m[2] else 0)
+
+    def period_of(self, day: pd.Timestamp) -> pd.Timestamp:
+        """
+        The first day of the period holding `day` (a midnight): the day itself, the week's rebuild day on or before
+        it, or the month's first day.
+        """
+        if self.period == "1w":
+            return day - pd.Timedelta(days=(day.weekday() - self.weekday) % 7)
+        if self.period == "1mo":
+            return day.replace(day=1)
+        return day
+
+    def times(self, first: int, last: int) -> list[pd.Timestamp]:
+        """
+        The rebuild times of the periods from the one holding `first` (ns) to the last one starting at or before
+        `last`: the first time can come before `first`, its list then in force from `first` on.
+        """
+        start = self.period_of(pd.Timestamp(first).normalize())
+        step = pd.DateOffset(months=1) if self.period == "1mo" else pd.Timedelta(days=7 if self.period == "1w" else 1)
+        out = []
+        while start.value <= last:
+            out.append(start + pd.Timedelta(self.at_ns, "ns"))
+            start = start + step
+        return out
+
+
 @dataclass(frozen=True, eq=False)
 class Top(Expr):
     """
-    The `n` largest coins `by` market cap among a venue's perpetuals quoted in `quote`, rebuilt each day `at` that far
-    into it:
+    The `n` largest coins `by` market cap among a venue's perpetuals quoted in `quote`, rebuilt at the times of `every`
+    (RebuildTimes: "1d at 00:00:30", "1w on SUN at 00:00:30", "1mo at 00:00:30"), each list ranked on the caps stamped
+    before its rebuild day:
 
     - the venue's own perpetuals listed then (Qubx's lookup), one per coin (its plain-unit one when it has two; a
       `per_thousand` prefix names a coin quoted per thousand units), cap rows starting with an `excluded_prefixes`
@@ -129,7 +184,8 @@ class Top(Expr):
     - with daily bars in the last `history` (aux["daily_bars"]), not all at one price over the last `stale`;
     - listed at least `min_age`; no stablecoin (USD twice in the symbol); no coin of `blacklist`.
 
-    Evaluates to coins x bars: True from the bar the day's list applies in.
+    Evaluates to coins x bars: a list holds from the bar its rebuild time falls in (the first bar for the list of the
+    period the data starts in) to the bar of the next rebuild.
     """
 
     n: int
@@ -146,66 +202,72 @@ class Top(Expr):
     lists: dict = field(default_factory=dict, compare=False, repr=False)
     tables: list = field(default_factory=list, compare=False, repr=False)
 
+    def __post_init__(self) -> None:
+        self.rebuilds
+
+    @cached_property
+    def rebuilds(self) -> RebuildTimes:
+        return RebuildTimes.of(self.every)
+
+    @property
+    def at_ns(self) -> int:
+        """
+        How far into its day (ns) a list is rebuilt.
+        """
+        return self.rebuilds.at_ns
+
     def evaluate(self, data: Any) -> np.ndarray:
         if "caps" not in data.aux or "daily_bars" not in data.aux:
             raise KeyError("Top ranks on the market caps and the venue's daily bars: the data has no aux 'caps' or 'daily_bars' (load(..., aux=...) reads them)")  # fmt: skip
-        day_ns = 86_400 * 1_000_000_000
         out = np.zeros((data.n_coins, data.bars), dtype=np.bool_)
         pos = {c: j for j, c in enumerate(data.coins)}
-        for day, chosen in self.day_lists(data.aux["caps"], data.aux["daily_bars"], int(data.grid[0]), int(data.grid[-1])).items():  # fmt: skip
-            k0 = int(np.searchsorted(data.grid, day.value))
-            k1 = int(np.searchsorted(data.grid, day.value + day_ns))
-            for s in chosen:
+        lists = self.lists_between(data.aux["caps"], data.aux["daily_bars"], int(data.grid[0]), int(data.grid[-1]))
+        # - a rebuild after the last bar's end is not reached
+        times = [t for t in lists if t.value < data.grid[-1] + data.bar_ns]
+        starts = [max(int(np.searchsorted(data.grid, t.value, side="right")) - 1, 0) for t in times]
+        for t, k0, k1 in zip(times, starts, starts[1:] + [data.bars]):
+            for s in lists[t]:
                 if s in pos:
                     out[pos[s], k0:k1] = True
         return out
 
-    def day_lists(self, caps: pd.DataFrame, daily_bars: pd.DataFrame, first: int, last: int) -> dict[pd.Timestamp, list[str]]:  # fmt: skip
+    def lists_between(self, caps: pd.DataFrame, daily_bars: pd.DataFrame, first: int, last: int) -> dict[pd.Timestamp, list[str]]:  # fmt: skip
         """
-        The list of each day from the day of `first` to the day of `last` (ns), largest first: the day's pick, or the
-        day before's when no cap is stamped before the day. Kept in `lists` for these two tables: asked again on them
-        (load, then a run), the kept lists are returned.
+        The list of each rebuild time (RebuildTimes.times) from the period holding `first` (ns) to the last one starting
+        at or before `last`, largest first: the pick at that time, or the list before kept when no cap is stamped before
+        the rebuild day. Kept in `lists` for these two tables: asked again on them (load, then a run), the kept lists
+        are returned.
         """
         from qubx.utils.time import convert_tf_str_td64
 
-        days = [pd.Timestamp(d) for d in range(first - first % 86_400_000_000_000, last + 1, 86_400_000_000_000)]
-        if len(self.tables) == 2 and self.tables[0] is caps and self.tables[1] is daily_bars and all(d in self.lists for d in days):  # fmt: skip
-            return {d: self.lists[d] for d in days}
+        times = self.rebuilds.times(first, last)
+        if len(self.tables) == 2 and self.tables[0] is caps and self.tables[1] is daily_bars and all(t in self.lists for t in times):  # fmt: skip
+            return {t: self.lists[t] for t in times}
         self.lists.clear()
         self.tables[:] = [caps, daily_bars]
         ns = lambda x: int(convert_tf_str_td64(x) // np.timedelta64(1, "ns"))  # noqa: E731
         daily = self._daily(daily_bars)
         table = self.by.table(caps)
-        day_ns = 86_400 * 1_000_000_000
         out: dict[pd.Timestamp, list[str]] = {}
         chosen: list[str] = []
-        for d in range(first - first % day_ns, last + 1, day_ns):
-            picked = self.pick(table, daily, pd.Timestamp(d), pd.Timestamp(d + self.at_ns), ns)
+        for t in times:
+            picked = self.pick(table, daily, t.normalize(), t, ns)
             if picked is not None:
                 chosen = picked
-            out[pd.Timestamp(d)] = self.lists[pd.Timestamp(d)] = list(chosen)
+            out[t] = self.lists[t] = list(chosen)
         return out
-
-    @property
-    def at_ns(self) -> int:
-        """
-        How far into each day (ns) the list is rebuilt: `every` is "1d at HH:MM:SS".
-        """
-        period, _, at = self.every.partition(" at ")
-        if period.strip() != "1d" or not at:
-            raise NotImplementedError(f"Top(every={self.every!r}): a list rebuilt each day at a time, '1d at HH:MM:SS', is built so far")  # fmt: skip
-        return int(pd.Timedelta(at.strip()).value)
 
     def reads_from(self, first: int) -> pd.Timestamp:
         """
-        The earliest time the caps and the daily bars are read for the lists from the day of `first` (ns) on.
+        The earliest time the caps and the daily bars are read for the lists from `first` (ns) on: before the rebuild
+        day of the period `first` falls in.
         """
-        day = pd.Timestamp(first).normalize()
+        day = self.rebuilds.times(first, first)[0].normalize()
         return day - max(self.by.span, pd.Timedelta(self.history))
 
     def pick(self, table: pd.DataFrame, daily: dict[str, tuple[np.ndarray, np.ndarray]], day: pd.Timestamp, now: pd.Timestamp, ns) -> list[str] | None:  # fmt: skip
         """
-        The day's list (symbols, largest first); None when no cap is stamped before the day.
+        The list rebuilt at `now` on `day` (symbols, largest first); None when no cap is stamped before the day.
         """
         from qubx.core.basics import MarketType
         from qubx.core.lookups import lookup
@@ -265,4 +327,4 @@ class Top(Expr):
         return out
 
     def __repr__(self) -> str:
-        return f"Top({self.n}, by={self.by})"
+        return f"Top({self.n}, by={self.by}, every={self.every!r})"

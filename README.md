@@ -28,7 +28,7 @@ The engine repeats Qubx's simulator:
 from jet import BySide, Ema, Fees, FixedRisk, Funding, Market, MarketCap, Stop, Strategy, Top, Where
 from jet import close, load, position, simulate
 
-# - the coins: every coin on one of the universe's daily lists over the period; their 1m bars and funding, the caps
+# - the coins: every coin on one of the universe's lists over the period; their 1m bars and funding, the caps
 # - and daily bars the universe ranks on, read from Qubx storages (URIs as StorageRegistry takes them) once and kept
 # - in ~/.jet/cache (load(..., folder=...) for another place)
 top20 = Top(20, by=MarketCap(stamps=7), every="1d at 00:00:30")
@@ -59,7 +59,8 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
   `age`, `TakerImbalance` (replayed through Qubx); `x.lag(...)`, `Ret(...)`, `x.median(across="universe")`,
   `x.true_within(...)`, `InUniverse()`, `Buckets(...)`, `strategy.entries`; `Bars(timeframe, coin)` with `ret`, `lag` and
   `quantile` on their own grid.
-- Universe: `Top(n, by=MarketCap(stamps=...), every="1d at 00:00:30")` from market caps and a venue's daily bars.
+- Universe: `Top(n, by=MarketCap(stamps=...), every=...)` from market caps and a venue's daily bars, rebuilt each day
+  (`"1d at 00:00:30"`), week (`"1w on SUN at 00:00:30"`) or month (`"1mo at 00:00:30"`, the first day); other spellings raise.
 - Decisions at each bar's close, its last second (Qubx's schedule "1Min -1s"); `Strategy(schedule=...)` defaults to the
   data's timeframe. Runs: `simulate(data, strategy, **settings)` gives a Result, `simulate(data, name=strategy, ...)` a Result
   each by name, on one simulator.

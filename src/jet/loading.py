@@ -114,7 +114,7 @@ class Loader:
                 raise ValueError("a Top universe ranks on market caps and daily bars: give load(..., aux=<storage>)")
             since = self.universe.reads_from(start.value)
             aux = {"caps": self._caps(since), "daily_bars": self._daily_bars(exchange, since)}
-            lists = self.universe.day_lists(aux["caps"], aux["daily_bars"], start.value, stop.value - 1)
+            lists = self.universe.lists_between(aux["caps"], aux["daily_bars"], start.value, stop.value - 1)
             coins |= {s for chosen in lists.values() for s in chosen}
         if not coins:
             raise ValueError("no coins to load: give load(..., universe=Top(...)) or load(..., coins=...)")

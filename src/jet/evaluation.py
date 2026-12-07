@@ -55,7 +55,7 @@ class Evaluation:
         self._columns: dict[str, np.ndarray] = {}
         self._values: dict[int, np.ndarray] = {}
         # - id of a Qubx -> (the Qubx, its values by output name, None for the main one)
-        self._qubx: dict[int, tuple[Qubx, dict[str | None, np.ndarray]]] = {}
+        self._qubx: dict[int, tuple[Qubx, dict[tuple[str | None, int], np.ndarray]]] = {}
         # - id -> (expression, value): the expression is held so its id is not reused
         self._kept: dict[int, tuple[Expr, Any]] = {}
         self._age: np.ndarray | None = None
@@ -140,18 +140,16 @@ class Evaluation:
         self._replay()
         return self._values[id(node)]
 
-    def qubx(self, node: Qubx, name: str | None) -> np.ndarray:
+    def qubx(self, node: Qubx, name: str | None, index: int) -> np.ndarray:
         """
-        A Qubx indicator's output `name` (None: its main one) at each decision, NaN elsewhere; computed with the other
-        outputs of it the strategies ask for.
+        A Qubx indicator's output `name` (None: its main one) at `index` (0: the last value) at each decision, NaN
+        elsewhere; computed with the other outputs of it the strategies ask for.
         """
         held = self._qubx.get(id(node))
-        if held is None or name not in held[1]:
-            asked = {None, name} | {
-                x.name for x in self.indicators if isinstance(x, QubxOutput) and x.indicator is node
-            }
-            self._qubx[id(node)] = (node, self._replay_qubx(node, sorted(asked, key=lambda x: "" if x is None else x)))
-        return self._qubx[id(node)][1][name]
+        if held is None or (name, index) not in held[1]:
+            asked = {(None, 0), (name, index)} | {(x.name, x.index) for x in self.indicators if isinstance(x, QubxOutput) and x.indicator is node}  # fmt: skip
+            self._qubx[id(node)] = (node, self._replay_qubx(node, sorted(asked, key=lambda x: ("" if x[0] is None else x[0], x[1]))))  # fmt: skip
+        return self._qubx[id(node)][1][(name, index)]
 
     def age(self) -> np.ndarray:
         self._replay()
@@ -225,7 +223,7 @@ class Evaluation:
         with ThreadPoolExecutor(max_workers=min(8, data.n_symbols)) as pool:
             return list(pool.map(symbol, range(data.n_symbols)))
 
-    def _replay_qubx(self, node: Qubx, names: list[str | None]) -> dict[str | None, np.ndarray]:
+    def _replay_qubx(self, node: Qubx, names: list[tuple[str | None, int]]) -> dict[tuple[str | None, int], np.ndarray]:
         """
         The outputs `names` of a Qubx indicator per symbol over its spans (jet.qx.SeriesReplay.qubx_span), symbol by
         symbol: Qubx's code holds Python's lock.

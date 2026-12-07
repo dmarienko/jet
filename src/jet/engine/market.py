@@ -48,7 +48,9 @@ class MarketRules(structref.StructRefProxy):
     """
     - `signal` (bars x symbols): +1 long, -1 short at the decision closing that bar, 0 none; `vol` (bars x symbols): the
       volatility the stop and take are measured in at that decision.
-    - `risk`: share of equity lost at the stop; `split`: the target divided by this (Qubx's divide_by_symbols).
+    - `sizing`: 0 FixedRisk (`risk`: share of equity lost at the stop), 1 InverseVolatility (`risk`: the target
+      risk; `volatility`, `price` (bars x symbols): the annualized volatility and the close a decision sizes on).
+    - `divide`: 1 to divide the target by the number of symbols in the universe at the decision.
     - `stop_mult`, `take_mult`: per side (long, short), volatilities from the entry; NaN or 0 for none.
     - `time_after` (ns): the TimeExit blocks; `time_side` (blocks x 2, 1: the block applies to longs, shorts).
     - `exit_when` (blocks x bars x symbols): the Exit blocks' conditions, already read only at their `every`;
@@ -57,14 +59,14 @@ class MarketRules(structref.StructRefProxy):
     """
 
     FIELDS = (
-        "signal", "vol", "risk", "split", "stop_mult", "take_mult", "time_after", "time_side", "exit_when", "exit_block",
-        "exit_side", "universe", "bar_ns",
+        "signal", "vol", "sizing", "risk", "divide", "volatility", "price", "stop_mult", "take_mult", "time_after",
+        "time_side", "exit_when", "exit_block", "exit_side", "universe", "bar_ns",
     )  # fmt: skip
 
-    def __new__(cls, signal, vol, risk, split, stop_mult, take_mult, time_after, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
+    def __new__(cls, signal, vol, sizing, risk, divide, volatility, price, stop_mult, take_mult, time_after, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
-            cls, signal, vol, float(risk), int(split), stop_mult, take_mult, time_after, time_side, exit_when,
-            exit_block, exit_side, universe, int(bar_ns),
+            cls, signal, vol, int(sizing), float(risk), int(divide), volatility, price, stop_mult, take_mult,
+            time_after, time_side, exit_when, exit_block, exit_side, universe, int(bar_ns),
         )  # fmt: skip
 
 
@@ -208,29 +210,50 @@ def decide(ex, v, tr, r, k, t):
     if r.exit_when.shape[0] > 0 or len(r.time_after) > 0:
         exits(ex, v, tr, r, k, t)
     # - read after the exits, as Qubx's sizer reads the capital once the strategy's trades are booked
-    cap_now = max(equity(ex), 0.0)
+    capital = equity(ex)
     n = len(ex.qty)
+    # - Qubx's sizers divide by len(ctx.instruments): the symbols in the universe, those waiting to close included
+    split = 1
+    if r.divide == 1:
+        split = 0
+        for c in range(n):
+            split += ex.member[c]
     for c in range(n):
         tr.act[c] = 0
-        s, a = r.signal[k, c], r.vol[k, c]
-        if ex.member[c] == 0 or s == 0 or not (np.isfinite(a) and a > 0):
+        s = r.signal[k, c]
+        if ex.member[c] == 0 or s == 0:
             continue
         side = 0 if s > 0 else 1
+        m_stop, m_take = r.stop_mult[side], r.take_mult[side]
+        # - the stop and take are measured in the volatility: Qubx's AtrRiskTracker drops a signal without one
+        stops = r.sizing == 0 or m_stop > 0 or m_take > 0
+        # - `vol` is empty when no stop or take reads it
+        a = r.vol[k, c] if stops else np.nan
+        if stops and not (np.isfinite(a) and a > 0):
+            continue
         if tr.blocked_until[c, side] >= t:
             continue
         entry = ex.ask[c] if s > 0 else ex.bid[c]
-        m_stop, m_take = r.stop_mult[side], r.take_mult[side]
-        if side == 0:
-            stop = entry - m_stop * a
-            take = entry + m_take * a if m_take > 0 else np.nan
+        stop = np.nan
+        if r.sizing == 0 or m_stop > 0:
+            stop = entry - m_stop * a if side == 0 else entry + m_stop * a
+        take = np.nan
+        if m_take > 0:
+            take = entry + m_take * a if side == 0 else entry - m_take * a
+        if r.sizing == 0:
+            dist = abs(stop / entry - 1)
+            if not (dist > 0 and np.isfinite(dist)):
+                continue
+            # - qubx.trackers.sizers FixedRiskSizer, in its order of operations
+            size = np.sign(s) * min((max(capital, 0.0) * r.risk) / dist, np.inf) / (entry * 1.0) / split
         else:
-            stop = entry + m_stop * a
-            take = entry - m_take * a if m_take > 0 else np.nan
-        dist = abs(stop / entry - 1)
-        if not (dist > 0 and np.isfinite(dist)):
-            continue
-        # - qubx.trackers.sizers FixedRiskSizer, in its order of operations
-        size = np.sign(s) * min((cap_now * r.risk) / dist, np.inf) / (entry * 1.0) / r.split
+            # - qubx.trackers.sizers InverseVolatilitySizer, in its order of operations: no volatility known, or one
+            # - np.isclose to 0, sizes to 0
+            vol = r.volatility[k, c]
+            if np.isnan(vol) or abs(vol) <= 1e-8:
+                size = 0.0
+            else:
+                size = capital * (r.risk / vol) * s / split / (r.price[k, c] * 1.0)
         size = on_grid(on_grid(size, v.lot_scale[c], False), v.lot_scale[c], False)
         tr.waiting[c, side] = 1
         tr.target[c, side] = size

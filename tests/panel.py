@@ -23,6 +23,8 @@ class Panel:
     - `step`: the standard deviation of a minute's log return; `flat`: the share of bars at one price (the last
       close); `seed`.
     - `capital`; `maker`, `taker`: fee rates (Qubx's "maker=..,taker=.." in percent).
+    - `warmup`: the history a symbol's series starts with in Jet's run (None: Qubx's default); a Qubx strategy sets the
+      same with initializer.set_subscription_warmup.
     """
 
     symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT")
@@ -37,6 +39,7 @@ class Panel:
     capital: float = 10_000.0
     maker: float = 0.0002
     taker: float = 0.0005
+    warmup: str | None = None
 
     @property
     def instruments(self) -> list[Instrument]:
@@ -82,7 +85,7 @@ class Panel:
         )  # fmt: skip
 
     def jet_result(self, strategy: Strategy):
-        settings = SimulationSettings(start=self.run_from, capital=self.capital, instruments=self.symbols)
+        settings = SimulationSettings(start=self.run_from, capital=self.capital, instruments=self.symbols, warmup=self.warmup)  # fmt: skip
         return Simulator(self.market_data(), settings).run(strategy)
 
     def jet(self, strategy: Strategy) -> pd.DataFrame:

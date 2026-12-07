@@ -17,11 +17,12 @@ from jet.engine.limit import LimitRules
 from jet.engine.market import MarketRules
 from jet.execution import Ladder, Limit, Market
 from jet.evaluation import Evaluation
-from jet.expressions import Age, Binary, Const, Expr, PositionValue
+from jet.expressions import Age, Binary, Const, Expr, PositionValue, close
 from jet.indicators import Qubx, QubxIndicator, QubxOutput
 from jet.qx import QubxReplay
 from jet.result import Result
 from jet.risk import BySide, Exit, Stop, Take, TimeExit
+from jet.sizing import FixedRisk, InverseVolatility
 from jet.strategy import Strategy
 from jet.universe import Top
 
@@ -185,9 +186,9 @@ class Simulator:
 
     def _market_rules(self, strategy: Strategy) -> MarketRules:
         """
-        Market with a FixedRisk target. Per side: at most one Stop and one Take, written in BySide as
-        position.open_price -+ a number times one volatility expression; TimeExit and Exit blocks, in BySide or
-        outside it (then for both sides); every block closing all of the position.
+        Market with a FixedRisk or an InverseVolatility target. Per side: at most one Stop and one Take, written in
+        BySide as position.open_price -+ a number times one volatility expression (FixedRisk needs the Stop); TimeExit
+        and Exit blocks, in BySide or outside it (then for both sides); every block closing all of the position.
         """
         data, target = self.data, strategy.target
         mults = {"stop": np.zeros(2), "take": np.zeros(2)}
@@ -211,14 +212,26 @@ class Simulator:
                 vols.add(vol)
             else:
                 raise NotImplementedError(f"Market reads Stop, Take, TimeExit and Exit so far, not {block.label()}")
-        if len(vols) != 1:
+        sizer = target.sizer
+        if isinstance(sizer, FixedRisk) and len(vols) != 1:
             raise NotImplementedError("FixedRisk sizes by the stop's distance: Market reads a Stop (and a Take) measured in one volatility expression")  # fmt: skip
-        vol = vols.pop()
+        if len(vols) > 1:
+            raise NotImplementedError("the stops and takes of Market must be measured in one volatility expression")
+        vol = next(iter(vols), None)
+        inverse = isinstance(sizer, InverseVolatility)
+        none = np.zeros((0, 0))
         return MarketRules(
             signal=self._cached("signal", (target.side,), lambda: self._full(target.side, np.float64).T.copy()),
-            vol=self._cached("vol", (vol,), lambda: self._full(vol, np.float64).T.copy()),
-            risk=target.sizer.risk,
-            split=data.n_symbols if target.sizer.per_symbol else 1,
+            vol=none if vol is None else self._cached("vol", (vol,), lambda: self._full(vol, np.float64).T.copy()),
+            sizing=1 if inverse else 0,
+            risk=sizer.target_risk if inverse else sizer.risk,
+            divide=sizer.per_universe if inverse else sizer.per_symbol,
+            volatility=self._cached(
+                "volatility", (sizer,), lambda: self._full(sizer.volatility(data.timeframe), np.float64).T.copy()
+            )
+            if inverse
+            else none,  # fmt: skip
+            price=self._cached("close", (close,), lambda: self._full(close, np.float64).T.copy()) if inverse else none,
             stop_mult=mults["stop"],
             take_mult=mults["take"],
             time_after=np.array([after for after, _ in times], dtype=np.int64),

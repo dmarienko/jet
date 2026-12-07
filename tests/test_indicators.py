@@ -76,7 +76,7 @@ class TestQubxOnWholeBars:
     @pytest.mark.parametrize("name", list(cases))
     def test_equal_to_qubx_fed_update_by_update(self, name: str) -> None:
         q, outputs = self.cases[name]
-        names = [None, *outputs]
+        names = [(None, 0), (None, 1), *((n, 0) for n in outputs)]
         off = tuple(int(o) for o in QubxReplay("", 5).update_offsets(self.M))
         fast = SeriesReplay("1Min", self.M, off, self.M - 1_000_000_000)
         slow = PerUpdate(fast)
@@ -84,8 +84,8 @@ class TestQubxOnWholeBars:
 
         def make(series):
             ind = q.make(series)
-            read = [ind if n is None else getattr(ind, n) for n in names]
-            return lambda: [x[0] if len(x) else np.nan for x in read]
+            read = [(ind if n is None else getattr(ind, n), k) for n, k in names]
+            return lambda: [x[k] if len(x) > k else np.nan for x, k in read]
 
         # - (joined, history_from, left): a join inside a minute, and a later span after a rejoin
         for joined, history_from, left in ((40 * self.M + 30_000_000_000, 0, 1500 * self.M), (1600 * self.M, 1580 * self.M, 3000 * self.M)):  # fmt: skip

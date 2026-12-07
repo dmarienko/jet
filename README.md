@@ -77,8 +77,9 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
   with the range it covers, a later load reading from storage only what is not there. Symbols missing are read in
   batches, a year per query. A strategy reading what the data
   lacks raises an error naming the argument.
-- Execution: `Ladder` (with `entry` and `size`), `Market` (with a target sized by `FixedRisk`), `Limit` (with a
-  `Stagger` target). Limits: `MaxPositions`. Costs: `Fees`, `Funding`.
+- Execution: `Ladder` (with `entry` and `size`), `Market` (with a target sized by `FixedRisk` or `InverseVolatility`,
+  Qubx's FixedRiskSizer and InverseVolatilitySizer; per symbol: divided by the universe's size at the decision), `Limit`
+  (with a `Stagger` target). Limits: `MaxPositions`. Costs: `Fees`, `Funding`.
 - Risk: `Take`, `Stop`, `TimeExit`, `Exit`, in `BySide(long=..., short=...)` or outside it (both sides).
   - `Ladder`: `Take` (a price per number of adds), `TimeExit` (with `part=`), `Exit`.
   - `Market`: per side one `Stop` and one `Take` in `BySide` (`position.open_price` -+ a number times one

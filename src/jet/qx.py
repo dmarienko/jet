@@ -143,10 +143,10 @@ class SeriesReplay:
                 raise NotImplementedError(f"{fn}: ema, highest and taker_imbalance are written so far")
         return dict(time=series_t[at] + self.decide_at, close=series["close"][at], oldest=np.full(len(at), series_t[0], dtype=np.int64), values=out)  # fmt: skip
 
-    def qubx_span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, made: list[tuple[Any, list[str | None]]]) -> dict[str, np.ndarray]:  # fmt: skip
+    def qubx_span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, made: list[tuple[Any, list[tuple[str | None, int]]]]) -> dict[str, np.ndarray]:  # fmt: skip
         """
-        As `span`, for indicators of Qubx's own code: per decision its time and, for each (indicator, names) of `made`,
-        the value of each output named (None: its main one) after the bars up to the decision. The indicator is made
+        As `span`, for indicators of Qubx's own code: per decision its time and, for each (indicator, outputs) of `made`,
+        each output (name, None for the main one; index as Qubx indexes it, 0 the last) after the bars up to it. The indicator is made
         (`indicator.make(series)`) on the bars held at the symbol's first decision; each bar after is added whole, or,
         when an indicator of `made` keeps what a bar's first updates showed (`indicator.per_update`), as the four
         updates of a Qubx run (a flat bar added at a decision as its one update). `values`: open, high, low, close,
@@ -161,7 +161,7 @@ class SeriesReplay:
         held = n_hist + 1
         ohlc = OHLCV("jet", self.timeframe)
         ohlc.append_data(series_t[:held], o[:held], h[:held], lo[:held], c[:held], vol[:held], bought[:held], none, none, none)  # fmt: skip
-        outputs = [self._output(ind, ind.make(ohlc), name) for ind, names in made for name in names]
+        outputs = [(self._output(ind, ind.make(ohlc), name), k) for ind, names in made for name, k in names]
         out = np.full((len(series_t) - n_hist, n_out), np.nan)
         update = ohlc.update_by_bar
         per_update = any(ind.per_update for ind, _ in made)
@@ -182,9 +182,9 @@ class SeriesReplay:
                 else:
                     update(t, oi, hi, li, ci, float(vol[i]), float(bought[i]), 0.0, 0.0, 0)
             row = out[i - n_hist]
-            for j, x in enumerate(outputs):
-                if len(x):
-                    row[j] = x[0]
+            for j, (x, k) in enumerate(outputs):
+                if len(x) > k:
+                    row[j] = x[k]
         return dict(time=series_t[n_hist:] + self.decide_at, values=out)
 
     @staticmethod

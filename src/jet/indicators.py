@@ -84,7 +84,9 @@ class Qubx(Expr):
     bars held then; the bars after are added whole, and its value at a decision is its last value then.
 
     Its main value is the expression itself; another output is read by name, e.g. `Qubx(ta.super_trend, ohlc, 22,
-    3.0).utl`, `Qubx(ta.bollinger_bands, close, 20).upper`, `Qubx(ta.pivots, ohlc, 5, 5).tops`. A source or an
+    3.0).utl`, `Qubx(ta.bollinger_bands, close, 20).upper`, `Qubx(ta.pivots, ohlc, 5, 5).tops`; an earlier value as Qubx
+    indexes it, `[1]` the one before the last: `Qubx(ta.atr, ohlc, 40)[1]`, `Qubx(ta.super_trend, ohlc, 22, 3.0).utl[1]`.
+    A source or an
     argument that is itself a Qubx indicator is made on the same series: `Qubx(ta.ema, Qubx(ta.rsi, close, 14), 9)`,
     `Qubx(ta.cusum_filter, close, Qubx(ta.std, close, 20))`.
 
@@ -111,12 +113,23 @@ class Qubx(Expr):
         object.__setattr__(self, "outputs", {})
 
     def __getattr__(self, name: str) -> "QubxOutput":
-        # - only names not found otherwise come here: an output of the indicator, one expression per name
+        # - only names not found otherwise come here: an output of the indicator, one expression per name and index
         if name.startswith("_"):
             raise AttributeError(name)
-        if name not in self.outputs:
-            self.outputs[name] = QubxOutput(self, name)
-        return self.outputs[name]
+        return self.output(name, 0)
+
+    def __getitem__(self, index: int) -> "QubxOutput":
+        return self.output(None, index)
+
+    def output(self, name: str | None, index: int) -> "QubxOutput":
+        """
+        The output `name` (None: the main one) at `index` as Qubx indexes it (0: the last value).
+        """
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise TypeError(f"{self!r}[{index!r}]: an index is a whole number of bars back, 0 the last")
+        if (name, index) not in self.outputs:
+            self.outputs[(name, index)] = QubxOutput(self, name, index)
+        return self.outputs[(name, index)]
 
     # - indicators that keep what a bar's first updates showed (swings: a high before the low that turns the trend;
     # - pivots: its value at a bar's start), fed the four updates of each bar as a Qubx run feeds them
@@ -138,18 +151,26 @@ class Qubx(Expr):
 
     @staticmethod
     def _on(x: Any, series: Any, made: dict) -> Any:
-        if isinstance(x, Ohlc):
-            return series
-        if isinstance(x, Column):
-            return getattr(series, x.name)
-        if isinstance(x, Qubx):
-            return x.make(series, made)
-        if isinstance(x, QubxOutput):
-            return getattr(x.indicator.make(series, made), x.name)
-        return x
+        # - an argument as the Qubx function takes it: the series or one of its columns, another indicator on it, or
+        # - the value as given
+        match x:
+            case Ohlc():
+                return series
+            case Column(name=name):
+                return getattr(series, name)
+            case Qubx():
+                return x.make(series, made)
+            case QubxOutput(indicator=indicator, name=None, index=0):
+                return indicator.make(series, made)
+            case QubxOutput(indicator=indicator, name=name, index=0):
+                return getattr(indicator.make(series, made), name)
+            case QubxOutput():
+                raise TypeError(f"{x!r}: an indicator reads another one's series, not one of its earlier values")
+            case _:
+                return x
 
     def evaluate(self, data: Any) -> Any:
-        return data.qubx(self, None)
+        return data.qubx(self, None, 0)
 
     def children(self) -> tuple[Expr, ...]:
         return (self.source, *(x for x in (*self.args, *(v for _, v in self.kwargs)) if isinstance(x, Expr)))
@@ -167,17 +188,25 @@ class Qubx(Expr):
 @dataclass(frozen=True, eq=False)
 class QubxOutput(Expr):
     """
-    An output of a Qubx indicator other than its main one, by name (`Qubx(...).utl`): its last value at each decision.
+    An output of a Qubx indicator by `name` (None: the main one; `Qubx(...).utl`) at `index` as Qubx indexes it (0: the
+    last value; `Qubx(...)[1]`), read at each decision.
     """
 
     indicator: Qubx
-    name: str
+    name: str | None
+    index: int = 0
+
+    def __getitem__(self, index: int) -> "QubxOutput":
+        if self.index != 0:
+            raise TypeError(f"{self!r} is already indexed")
+        return self.indicator.output(self.name, index)
 
     def evaluate(self, data: Any) -> Any:
-        return data.qubx(self.indicator, self.name)
+        return data.qubx(self.indicator, self.name, self.index)
 
     def children(self) -> tuple[Expr, ...]:
         return (self.indicator,)
 
     def __repr__(self) -> str:
-        return f"{self.indicator!r}.{self.name}"
+        name = "" if self.name is None else f".{self.name}"
+        return f"{self.indicator!r}{name}{'' if self.index == 0 else f'[{self.index}]'}"

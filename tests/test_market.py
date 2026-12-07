@@ -9,12 +9,13 @@ import pandas as pd
 import pytest
 from panel import Panel
 from qubx.core.basics import DataType, Instrument
-from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
+from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer, PositionsTracker
 from qubx.trackers.composite import CompositeTrackerPerSide
 from qubx.trackers.riskctrl import AtrRiskTracker
-from qubx.trackers.sizers import FixedRiskSizer
+from qubx.trackers.sizers import FixedRiskSizer, InverseVolatilitySizer
 
-from jet import Array, BySide, Exit, Fees, FixedRisk, Market, Stop, Strategy, Take, TimeExit, close, position
+from jet import Array, BySide, Exit, Fees, FixedRisk, InverseVolatility, Market, Stop, Strategy, Take, TimeExit, close
+from jet import position
 
 
 class FixedVolatility(AtrRiskTracker):
@@ -230,3 +231,65 @@ class TestMarketRefuses:
     def test_named_in_the_error(self, risk, says: str) -> None:
         with pytest.raises(NotImplementedError, match=says):
             self.run(risk)
+
+
+class PlannedInverseVolatility(PlannedSignals):
+    """
+    PlannedSignals sized by Qubx's InverseVolatilitySizer on the 1m bars (atr over `period`, divided by the universe's
+    size), with a `warmup` of history; with the stops and takes per side, or none (`stops` empty).
+    """
+
+    target_risk: float = 0.2
+    period: int = 30
+    warmup: str = "90Min"
+
+    def on_init(self, initializer: IStrategyInitializer) -> None:
+        super().on_init(initializer)
+        initializer.set_subscription_warmup({DataType.OHLC["1Min"]: self.warmup})
+
+    def tracker(self, ctx: IStrategyContext):
+        sizer = InverseVolatilitySizer(self.target_risk, atr_timeframe="1Min", atr_period=self.period, divide_by_universe_size=True)  # fmt: skip
+        if not self.stops:
+            return PositionsTracker(sizer)
+        side = lambda x, purpose: FixedVolatility(  # noqa: E731
+            self.volatility, take_target=self.takes[x], stop_risk=self.stops[x], sizer=sizer, purpose=purpose
+        )
+        return CompositeTrackerPerSide(long_trackers=[side(0, "-LONG")], short_trackers=[side(1, "-SHORT")])
+
+
+class TestMarketInverseVolatility:
+    """
+    Market with an InverseVolatility target against Qubx's InverseVolatilitySizer, with BySide stops and takes and with
+    no risk blocks. The warmup holds two periods of bars, so Qubx's sizer does not read more history from storage.
+    """
+
+    panel = Panel(warmup="90min")
+    plan = TestMarket.plan
+
+    def decisions(self) -> dict[tuple[int, str], int]:
+        return TestMarket.decisions(self)
+
+    def jet_strategy(self, stops: bool) -> Strategy:
+        p = self.panel
+        grid = p.grid.values.astype(np.int64)
+        signal = np.zeros((len(p.symbols), len(grid)))
+        for (t, s), x in self.decisions().items():
+            signal[p.symbols.index(s), np.searchsorted(grid, t) - 1] = x
+        vol = Array(np.array([[TestMarket.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
+        risk = BySide(
+            long=Stop(price=position.open_price - 3.0 * vol) + Take(price=position.open_price + 5.0 * vol),
+            short=Stop(price=position.open_price + 2.0 * vol) + Take(price=position.open_price - 4.0 * vol),
+        )  # fmt: skip
+        return Strategy(
+            target=Array(signal, "signal") * InverseVolatility(0.2, period=30, per_universe=True),
+            execution=Market(),
+            risk=risk if stops else None,
+            costs=Fees(maker=p.maker, taker=p.taker),
+        )
+
+    @pytest.mark.parametrize("stops", [True, False])
+    def test_fills_equal_to_qubx(self, stops: bool) -> None:
+        qubx = self.panel.qubx(PlannedInverseVolatility(plan=self.decisions(), volatility=TestMarket.volatility, stops=(3.0, 2.0) if stops else ()))  # fmt: skip
+        jet = self.panel.jet(self.jet_strategy(stops))
+        assert len(qubx) > 10
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)

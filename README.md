@@ -105,13 +105,13 @@ uv sync
 ```
 
 Extras: `viz` (Qubx's charts and tearsheets, and its `%qubxd` notebook setup) and `iceberg` (Qubx's iceberg storage).
-`uv sync` installs both with the dev group, which notebooks need; a Jupyter kernel for this environment:
+`uv sync` installs both with the dev group, which the notebooks in `demo/` need; a Jupyter kernel for this environment:
 `uv run python -m ipykernel install --user --name jet --display-name Jet`.
 
 ## Layout
 
 - `src/jet/`: the package; `src/jet/engine/` the engine; `src/jet/indicators/` the indicators, with the numba plugins
-  in `src/jet/indicators/plugins/`. `tests/`.
+  in `src/jet/indicators/plugins/`. `tests/`. `demo/`: example notebooks.
 
 ## Tests
 

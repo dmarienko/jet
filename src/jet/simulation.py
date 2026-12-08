@@ -22,7 +22,7 @@ from jet.strategy import Strategy
 from jet.universe import Top
 
 
-@dataclass(frozen=True)
+@dataclass
 class SimulationSettings:
     """
     Settings of a simulation run.
@@ -45,8 +45,8 @@ class SimulationSettings:
     indent: Length = "5s"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "warmup", Length.of(self.warmup))
-        object.__setattr__(self, "indent", Length.of(self.indent))
+        self.warmup = Length.of(self.warmup)
+        self.indent = Length.of(self.indent)
 
 
 class Simulator:
@@ -96,6 +96,10 @@ class Simulator:
             raise TypeError("give the strategies either all by position or all by name")
         settings = SimulationSettings(**{k: v for k, v in named.items() if k not in by_name})
         sim = cls(data, settings)
+        # - each strategy's indicators are registered before the first run, so the values they share are computed in
+        # - one pass
+        for strategy in by_name.values() if by_name else strategies:
+            sim.evaluation(strategy)
         if by_name:
             return {name: sim.run(s) for name, s in by_name.items()}
         runs = [sim.run(s) for s in strategies]
@@ -110,9 +114,7 @@ class Simulator:
             raise NotImplementedError(
                 f"schedule {strategy.schedule!r} differs from the data's bars; only equal is built"
             )
-        offsets = np.array(Bars.update_offsets(data.bar_ns, s.indent.ns // self.SECOND), dtype=np.int64)
-        first = 0 if s.start is None else data.position_of(self._time(s.start))
-        self._ev = self._evaluation(strategy, offsets, first)
+        self._ev = self.evaluation(strategy)
         tactic = strategy.execution
         if tactic is None:
             raise ValueError("the strategy has no `execution`: Ladder, Market or Limit")
@@ -127,7 +129,10 @@ class Simulator:
         funding = self._funding() if costs.funding else FundingRecords(none, none, none, np.zeros(0))
         return RunInputs(
             bars=Bars(
-                data.grid, *(self._rows(k, getattr(data, k)) for k in ("open", "high", "low", "close")), offsets, first
+                data.grid,
+                *(self._rows(k, getattr(data, k)) for k in ("open", "high", "low", "close")),
+                self._ev.offsets,
+                self._ev.first,
             ),  # fmt: skip
             venue=Venue.of(
                 data.tick_size, data.lot_size, data.min_size, data.min_notional, costs.fees.maker, costs.fees.taker
@@ -137,7 +142,7 @@ class Simulator:
             rules=rules,
             capital=s.capital,
             start_symbols=np.array([data.symbols.index(c) for c in s.instruments], dtype=np.int64),
-            universe_slot=int((offsets <= self._universe_at(strategy)).sum()),
+            universe_slot=int((self._ev.offsets <= self._universe_at(strategy)).sum()),
             universe_changes=np.concatenate([[True], (rules.universe[1:] != rules.universe[:-1]).any(axis=1)]),
             warmup=self._warmup_ns(),
             decide_at=self.decide_at(),
@@ -227,12 +232,14 @@ class Simulator:
         """
         return self.cached(name, (a,), lambda: np.ascontiguousarray(a.T))
 
-    def _evaluation(self, strategy: Strategy, offsets: np.ndarray, first: int) -> Evaluation:
+    def evaluation(self, strategy: Strategy) -> Evaluation:
         """
         What the strategy's expressions are evaluated on. One Evaluation is made per universe and decision time and
         kept. A strategy on an Evaluation already made adds its indicators to it.
         """
-        s = self.settings
+        s, data = self.settings, self.data
+        offsets = np.array(Bars.update_offsets(data.bar_ns, s.indent.ns // self.SECOND), dtype=np.int64)
+        first = 0 if s.start is None else data.position_of(self._time(s.start))
         indicators = tuple({id(n): n for e in strategy.expressions() for n in e.nodes() if isinstance(n, (Qubx, QubxOutput, TakerImbalance))}.values())  # fmt: skip
         if strategy.universe is not None and any(
             isinstance(n, (Qubx, TakerImbalance, Age)) for n in strategy.universe.nodes()

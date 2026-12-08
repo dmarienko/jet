@@ -64,7 +64,7 @@ class CurveStats:
         return out
 
 
-@dataclass(frozen=True)
+@dataclass
 class QubxSession:
     """
     Converts a Jet run into a Qubx TradingSessionResult, so Qubx's metrics and reports can read the run.

@@ -54,7 +54,7 @@ _DEFAULT_BLACKLIST = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass
 class MarketCap:
     """
     Market capitalization used by Top to rank assets.
@@ -130,7 +130,7 @@ class MarketCap:
         return out
 
 
-@dataclass(frozen=True)
+@dataclass
 class RebuildTimes:
     """
     When Top rebuilds its list, parsed from Top's `every`.
@@ -220,7 +220,7 @@ class RebuildTimes:
         return out
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Top(Expr):
     """
     Universe of the `n` largest assets by market capitalization, traded as perpetuals.
@@ -260,7 +260,7 @@ class Top(Expr):
     def __post_init__(self) -> None:
         self.rebuilds
         for name in ("history", "stale", "min_age"):
-            object.__setattr__(self, name, Length.of(getattr(self, name)))
+            setattr(self, name, Length.of(getattr(self, name)))
 
     @cached_property
     def rebuilds(self) -> RebuildTimes:

@@ -11,7 +11,7 @@ import pandas as pd
 from jet.lengths import Length
 
 
-@dataclass(frozen=True)
+@dataclass
 class Funding:
     """
     Funding payments, sorted by time and then by symbol.

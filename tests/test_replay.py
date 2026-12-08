@@ -10,8 +10,10 @@ import numpy as np
 from qubx.core.series import OHLCV
 from qubx.ta import indicators as ta
 
+from jet import close, high, low, ohlc
+from jet import ta as ta_
 from jet.engine.exchange import Bars
-from jet.indicators import SeriesReplay
+from jet.indicators import SeriesReplay, TakerImbalance
 
 
 class PerUpdate:
@@ -30,8 +32,8 @@ class PerUpdate:
 
     def span(self, times, values, joined, history_from, left, indicators):
         def make(ohlc):
-            made = [None if fn == "taker_imbalance" else getattr(ta, fn)(getattr(ohlc, src), n) for fn, src, n in indicators]  # fmt: skip
-            return lambda: [self.imbalance(ohlc, n) if m is None else m[0] for m, (_, _, n) in zip(made, indicators)]
+            made = [None if name == "taker_imbalance" else getattr(ta, name)(ohlc if src == "ohlc" else getattr(ohlc, src), **dict(arguments)) for name, src, arguments, _ in indicators]  # fmt: skip
+            return lambda: [self.imbalance(ohlc, dict(arguments)["period"]) if m is None else m[back] if len(m) > back else np.nan for m, (_, _, arguments, back) in zip(made, indicators)]  # fmt: skip
 
         return self.run(times, values, joined, history_from, left, make)
 
@@ -82,8 +84,20 @@ class PerUpdate:
 
 class TestSeriesReplay:
     M = 60_000_000_000  # - one minute in ns
-    # - indicators to compute: Qubx function name, column and period in bars
-    indicators = (("ema", "close", 10), ("highest", "high", 7), ("taker_imbalance", "volume", 5))
+    # - indicators to compute, as their `numba` gives them. Smoothed by ema: a Qubx sma keeps a running sum, which four
+    # - updates of a bar leave within 2e-9 of one update.
+    indicators = tuple(
+        x.numba
+        for x in (
+            ta_.ema(close, 10),
+            ta_.highest(high, 7),
+            ta_.lowest(low, 7),
+            TakerImbalance(5),
+            ta_.rsi(close, 6),
+            ta_.rsi(close, 6)[1],
+            ta_.atr(ohlc, 8, "ema", percentage=True),
+        )
+    )
 
     def symbol(self) -> tuple[np.ndarray, np.ndarray]:
         rng = np.random.default_rng(4)

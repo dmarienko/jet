@@ -15,7 +15,7 @@ from jet.risk import BySide, Exit, Risk, RiskBlock, Stop, Take
 from jet.targets import SizedTarget, Stagger
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Strategy:
     """
     A strategy's slots.
@@ -37,13 +37,13 @@ class Strategy:
     costs: Any = None  # - fees and funding: Fees, Funding or both added
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "schedule", Length.of(self.schedule))
+        self.schedule = Length.of(self.schedule)
         for name in ("universe", "entry", "size", "target"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, (SizedTarget, Stagger)):
-                object.__setattr__(self, name, Expr.wrap(value))
-        object.__setattr__(self, "risk", Risk.of(self.risk))
-        object.__setattr__(self, "costs", Costs.of(self.costs))
+                setattr(self, name, Expr.wrap(value))
+        self.risk = Risk.of(self.risk)
+        self.costs = Costs.of(self.costs)
         self._check_position_values()
         self._check_slots()
 

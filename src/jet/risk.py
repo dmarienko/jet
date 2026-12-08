@@ -33,7 +33,7 @@ class RiskBlock:
             raise ValueError(f"{self.label()}: part must be in (0, 1], got {self.part}")
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Take(RiskBlock):
     """
     A resting order at `price`, filled as maker when the bar's high reaches the price (a long's take-profit).
@@ -55,9 +55,9 @@ class Take(RiskBlock):
         if isinstance(self.price, (list, tuple)):
             if not self.price:
                 raise ValueError("Take(price=[]): give at least one price")
-            object.__setattr__(self, "price", tuple(Expr.wrap(p) for p in self.price))
+            self.price = tuple(Expr.wrap(p) for p in self.price)
         else:
-            object.__setattr__(self, "price", Expr.wrap(self.price))
+            self.price = Expr.wrap(self.price)
         self.check_part()
 
     def prices(self) -> tuple[Expr, ...]:
@@ -67,7 +67,7 @@ class Take(RiskBlock):
         return self.price if isinstance(self.price, tuple) else (self.price,)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Stop(RiskBlock):
     """
     A stop order, filled at its own price once the quote reaches the price.
@@ -81,11 +81,11 @@ class Stop(RiskBlock):
     part: float = 1.0  # - fraction of the position to close (1.0 for the whole position)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "price", Expr.wrap(self.price))
+        self.price = Expr.wrap(self.price)
         self.check_part()
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class BySide(RiskBlock):
     """
     Risk blocks for each side of the position.
@@ -100,14 +100,14 @@ class BySide(RiskBlock):
     part: float = 1.0  # - not used: each block inside has its own part
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "long", Risk.of(self.long))
-        object.__setattr__(self, "short", Risk.of(self.short))
+        self.long = Risk.of(self.long)
+        self.short = Risk.of(self.short)
 
     def label(self) -> str:
         return "BySide"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class TimeExit(RiskBlock):
     """
     Sells at the close (taker) once the position reaches an age.
@@ -121,14 +121,14 @@ class TimeExit(RiskBlock):
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "after", Length.of(self.after))
+        self.after = Length.of(self.after)
         self.check_part()
 
     def label(self) -> str:
         return f"TimeExit({self.after}{'' if self.part == 1.0 else f', part={self.part:g}'})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Exit(RiskBlock):
     """
     Sells at the close (taker) on a bar where a condition is true.
@@ -143,13 +143,13 @@ class Exit(RiskBlock):
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "when", Expr.wrap(self.when))
-        object.__setattr__(self, "every", Length.of(self.every))
-        object.__setattr__(self, "block_entry", Length.of(self.block_entry))
+        self.when = Expr.wrap(self.when)
+        self.every = Length.of(self.every)
+        self.block_entry = Length.of(self.block_entry)
         self.check_part()
 
 
-@dataclass(frozen=True)
+@dataclass
 class Risk:
     """
     The risk blocks of a strategy.

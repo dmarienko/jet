@@ -23,7 +23,7 @@ from jet.lengths import Length
 from jet.universe import Top
 
 
-@dataclass(frozen=True)
+@dataclass
 class Kept:
     """
     Table kept on disk with the time range it covers.
@@ -59,7 +59,7 @@ class Kept:
         pq.write_table(table.replace_schema_metadata(meta), self.path)
 
 
-@dataclass(frozen=True)
+@dataclass
 class Loader:
     """
     Reads market data for a period into MarketData.
@@ -96,8 +96,8 @@ class Loader:
     OHLC = ("open", "high", "low", "close")  # - price columns read for every bar
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "timeframe", Length.of(self.timeframe))
-        object.__setattr__(self, "series_history", Length.of(self.series_history))
+        self.timeframe = Length.of(self.timeframe)
+        self.series_history = Length.of(self.series_history)
 
     @classmethod
     def load(cls, **settings: Any) -> MarketData:
@@ -115,6 +115,10 @@ class Loader:
 
         exchange = self._exchange()
         start, stop = pd.Timestamp(self.start), pd.Timestamp(self.stop)
+        where = "nowhere" if self.folder is None else Path(self.folder).expanduser()
+        self._say(
+            f"<c>{exchange}</c> <c>{self.timeframe}</c> bars, {self._range(start, stop)}, from <c>{self._name(self.storage)}</c>, cache <m>{where}</m>"
+        )
         aux, symbols = {}, set(self.symbols)
         if self.universe is not None:
             if self.aux is None:
@@ -123,6 +127,8 @@ class Loader:
             aux = {"caps": self._caps(since), "daily_bars": self._daily_bars(exchange, since)}
             lists = self.universe.lists_between(aux["caps"], aux["daily_bars"], start.value, stop.value - 1)
             symbols |= {s for chosen in lists.values() for s in chosen}
+            times = list(lists)
+            self._say(f"universe: <g>{len(lists)}</g> lists rebuilt from {times[0]} to {times[-1]}, <g>{len(symbols)}</g> symbols on them")  # fmt: skip
         if not symbols:
             raise ValueError("no symbols to load: give load(..., universe=Top(...)) or load(..., symbols=...)")
         symbols = sorted(symbols)
@@ -178,10 +184,11 @@ class Loader:
         plans = {c: self._plan(self._path(place, dtype, c), since, stop, columns) for c in symbols}
         by_spans: dict[tuple, list[int]] = {}
         for j, c in enumerate(symbols):
-            reuse, spans, _ = plans[c]
-            if spans:
-                by_spans.setdefault(tuple(spans), []).append(j)
-            else:
+            if plans[c][1]:
+                by_spans.setdefault(tuple(plans[c][1]), []).append(j)
+        self._say_plan(dtype, symbols, plans, by_spans, since, stop)
+        for j, c in enumerate(symbols):
+            if not plans[c][1]:
                 yield j, self._slice(Kept(self._path(place, dtype, c)).read()[list(columns)], since, stop)
         reader = self._storage(self.storage)[exchange, self.market] if by_spans else None
         for spans, todo in by_spans.items():
@@ -196,6 +203,8 @@ class Loader:
                     frame = self._columns(frame, columns, exchange, symbol, dtype)
                     self._keep(path, frame, lo, hi)
                     yield j, self._slice(frame[list(columns)], since, stop)
+            if self.folder is not None:
+                self._say(f"<c>{dtype}</c>: <g>{len(todo)}</g> tables written to the cache <m>{Path(self.folder).expanduser() / place / dtype}</m>")  # fmt: skip
 
     def _read_many(self, reader: Any, group: list[str], dtype: str, spans: list[tuple], columns: tuple[str, ...]) -> dict[str, list[pd.DataFrame]]:  # fmt: skip
         """
@@ -210,7 +219,7 @@ class Loader:
             if len(part):
                 when = part.index.get_level_values(0)
                 part = part[(when >= a) & (when < b)]
-            print(f"{dtype} {a.date()} to {b.date()}: {len(group)} symbols, {len(part):,} rows read in {time.perf_counter() - t0:.0f} s", flush=True)  # fmt: skip
+            self._say(f"  read <c>{dtype}</c>, {self._range(a, b)}: {len(group)} symbols, <g>{len(part):,}</g> rows in {time.perf_counter() - t0:.0f} s")  # fmt: skip
             return i, part
 
         pieces: dict[str, list[list[pd.DataFrame]]] = {c: [[] for _ in spans] for c in group}
@@ -242,6 +251,54 @@ class Loader:
             return False, [(lo, hi)], (lo, hi)
         spans = ([(since, have[0])] if since < have[0] else []) + ([(have[1], stop)] if stop > have[1] else [])
         return True, spans, (lo, hi)
+
+    @staticmethod
+    def _say(text: str) -> None:
+        # - Qubx's logger, which reads <g>...</g> as colour tags: the values put in the messages hold no "<"
+        from qubx import logger
+
+        logger.info("[<y>load</y>] :: " + text)
+
+    @staticmethod
+    def _name(storage: Any) -> str:
+        # - a storage as the messages name it: its URI, or its class
+        return storage if isinstance(storage, str) else type(storage).__name__
+
+    @staticmethod
+    def _range(since: pd.Timestamp, stop: pd.Timestamp) -> str:
+        when = lambda t: str(t.date()) if t == t.normalize() else str(t)  # noqa: E731
+        return f"{when(since)} to {when(stop)}"
+
+    def _say_table(self, what: str, since: pd.Timestamp, stop: pd.Timestamp, reuse: bool, spans: list, storage: Any) -> None:  # fmt: skip
+        """
+        Prints where one table comes from: the cache, the storage, or both.
+        """
+        missing = " and ".join(self._range(a, b) for a, b in spans)
+        if not spans:
+            self._say(f"{what}, {self._range(since, stop)}: <g>all from the cache</g>")
+        elif reuse:
+            self._say(f"{what}, {self._range(since, stop)}: <g>from the cache</g>, and <r>{missing}</r> to read from <c>{storage}</c>")  # fmt: skip
+        else:
+            self._say(f"{what}, {self._range(since, stop)}: <r>{missing}</r> to read from <c>{storage}</c>")
+
+    def _say_plan(self, dtype: str, symbols: list[str], plans: dict, by_spans: dict, since: pd.Timestamp, stop: pd.Timestamp) -> None:  # fmt: skip
+        """
+        Prints what a read of `dtype` takes from the cache and what it reads from storage.
+
+          1. One line with the counts: symbols all from the cache, symbols with something to read.
+          2. Then one line per group of symbols missing the same spans: the spans, the symbols, and whether the rest
+             of each comes from the cache.
+        """
+        cached = sum(1 for c in symbols if not plans[c][1])
+        self._say(f"<c>{dtype}</c> for {len(symbols)} symbols, {self._range(since, stop)}: <g>{cached}</g> all from the cache, <r>{len(symbols) - cached}</r> to read from <c>{self._name(self.storage)}</c>")  # fmt: skip
+        for spans, todo in by_spans.items():
+            names = [symbols[j] for j in todo]
+            partly = sum(1 for c in names if plans[c][0])
+            shown = ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+            rest = f", {partly} of them with the rest from the cache" if partly else ""
+            self._say(
+                f"  <r>{' and '.join(self._range(a, b) for a, b in spans)}</r>: {len(names)} symbols{rest} (<g>{shown}</g>)"
+            )
 
     @staticmethod
     def _join(read: list[pd.DataFrame], old: pd.DataFrame | None, spans: tuple) -> pd.DataFrame:
@@ -288,6 +345,7 @@ class Loader:
         stop = pd.Timestamp(self.stop)
         path = self._path(".".join(self.caps_source), "market_cap", "caps")
         reuse, spans, (lo, hi) = self._plan(path, since, stop)
+        self._say_table(f"market caps ({'.'.join(self.caps_source)})", since, stop, reuse, spans, self._name(self.aux))
         old = Kept(path).read() if reuse else None
         if spans:
             reader = self._storage(self.aux)[self.caps_source]
@@ -311,6 +369,7 @@ class Loader:
         quote = self.universe.quote
         path = self._path(f"{exchange}.{self.market}", "ohlc(1d)", f"daily_bars.{quote}")
         reuse, spans, (lo, hi) = self._plan(path, since, stop)
+        self._say_table(f"daily bars of the {quote} perpetuals", since, stop, reuse, spans, self._name(self.aux))
         old = Kept(path).read() if reuse else None
         if spans:
             symbols = sorted({i.symbol for i in lookup.find_instruments(exchange, quote=quote, market_type=MarketType(self.market))})  # fmt: skip
@@ -339,7 +398,9 @@ class Loader:
     def _read(reader: Any, symbols: Any, dtype: str, since: pd.Timestamp, stop: pd.Timestamp, symbol_in_index: bool = False) -> pd.DataFrame:  # fmt: skip
         parts = []
         for a, b in Loader._years(since, stop):
+            t0 = time.perf_counter()
             part = reader.read(symbols, dtype, str(a), str(b)).to_pd(symbol_in_index)
+            Loader._say(f"  read <c>{dtype}</c>, {Loader._range(a, b)}: <g>{len(part):,}</g> rows in {time.perf_counter() - t0:.0f} s")  # fmt: skip
             if len(part):
                 when = part.index.get_level_values(0) if symbol_in_index else part.index
                 parts.append(part[(when >= a) & (when < b)])

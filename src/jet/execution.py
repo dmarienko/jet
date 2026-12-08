@@ -50,7 +50,7 @@ class Tactic:
         raise NotImplementedError(f"{type(self).__name__} has no state")
 
 
-@dataclass(frozen=True)
+@dataclass
 class Ladder(Tactic):
     """
     A resting first bid under the close, followed by adds below the first fill.
@@ -76,9 +76,9 @@ class Ladder(Tactic):
     module = ladder
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "first_lives", Length.of(self.first_lives))
-        object.__setattr__(self, "add_levels", tuple(float(x) for x in self.add_levels))
-        object.__setattr__(self, "add_sizes", tuple(float(x) for x in self.add_sizes))
+        self.first_lives = Length.of(self.first_lives)
+        self.add_levels = tuple(float(x) for x in self.add_levels)
+        self.add_sizes = tuple(float(x) for x in self.add_sizes)
         if len(self.add_levels) != len(self.add_sizes):
             raise ValueError(f"Ladder: {len(self.add_levels)} add levels but {len(self.add_sizes)} add sizes")
 
@@ -168,7 +168,7 @@ class Ladder(Tactic):
         raise NotImplementedError(f"Take(price={price!r}): only a position value times a number is built yet")
 
 
-@dataclass(frozen=True)
+@dataclass
 class Market(Tactic):
     """
     Trades the gap between the `target` and the position at the market, at each decision with a new target.
@@ -266,7 +266,7 @@ class Market(Tactic):
         raise NotImplementedError(f"{kind}(price={price!r}): position.open_price {'-' if below else '+'} n * volatility is built so far")  # fmt: skip
 
 
-@dataclass(frozen=True)
+@dataclass
 class Limit(Tactic):
     """
     Trades the gap between the `target` and the position with one limit order at each decision.

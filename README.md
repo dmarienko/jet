@@ -91,9 +91,10 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
 
 ## Install
 
-Jet runs on Qubx 5.2.1. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
-`v5.2.1` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
-extra: Qubx 5.2.1 imports ccxt when its data package loads.
+Jet runs on Qubx 5.8.0. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
+`v5.8.0` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
+extra. From 5.8.0 on, a read from Qubx's iceberg lake fetches only the row groups and columns it needs, and bars of 2h
+to 12h are built from the lake's hourly bars.
 
 ```bash
 uv sync

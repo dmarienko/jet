@@ -9,7 +9,7 @@ import numpy as np
 from qubx.utils.time import convert_tf_str_td64
 
 
-@dataclass(frozen=True)
+@dataclass
 class Length:
     """
     A length of time as the user writes it, e.g. "24h", parsed once into ns.
@@ -27,7 +27,7 @@ class Length:
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self._readable(self.text):
             raise ValueError(f"{self.text!r} is not a length of time: write it as Qubx does, e.g. '1m', '24h', '5d'")
-        object.__setattr__(self, "ns", self._ns(self.text))
+        self.ns = self._ns(self.text)
 
     @classmethod
     def of(cls, value: Any) -> "Length | None":

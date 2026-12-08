@@ -12,7 +12,7 @@ from jet.indicators import Qubx, ta
 from jet.lengths import Length
 
 
-@dataclass(frozen=True)
+@dataclass
 class FixedRisk:
     """
     A size that loses a set share of equity if the position's stop is hit, as Qubx's FixedRiskSizer computes it.
@@ -28,7 +28,7 @@ class FixedRisk:
         return SizedTarget(Expr.wrap(side), self)
 
 
-@dataclass(frozen=True)
+@dataclass
 class InverseVolatility:
     """
     A size inversely proportional to the symbol's volatility, as Qubx's InverseVolatilitySizer computes it.
@@ -54,7 +54,7 @@ class InverseVolatility:
 
     def __post_init__(self) -> None:
         Qubx.check_period(self.period, "InverseVolatility(period=...)")
-        object.__setattr__(self, "atr", ta.atr(ohlc, self.period, self.smoother, percentage=True))
+        self.atr = ta.atr(ohlc, self.period, self.smoother, percentage=True)
 
     def volatility(self, timeframe: Length) -> Expr:
         """
@@ -66,7 +66,7 @@ class InverseVolatility:
         return SizedTarget(Expr.wrap(side), self)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class SizedTarget:
     """
     A side and its sizing: the `target` of a Market strategy.
@@ -76,7 +76,7 @@ class SizedTarget:
     sizer: FixedRisk | InverseVolatility  # - sizing used to compute the quantity
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Stagger:
     """
     A target held by several books.
@@ -97,5 +97,5 @@ class Stagger:
     max_leverage: float = 0.0  # - cap on absolute leverage (0 for no cap)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "leverage", Expr.wrap(self.leverage))
-        object.__setattr__(self, "of_lag", Length.of(self.of_lag))
+        self.leverage = Expr.wrap(self.leverage)
+        self.of_lag = Length.of(self.of_lag)

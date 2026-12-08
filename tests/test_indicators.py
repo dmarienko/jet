@@ -4,7 +4,7 @@ Qubx's indicators through jet's `ta`, e.g. `ta.rsi(close, 14)`.
   1. Each indicator equals the same indicator made by a Qubx strategy at its first decision and fed the series update
      by update (jet.indicators.SeriesReplay.qubx_span against PerUpdate).
   2. A strategy trading on indicators gives the same fills as a Qubx run of the strategy.
-  3. ta.ema and ta.highest with a plain period, run by jet's numba copy, equal Qubx's own code at every decision.
+  3. Indicators with a numba plugin (jet.indicators.plugins) equal Qubx's own code at every decision.
 """
 
 import numpy as np
@@ -160,24 +160,60 @@ class TestQubxInARun:
 
 class TestNumbaCopies:
     """
-    ta.ema and ta.highest with a plain period run jet's numba copy. Written with the period as a keyword, they run
-    Qubx's own code. Both give the same values at every decision of a run.
+    Indicators with a numba plugin (jet.indicators.plugins) run it, also when read values back. At every decision of
+    a run they give what Qubx's own code gives (Evaluation._replay_qubx). Arguments no plugin is written for run Qubx's
+    code.
     """
 
     panel = Panel()  # - bars the run is evaluated on
 
-    @pytest.mark.parametrize("fast, slow", [(ta.ema(close, 20), ta.ema(close, period=20)), (ta.highest(high, 30), ta.highest(high, period=30))])  # fmt: skip
-    def test_equal_to_qubx_code(self, fast, slow) -> None:
-        assert fast.numba is not None and slow.numba is None
+    @pytest.mark.parametrize(
+        "indicator, back",
+        [
+            (ta.ema(close, 20), 0),
+            (ta.sma(close, 20), 1),
+            (ta.highest(high, period=30), 0),
+            (ta.lowest(low, 30), 1),
+            (ta.rsi(close, 3), 0),
+            (ta.rsi(close, 14, "sma"), 1),
+            (ta.rsi(close), 0),
+            (ta.atr(ohlc, 14), 0),
+            (ta.atr(ohlc, 60, "sma", percentage=True), 1),
+            (ta.atr(ohlc, 10, smoother="ema"), 2),
+        ],
+    )
+    def test_equal_to_qubx_code(self, indicator, back) -> None:
+        read = indicator if back == 0 else indicator[back]
+        assert read.numba is not None
         p = self.panel
         vol = Array(np.full((len(p.symbols), len(p.grid)), 50.0), "volatility")
         strategy = Strategy(
-            target=Where(fast > slow, 1, 0) * FixedRisk(0.01),
+            target=Where(read > 0, 1, 0) * FixedRisk(0.01),
             execution=Market(),
             risk=BySide(long=Stop(price=position.open_price - 3.0 * vol)),
         )
         sim = Simulator(p.market_data(), SimulationSettings(start=p.run_from, capital=p.capital, instruments=p.symbols))
         sim.inputs(strategy)
-        got, want = sim._ev.value(fast), sim._ev.value(slow)
+        ev = sim._ev
+        ev._replay_qubx_group([(indicator, [(None, back)])])
+        got, want = ev.value(read), ev._qubx[indicator.key][(None, back)]
         assert np.isfinite(want).sum() > 1000
         assert np.array_equal(got, want, equal_nan=True)
+
+    @pytest.mark.parametrize("indicator", [ta.rsi(close, 14, "kama"), ta.atr(ohlc, 14, percentage=1), ta.ema(high, 1.5), ta.ema(close, 20, init_mean=False), ta.ema(ta.rsi(close, 14), 9)])  # fmt: skip
+    def test_other_arguments_run_qubx_code(self, indicator) -> None:
+        assert indicator.numba is None and indicator[1].numba is None
+
+
+class TestEarlierValueAsSource:
+    """
+    An indicator reads another one's series, not one of its earlier values. Written with an earlier value, it raises
+    at once.
+    """
+
+    @pytest.mark.parametrize(
+        "write", [lambda: ta.ema(ta.rsi(close, 14)[1], 9), lambda: ta.cusum_filter(close, ta.std(close, 20)[2])]
+    )
+    def test_raises_when_written(self, write) -> None:
+        with pytest.raises(TypeError, match="not one of its earlier values"):
+            write()

@@ -2,10 +2,10 @@
 Portfolio limits and costs: the `limits` and `costs` slots.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
-@dataclass(frozen=True)
+@dataclass
 class MaxPositions:
     """
     A limit on the positions open at once.
@@ -16,7 +16,7 @@ class MaxPositions:
     n: int  # - maximum number of symbols held at once
 
 
-@dataclass(frozen=True)
+@dataclass
 class Fees:
     """
     Fee rates per side, as a fraction of the traded notional.
@@ -31,7 +31,7 @@ class Fees:
         return Costs(fees=self) + other
 
 
-@dataclass(frozen=True)
+@dataclass
 class Funding:
     """
     Funding paid on the open position, from the data's funding rates, at the previous bar's close.
@@ -41,13 +41,13 @@ class Funding:
         return Costs(funding=True) + other
 
 
-@dataclass(frozen=True)
+@dataclass
 class Costs:
     """
     A strategy's costs: Fees, Funding or both added.
     """
 
-    fees: Fees = Fees(0.0, 0.0)  # - fee rates, none by default
+    fees: Fees = field(default_factory=lambda: Fees(0.0, 0.0))  # - fee rates, none by default
     funding: bool = False  # - True to charge funding on open positions
 
     def __add__(self, other: "Fees | Funding | Costs") -> "Costs":

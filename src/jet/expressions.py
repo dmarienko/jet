@@ -152,7 +152,7 @@ class Expr:
         )
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Const(Expr):
     """
     A number or a bool, the same at every time and symbol.
@@ -167,7 +167,7 @@ class Const(Expr):
         return repr(self.value)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Array(Expr):
     """
     Values computed elsewhere, already on the data's bars.
@@ -191,7 +191,7 @@ class Array(Expr):
         return f"Array({self.name})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Binary(Expr):
     """
     Two values combined by an operator.
@@ -226,7 +226,7 @@ class Binary(Expr):
         return f"({self.left!r} {self.op} {self.right!r})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Unary(Expr):
     """
     A value negated (-x) or, for true / false values, inverted (~x).
@@ -246,7 +246,7 @@ class Unary(Expr):
         return f"{self.op}{self.operand!r}"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Where(Expr):
     """
     One of two values per time and symbol, chosen by a condition.
@@ -259,9 +259,9 @@ class Where(Expr):
     b: Expr  # - value used where the condition does not hold
 
     def __init__(self, condition: Any, a: Any, b: Any) -> None:
-        object.__setattr__(self, "condition", Expr.wrap(condition))
-        object.__setattr__(self, "a", Expr.wrap(a))
-        object.__setattr__(self, "b", Expr.wrap(b))
+        self.condition = Expr.wrap(condition)
+        self.a = Expr.wrap(a)
+        self.b = Expr.wrap(b)
 
     def evaluate(self, data: Any) -> Any:
         return np.where(data.value(self.condition), data.value(self.a), data.value(self.b))
@@ -270,7 +270,7 @@ class Where(Expr):
         return (self.condition, self.a, self.b)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class PositionValue(Expr):
     """
     A value of the open position, read by the engine bar by bar.
@@ -287,7 +287,7 @@ class PositionValue(Expr):
         return f"position.{self.name}"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Column(Expr):
     """
     A column of the bars as a strategy reads it at its decisions.
@@ -304,7 +304,7 @@ class Column(Expr):
         return self.name
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Ohlc(Expr):
     """
     A symbol's whole bars (open, high, low, close, volumes), read by indicators over bars.
@@ -321,7 +321,7 @@ class Ohlc(Expr):
         return "ohlc"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Age(Expr):
     """
     How much history the symbol's series holds at a decision, in ns.
@@ -338,7 +338,7 @@ class Age(Expr):
         return "age"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Lag(Expr):
     """
     A value as it was earlier on the bar grid (NaN before the data).
@@ -348,7 +348,7 @@ class Lag(Expr):
     length: Length  # - time to shift back by, e.g. "1m" or "24h" (a whole number of bars)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "length", Length.of(self.length))
+        self.length = Length.of(self.length)
 
     def evaluate(self, data: Any) -> np.ndarray:
         v = np.asarray(data.value(self.x), dtype=np.float64)
@@ -366,7 +366,7 @@ class Lag(Expr):
         return f"{self.x!r}.lag({self.length!r})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class AcrossMedian(Expr):
     """
     Per bar, the median of a value over the symbols in the universe at that bar that have one.
@@ -386,7 +386,7 @@ class AcrossMedian(Expr):
         return f"{self.x!r}.median(across='universe')"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Every(Expr):
     """
     A true / false value kept only on the bars whose close ends a whole period (UTC), false on the others.
@@ -396,7 +396,7 @@ class Every(Expr):
     length: Length  # - length of the period, e.g. "1h"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "length", Length.of(self.length))
+        self.length = Length.of(self.length)
 
     def evaluate(self, data: Any) -> np.ndarray:
         period = self.length.ns
@@ -407,7 +407,7 @@ class Every(Expr):
         return (self.x,)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class TrueWithin(Expr):
     """
     True at a bar where a condition was true at that bar or at any bar up to a length of time before.
@@ -417,7 +417,7 @@ class TrueWithin(Expr):
     length: Length  # - how long the result stays true after the condition held, e.g. "1h" (a whole number of bars)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "length", Length.of(self.length))
+        self.length = Length.of(self.length)
 
     def evaluate(self, data: Any) -> np.ndarray:
         flag = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.bool_), (data.n_symbols, data.bars))
@@ -431,7 +431,7 @@ class TrueWithin(Expr):
         return (self.x,)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class InUniverse(Expr):
     """
     True where the symbol is in the strategy's universe.
@@ -444,7 +444,7 @@ class InUniverse(Expr):
         return "in_universe"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Buckets(Expr):
     """
     A value replaced by its bucket among its own past values, with the buckets recomputed each day.
@@ -467,7 +467,7 @@ class Buckets(Expr):
     default: float = 1.0  # - value used before the first quantiles, or where the value is unknown
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "over", Length.of(self.over))
+        self.over = Length.of(self.over)
 
     def evaluate(self, data: Any) -> np.ndarray:
         day = 86_400 * 1_000_000_000
@@ -554,7 +554,7 @@ class SeriesExpr(Expr):
         return SeriesQuantile(self, q, over, min_count)
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class SeriesColumn(SeriesExpr):
     """
     A column of a symbol's bars of their own grid.
@@ -575,7 +575,7 @@ class SeriesColumn(SeriesExpr):
         return f"Bars({self.bars.timeframe!r}, {self.bars.symbol!r}).{self.name}"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class SeriesRet(SeriesExpr):
     """
     A return on the series' grid: the value over the value a length of time earlier, minus 1.
@@ -585,7 +585,7 @@ class SeriesRet(SeriesExpr):
     length: Length  # - time to look back, a whole number of the series' bars
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "length", Length.of(self.length))
+        self.length = Length.of(self.length)
 
     def series(self) -> Bars:
         return self.x.series()
@@ -604,7 +604,7 @@ class SeriesRet(SeriesExpr):
         return f"{self.x!r}.ret({self.length!r})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class SeriesLag(SeriesExpr):
     """
     A value of the series' grid as it was a length of time earlier (NaN before the series).
@@ -614,7 +614,7 @@ class SeriesLag(SeriesExpr):
     length: Length  # - time to shift back by, a whole number of the series' bars
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "length", Length.of(self.length))
+        self.length = Length.of(self.length)
 
     def series(self) -> Bars:
         return self.x.series()
@@ -633,7 +633,7 @@ class SeriesLag(SeriesExpr):
         return f"{self.x!r}.lag({self.length!r})"
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class SeriesQuantile(SeriesExpr):
     """
     A quantile of the known values over a window of the series' bars, the current one included.
@@ -647,7 +647,7 @@ class SeriesQuantile(SeriesExpr):
     min_count: int  # - minimum number of known values in the window for a result (NaN with fewer)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "over", Length.of(self.over))
+        self.over = Length.of(self.over)
 
     def series(self) -> Bars:
         return self.x.series()

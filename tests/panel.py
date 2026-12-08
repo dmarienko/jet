@@ -17,7 +17,7 @@ from qubx.data.storages.handy import HandyStorage
 from jet import MarketData, SimulationSettings, Simulator, Strategy
 
 
-@dataclass(frozen=True)
+@dataclass
 class Panel:
     """
     Made-up bars for a few symbols, run through Jet and through Qubx's simulate.

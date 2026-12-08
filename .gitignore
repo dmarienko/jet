@@ -12,3 +12,7 @@ dist/
 # - all data lives under data/, never in research/
 /data/*
 !/data/.gitkeep
+
+# - local editor and agent settings
+.mcp.json
+.vscode/

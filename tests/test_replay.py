@@ -25,10 +25,12 @@ class PerUpdate:
       3. The indicators are created at the first decision, over the bars held then.
     """
 
-    r: SeriesReplay  # - SeriesReplay being checked, which supplies the timeframe, update offsets and decision time
+    r: SeriesReplay  # - SeriesReplay being checked, which supplies the timeframe and decision time
+    offsets: tuple[int, ...]  # - times of a bar's four updates, ns from its open
 
-    def __init__(self, replay: SeriesReplay) -> None:
+    def __init__(self, replay: SeriesReplay, offsets: tuple[int, ...]) -> None:
         self.r = replay
+        self.offsets = offsets
 
     def span(self, times, values, joined, history_from, left, indicators):
         def make(ohlc):
@@ -43,7 +45,7 @@ class PerUpdate:
 
         `read` is `make(series)`, called at the first decision.
         """
-        r, off = self.r, self.r.offsets
+        r, off = self.r, self.offsets
         ohlc = OHLCV("replay", r.timeframe)
         lo, hi = np.searchsorted(times, history_from), np.searchsorted(times, left)
         first_decision = joined - joined % r.bar_ns + r.decide_at
@@ -115,8 +117,8 @@ class TestSeriesReplay:
 
     def test_equal_to_qubx_fed_update_by_update(self) -> None:
         off = tuple(int(o) for o in Bars.update_offsets(self.M, 5))
-        fast = SeriesReplay("1Min", self.M, off, self.M - 1_000_000_000)
-        slow = PerUpdate(fast)
+        fast = SeriesReplay("1Min", self.M, self.M - 1_000_000_000)
+        slow = PerUpdate(fast, off)
         times, values = self.symbol()
         # - (joined, history_from, left): a join inside a minute with history before it, and a later span
         for joined, history_from, left in ((40 * self.M + 30_000_000_000, 0, 260 * self.M), (280 * self.M, 270 * self.M, 400 * self.M)):  # fmt: skip

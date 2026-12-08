@@ -82,8 +82,8 @@ class TestQubxOnWholeBars:
         q, outputs = self.cases[name]
         names = [(None, 0), (None, 1), *((n, 0) for n in outputs)]
         off = tuple(int(o) for o in Bars.update_offsets(self.M, 5))
-        fast = SeriesReplay("1Min", self.M, off, self.M - 1_000_000_000)
-        slow = PerUpdate(fast)
+        fast = SeriesReplay("1Min", self.M, self.M - 1_000_000_000)
+        slow = PerUpdate(fast, off)
         times, values = self.symbol()
 
         def make(series):

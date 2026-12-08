@@ -236,7 +236,7 @@ class Evaluation:
     def _replay_group(self, nodes: list[Qubx | QubxOutput | TakerImbalance], with_volume: bool) -> list[dict[str, np.ndarray]]:  # fmt: skip
         data = self.data
         specs = tuple(x.numba for x in nodes)
-        replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, tuple(int(o) for o in self.offsets), self.decide_at)  # fmt: skip
+        replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, self.decide_at)  # fmt: skip
 
         def symbol(c: int) -> dict[str, np.ndarray]:
             ok = ~np.isnan(data.open[c])
@@ -259,8 +259,7 @@ class Evaluation:
         (jet.indicators.SeriesReplay.qubx_span).
 
           1. Each symbol's series is run once over each of its spans, with all these indicators made on it.
-          2. Indicators fed the four updates of each bar (Qubx.per_update) are run apart from those fed whole bars.
-          3. Symbols are done one by one, since Qubx's code holds Python's lock.
+          2. Symbols are done one by one, since Qubx's code holds Python's lock.
         """
         asked: dict[tuple, tuple[Qubx, set]] = {node.key: (node, {output})}
         for x in self.indicators:
@@ -269,14 +268,12 @@ class Evaluation:
                 asked.setdefault(ind.key, (ind, set()))[1].add(out)
         todo = [(ind, sorted(outs - set(self._qubx.get(key, {})), key=lambda o: ("" if o[0] is None else o[0], o[1]))) for key, (ind, outs) in asked.items()]  # fmt: skip
         todo = [(ind, outs) for ind, outs in todo if outs]
-        for per_update in (False, True):
-            made = [(ind, outs) for ind, outs in todo if ind.per_update == per_update]
-            if made:
-                self._replay_qubx_group(made)
+        if todo:
+            self._replay_qubx_group(todo)
 
     def _replay_qubx_group(self, made: list[tuple[Qubx, list[tuple[str | None, int]]]]) -> None:
         data = self.data
-        replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, tuple(int(o) for o in self.offsets), self.decide_at)  # fmt: skip
+        replay = SeriesReplay(f"{data.bar_ns // 60_000_000_000}Min", data.bar_ns, self.decide_at)  # fmt: skip
         n_out = sum(len(outs) for _, outs in made)
         values = np.full((n_out, data.n_symbols, data.bars), np.nan)
         volumes = data.volume is not None and data.bought_volume is not None

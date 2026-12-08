@@ -19,7 +19,7 @@ class Qubx(Expr):
 
       1. The function is called with the series and the arguments as given. Periods are in bars.
       2. As in a Qubx strategy, the indicator is made at the symbol's first decision, over the bars held then.
-      3. Each later bar is added whole. Swings and pivots get the four updates of each bar instead (PER_UPDATE).
+      3. Each later bar is added whole.
       4. The value at a decision is the indicator's last value then.
 
     The main output is the expression itself. Other outputs are read by name. An earlier value is read by index, as
@@ -32,7 +32,6 @@ class Qubx(Expr):
       1. Indicators keeping running sums (sma, std, bollinger_bands, vwma, adx, atr) differ by rounding, std by up to
          5.2e-7. zscore, on std, is NaN at some bars where std is 0 on whole bars only.
       2. cusum_filter differs: on whole bars it skips a close within 0.001 of the last close, taking it for an open.
-      3. Up to Qubx 5.8.1 swings and pivots differ too, hence PER_UPDATE.
 
     An indicator with a numba plugin (jet.indicators.plugins), for the arguments the plugin is written for, runs the
     plugin instead, which gives the same values.
@@ -86,15 +85,6 @@ class Qubx(Expr):
         if (name, index) not in self.outputs:
             self.outputs[(name, index)] = QubxOutput(self, name, index)
         return self.outputs[(name, index)]
-
-    # - Qubx indicators fed the four updates of each bar, as a Qubx run feeds them (SeriesReplay). Up to Qubx 5.8.1 they
-    # - differ on whole bars: swings records a high reached before the low that turns the trend, and pivots is +-1 after
-    # - a bar's first update and NaN after the others
-    PER_UPDATE = ("swings", "pivots")
-
-    @property
-    def per_update(self) -> bool:
-        return any(getattr(n.function, "__name__", "") in self.PER_UPDATE for n in self.nodes() if isinstance(n, Qubx))
 
     @property
     def numba(self) -> tuple[str, str, tuple, int] | None:

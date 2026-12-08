@@ -24,23 +24,21 @@ class SeriesReplay:
       3. The indicators are created at the symbol's first decision, over the bars held then.
       4. A symbol that leaves loses its series. A symbol that joins again starts a new one.
 
-    The series is built here as whole bars. `span` computes the indicators with a numba plugin (NumbaIndicator) on the
-    series at once, since a bar's four updates leave those indicators with the value the whole bar gives. `qubx_span`
-    runs Qubx's own indicators on the same series.
+    The series is built here as whole bars: an indicator gives the same values on whole bars as on the updates that
+    build them. `span` computes the indicators with a numba plugin (NumbaIndicator) on the series at once. `qubx_span`
+    runs Qubx's own indicators on the same series, bar by bar.
     """
 
     timeframe: str  # - bar timeframe in Qubx's notation, e.g. "1Min"
     bar_ns: int  # - bar length in ns
-    offsets: tuple[int, ...]  # - times of a bar's four updates, ns from its open
     decide_at: int  # - time of a bar's decision, ns from its open
 
     # - column order of the bars passed to span and qubx_span
     COLUMNS = ("open", "high", "low", "close", "volume", "bought_volume")
 
-    def __init__(self, timeframe: str, bar_ns: int, offsets: tuple[int, ...], decide_at: int) -> None:
+    def __init__(self, timeframe: str, bar_ns: int, decide_at: int) -> None:
         self.timeframe = timeframe
         self.bar_ns = bar_ns
-        self.offsets = offsets
         self.decide_at = decide_at
 
     def span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, indicators: tuple[tuple[str, str, tuple, int], ...]) -> dict[str, np.ndarray]:  # fmt: skip
@@ -80,9 +78,8 @@ class SeriesReplay:
         it, 0 for the last value.
 
           1. The indicator is made (`indicator.make(series)`) on the bars held at the symbol's first decision.
-          2. Each later bar is added whole.
-          3. When an indicator keeps what a bar's first updates showed (`indicator.per_update`), each later bar is added
-             as the four updates of a Qubx run instead. A flat bar added at a decision is a single update.
+          2. Each later bar is added whole: a Qubx indicator gives the same values on whole bars as on the updates
+             that build them.
 
         `values` holds open, high, low, close, volume and taker buy volume per bar, with volumes 0 when not loaded.
         """
@@ -100,23 +97,9 @@ class SeriesReplay:
         outputs = [(self._output(ind, ind.make(ohlc, shared), name), k) for ind, names in made for name, k in names]
         out = np.full((len(series_t) - n_hist, n_out), np.nan)
         update = ohlc.update_by_bar
-        per_update = any(ind.per_update for ind, _ in made)
-        real = np.isin(series_t, times)
-        off = self.offsets
         for i in range(n_hist, len(series_t)):
             if i >= held:
-                t, oi, hi, li, ci = int(series_t[i]), float(o[i]), float(h[i]), float(lo[i]), float(c[i])
-                if per_update and real[i]:
-                    update(t + off[0], oi, oi, oi, oi, 0.0, 0.0, 0.0, 0.0, 0)
-                    if ci >= oi:
-                        update(t + off[1], oi, oi, li, li, 0.0, 0.0, 0.0, 0.0, 0)
-                        update(t + off[2], oi, hi, li, hi, 0.0, 0.0, 0.0, 0.0, 0)
-                    else:
-                        update(t + off[1], oi, hi, oi, hi, 0.0, 0.0, 0.0, 0.0, 0)
-                        update(t + off[2], oi, hi, li, li, 0.0, 0.0, 0.0, 0.0, 0)
-                    update(t + off[3], oi, hi, li, ci, float(vol[i]), float(bought[i]), 0.0, 0.0, 0)
-                else:
-                    update(t, oi, hi, li, ci, float(vol[i]), float(bought[i]), 0.0, 0.0, 0)
+                update(int(series_t[i]), float(o[i]), float(h[i]), float(lo[i]), float(c[i]), float(vol[i]), float(bought[i]), 0.0, 0.0, 0)  # fmt: skip
             row = out[i - n_hist]
             for j, (x, k) in enumerate(outputs):
                 if len(x) > k:

@@ -8,8 +8,8 @@ as a Qubx simulation, in seconds.
 
 1. **In Python**, a strategy's slots (`universe`, `entry`, `size`, `target`, `risk`, ...) are evaluated on the market
    data into arrays per bar and symbol (`jet.simulation.Simulator.inputs`). Values a Qubx strategy reads at its decisions
-   (`ta.ema`, any `ta` indicator, `age`, a symbol's taker imbalance) are replayed through Qubx's own series and indicators, rebuilt as
-   Qubx's context builds them, and kept on disk.
+   (any `ta` indicator, `age`, a symbol's taker imbalance) are computed on each symbol's series as Qubx's context builds
+   it: by Qubx's own indicator code, or by a numba plugin that gives the same values.
 2. **In numba**, one engine runs bar by bar over those arrays (`jet.engine.core`): Qubx's simulated exchange and
    account (`jet.engine.exchange`) with a tactic placing and cancelling orders on it (`jet.engine.ladder`,
    `jet.engine.market`, `jet.engine.limit`).
@@ -62,8 +62,11 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
 - Indicators (`jet.indicators`), as a Qubx strategy reads them at its decisions, periods in bars as Qubx takes them:
   - `ta.<name>(source, ...)`: any indicator of `qubx.ta.indicators` under its Qubx name, e.g. `ta.rsi(close, 14)`,
     `ta.super_trend(ohlc, 22, 3.0).utl`, `ta.atr(ohlc, 40)[1]`, `ta.ema(ta.rsi(close, 14), 9)`. Qubx's own code, made
-    at a symbol's first decision. Later bars are added whole (swings and pivots get the four updates of a Qubx run).
-  - `ta.ema` and `ta.highest` with a plain period run jet's numba copy of Qubx's code: the same values, faster.
+    at a symbol's first decision; later bars are added whole. All the Qubx indicators a run reads are computed in one
+    pass over each symbol's series, and equal ones once.
+  - Numba plugins (`jet.indicators.plugins`) replace Qubx's code with the same values, faster: `ema`, `sma`, `highest`,
+    `lowest`, `rsi` and `atr` (smoothed by `ema` or `sma`). A plugin for another indicator is a module in that folder: a
+    `NumbaIndicator` subclass named after the Qubx function. Arguments a plugin is not written for run Qubx's code.
   - `TakerImbalance(period)`: the taker imbalance of the last bars, jet's own.
   - `Qubx(function, source, ...)`: the same for any other function that makes a Qubx indicator.
 - Universe: `Top(n, by=MarketCap(stamps=...), every=...)` from market caps and a venue's daily bars, rebuilt each day
@@ -77,8 +80,8 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
   the period (each list from what was known before its day), the bars of the timeframe, volumes and funding when asked,
   other bars from `series_history` before the start; read once and kept in `folder` (~/.jet/cache): one file per table
   with the range it covers, a later load reading from storage only what is not there. Symbols missing are read in
-  batches, a year per query. A strategy reading what the data
-  lacks raises an error naming the argument.
+  batches, a year per query. Qubx's logger (at INFO) shows what comes from the cache and what is read. A strategy
+  reading what the data lacks raises an error naming the argument.
 - Execution: `Ladder` (with `entry` and `size`), `Market` (with a target sized by `FixedRisk` or `InverseVolatility`,
   Qubx's FixedRiskSizer and InverseVolatilitySizer; per symbol: divided by the universe's size at the decision), `Limit`
   (with a `Stagger` target). Limits: `MaxPositions`. Costs: `Fees`, `Funding`.
@@ -91,22 +94,24 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
 
 ## Install
 
-Jet runs on Qubx 5.8.0. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
-`v5.8.0` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
-extra. From 5.8.0 on, a read from Qubx's iceberg lake fetches only the row groups and columns it needs, and bars of 2h
-to 12h are built from the lake's hourly bars.
+Jet runs on Qubx 5.8.2. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
+`v5.8.2` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
+extra. Jet adds bars whole to Qubx's indicators, which give the same values on whole bars as on the updates that build
+them; 5.8.2 is the first release where swings and pivots do. From 5.8.0 on, a read from Qubx's iceberg lake fetches
+only the row groups and columns it needs, and bars of 2h to 12h are built from the lake's hourly bars.
 
 ```bash
 uv sync
 ```
 
 Extras: `viz` (Qubx's charts and tearsheets, and its `%qubxd` notebook setup) and `iceberg` (Qubx's iceberg storage).
-`uv sync` installs both with the dev group, which the notebooks in `demo/` need; a Jupyter kernel for this environment:
+`uv sync` installs both with the dev group, which notebooks need; a Jupyter kernel for this environment:
 `uv run python -m ipykernel install --user --name jet --display-name Jet`.
 
 ## Layout
 
-- `src/jet/`: the package; `src/jet/engine/` the engine. `tests/`.
+- `src/jet/`: the package; `src/jet/engine/` the engine; `src/jet/indicators/` the indicators, with the numba plugins
+  in `src/jet/indicators/plugins/`. `tests/`.
 
 ## Tests
 

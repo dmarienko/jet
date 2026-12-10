@@ -111,13 +111,13 @@ class TestHeldAtTimes:
 
 
 class TestLeaving:
-    def test_only_the_engines_policy_runs(self):
+    def test_wait_for_close_is_not_built(self):
         data = hourly(["BTCUSDT"], np.full((1, 8), 100.0), exchange="BINANCE.UM")
         sim = Simulator(data, SimulationSettings(instruments=("BTCUSDT",)))
         go = U.close > 0
         sim.evaluation(U["BTCUSDT"].if_has_position_then("wait_for_change") >> entry_by(market(go * FixedRisk(0.01))))
-        with pytest.raises(NotImplementedError, match="close"):
-            sim.evaluation(U["BTCUSDT"].if_has_position_then("close") >> entry_by(market(go * FixedRisk(0.01))))
+        with pytest.raises(NotImplementedError, match="wait_for_close"):
+            sim.inputs(U["BTCUSDT"].if_has_position_then("wait_for_close") >> entry_by(market(go * FixedRisk(0.01))))
 
 
 class TestFees:
@@ -125,3 +125,16 @@ class TestFees:
         assert U.fees(maker=0.0002, taker=0.0005).taker == 0.0005
         with pytest.raises(ValueError, match="more than one quote"):
             exchanges.perps("BINANCE.UM", quoted=None).fees(maker=0.0002, taker=0.0005)
+
+
+class TestDelisting:
+    def test_rows_delisted_within_a_day_of_a_change_are_out(self):
+        # - FTMUSDT is delisted 2025-01-06 09:00: out of the universe rebuilt 2025-01-05 23:00:01, in the one before
+        closes = np.full((2, 72), 1.0)
+        one = np.ones(2)
+        data = MarketData("2025-01-04", "1h", ["BTCUSDT", "FTMUSDT"], closes, closes, closes, closes, 0.1 * one, one, one, one, exchange="BINANCE.UM")  # fmt: skip
+        sim = Simulator(data, SimulationSettings(instruments=("BTCUSDT",)))
+        universe = U[["BTCUSDT", "FTMUSDT"]].at("@23:00:01")
+        ev = sim.evaluation(universe >> entry_by(market(Array(np.ones(72), "one") * FixedRisk(0.01))))
+        ftm = ev.universe[1]
+        assert ftm[23:47].all() and not ftm[47:].any()

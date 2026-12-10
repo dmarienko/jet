@@ -34,7 +34,7 @@ class SeriesReplay:
     decide_at: int  # - time of a bar's decision, ns from its open
 
     # - column order of the bars passed to span and qubx_span
-    COLUMNS = ("open", "high", "low", "close", "volume", "bought_volume")
+    COLUMNS = ("open", "high", "low", "close", "volume", "bought_volume", "quote_volume")
 
     def __init__(self, timeframe: str, bar_ns: int, decide_at: int) -> None:
         self.timeframe = timeframe

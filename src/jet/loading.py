@@ -355,6 +355,9 @@ class Loader:
         missing = [c for c in columns if c not in frame.columns]
         if missing and len(frame):
             raise KeyError(f"{exchange} {symbol} {dtype} has no {missing} in {self.storage}. Its columns: {list(frame.columns)}")  # fmt: skip
+        if not len(frame):
+            # - no rows in the period: an empty table on a time index, so it slices and joins as one with rows
+            return pd.DataFrame({c: pd.Series(dtype=np.float64) for c in columns}, index=pd.DatetimeIndex([], name=frame.index.name))  # fmt: skip
         return frame.reindex(columns=list(columns)) if missing else frame
 
     @staticmethod
@@ -371,6 +374,8 @@ class Loader:
             when = frame.index.get_level_values(0)
         else:
             when = frame.index
+        if not len(frame):
+            return frame
         return frame[(when >= since) & (when < stop)]
 
     def _caps(self, since: pd.Timestamp) -> pd.DataFrame:

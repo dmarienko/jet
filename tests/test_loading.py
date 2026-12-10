@@ -87,6 +87,12 @@ class TestLoad:
             assert np.array_equal(data.close[j], f[s]["close"].reindex(grid).to_numpy())
             assert np.array_equal(data.bought_volume[j], f[s]["taker_buy_volume"].reindex(grid).to_numpy())
 
+    def test_a_symbol_with_no_rows_in_the_period(self) -> None:
+        # - SOLUSDT is in Qubx's lookup but has no bars in the storage: its row is NaN, the load goes on
+        data = load(**self.settings(symbols=("BTCUSDT", "ETHUSDT", "SOLUSDT")))
+        assert data.symbols == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        assert np.isnan(data.close[2]).all() and not np.isnan(data.close[0]).all()
+
     def test_series_from_the_history_asked(self) -> None:
         data = load(series=(Bars("1d", symbol="BTCUSDT"),), series_history="4d", **self.settings())
         assert data.series[("BTCUSDT", "1d")].index[0] == pd.Timestamp("2024-02-26")

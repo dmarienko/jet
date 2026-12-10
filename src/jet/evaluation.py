@@ -13,6 +13,7 @@ import pandas as pd
 from jet.data import MarketData
 from jet.expressions import AcrossMedian, Buckets, Expr, Lag, TrueWithin
 from jet.indicators import NumbaIndicator, Qubx, QubxOutput, SeriesReplay, TakerImbalance
+from jet.lengths import Length
 
 
 class Evaluation:
@@ -39,7 +40,6 @@ class Evaluation:
     warmup: int  # - history a joining symbol's series starts with (ns)
     decide_at: int  # - time of a bar's decision, ns from its open
     indicators: tuple[Expr, ...]  # - indicator expressions the strategies read (Qubx, QubxOutput, TakerImbalance)
-    _columns: dict[str, np.ndarray]  # - forward-filled data columns, by name
     # - (symbols, bars) values of each indicator a numba plugin computes, by its `numba`: equal indicators share them
     _values: dict[tuple, np.ndarray]
     # - values of each Qubx indicator run with Qubx's code, by its `key`: its outputs by (name, index), None naming the
@@ -71,11 +71,13 @@ class Evaluation:
         self.warmup = warmup
         self.decide_at = decide_at
         self.indicators = indicators
-        self._columns = {}
         self._values = {}
         self._qubx = {}
         self._kept = {}
         self._age = None
+        self._coarse = {}
+        # - (timeframe ns, symbol) of the bars this Evaluation is for, when it is one made by coarse(); None otherwise
+        self.series_of: tuple | None = None
 
     @property
     def bars(self) -> int:
@@ -109,21 +111,7 @@ class Evaluation:
         return self.data.instruments()
 
     def column(self, name: str) -> np.ndarray:
-        if name not in self._columns:
-            match name:
-                case "funding_payment":
-                    # - NaN between payments: a sum over time counts each payment once
-                    self._columns[name] = self.data.funding_payment()
-                    return self._columns[name]
-                case "funding_rate" | "capitalization":
-                    raw = getattr(self.data, name)()
-                case _:
-                    raw = getattr(self.data, name)
-                    if raw is None:
-                        reads = "quote_volume=True" if name == "quote_volume" else "volumes=True"
-                        raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
-            self._columns[name] = forward_filled(np.ascontiguousarray(raw))
-        return self._columns[name]
+        return self.data.column(name)
 
     def series_frame(self, bars) -> pd.DataFrame:
         key = (bars.symbol, bars.timeframe.text)
@@ -155,10 +143,88 @@ class Evaluation:
         hit = self._kept.get(id(expr))
         if hit is not None:
             return hit[1]
-        value = expr.evaluate(self)
+        key = self.timeframe_of(expr)
+        own = key is not None and (key[0].ns, key[1]) == self.series_of
+        if key is not None and not own and (key[0].ns != self.data.bar_ns or key[1] is not None):
+            coarse = self.coarse(*key)
+            value = self.as_of_closed(coarse.value(expr), coarse)
+            if key[1] is not None:
+                value = np.broadcast_to(value, (self.data.n_symbols, self.data.bars))
+        else:
+            value = expr.evaluate(self)
         if keep or isinstance(expr, self.KEPT):
             self._kept[id(expr)] = (expr, value)
         return value
+
+    @staticmethod
+    def timeframe_of(expr: Expr) -> Any:
+        """
+        (timeframe, symbol) of the bars an expression reads when it reads only bars of one timeframe other than the
+        data's (U.ohlc("1h").close on 1m data), or one symbol's bars (Bars), and nothing else of the data's grid; else
+        None. The symbol is None for every row's own bars.
+        """
+        from jet.expressions import Binary, Column, Const, Iff, Lag, Ohlc, Unary
+        from jet.indicators import QubxOutput
+        from jet.methods import Aggregate, Clip, Ewm, FFill
+
+        found: dict[tuple, Any] = {}
+        other = False
+
+        def walk(n: Expr) -> None:
+            nonlocal other
+            match n:
+                case Column() | Ohlc():
+                    if n.timeframe is None:
+                        other = True
+                    else:
+                        tf = Length.of(n.timeframe)
+                        symbol = getattr(n, "symbol", None) if isinstance(n, Column) else None
+                        found[(tf.ns, symbol)] = (tf, symbol)
+                case Const():
+                    pass
+                case (
+                    Binary() | Unary() | Iff() | Lag() | Aggregate() | Clip() | FFill() | Ewm() | Qubx() | QubxOutput()
+                ):
+                    if isinstance(n, Aggregate) and n.across is not None:
+                        other = True
+                    for child in n.children():
+                        walk(child)
+                case _:
+                    other = True
+
+        walk(expr)
+        return next(iter(found.values())) if len(found) == 1 and not other else None
+
+    def coarse(self, tf: Any, symbol: str | None = None) -> "Evaluation":
+        """
+        The Evaluation of bars of `tf`: every row's own bars aggregated from the data's (MarketData.coarse), or with
+        `symbol` that one symbol's bars, its series loaded with the data if any, else its row aggregated. Each series
+        from its first bar, a decision at each bar's last second. Kept once made.
+        """
+        key = (tf.ns, symbol)
+        if key not in self._coarse:
+            from jet.engine.exchange import Bars
+
+            data = self.data.coarse(tf) if symbol is None else self.data.one_series(symbol, tf)
+            universe = np.ones((data.n_symbols, data.bars), dtype=np.bool_)
+            offsets = np.array(Bars.update_offsets(data.bar_ns, int(self.offsets[0] // 1_000_000_000)), dtype=np.int64)  # fmt: skip
+            ev = Evaluation(data, universe, 0, tuple(range(data.n_symbols)), offsets, 0, 0, data.bar_ns - 1_000_000_000, ())  # fmt: skip
+            ev.series_of = key
+            self._coarse[key] = ev
+        return self._coarse[key]
+
+    def as_of_closed(self, v: Any, ev: "Evaluation") -> np.ndarray:
+        """
+        Values on the bars of `ev` (Evaluation.coarse) read on the data's bars: at each decision, the value of the last
+        of those bars closed by then (NaN before the first).
+        """
+        coarse = ev.data
+        v = np.asarray(v, dtype=np.float64)
+        v = np.broadcast_to(v, (v.shape[0] if v.ndim == 2 else 1, coarse.bars))
+        j = np.searchsorted(coarse.grid + coarse.bar_ns, self.data.grid + self.decide_at, side="right") - 1
+        out = np.full((v.shape[0], self.data.bars), np.nan)
+        out[:, j >= 0] = v[:, j[j >= 0]]
+        return out
 
     def need(self, indicators: tuple[Expr, ...]) -> None:
         """
@@ -232,8 +298,12 @@ class Evaluation:
         for g, nodes in enumerate(groups):
             if not nodes and (g == 1 or self._age is not None):
                 continue
-            if g == 1 and (data.volume is None or data.bought_volume is None):
-                raise ValueError(f"{nodes[0]!r} reads volumes and the data has none (load(..., volumes=True) reads them)")  # fmt: skip
+            for x in nodes if g == 1 else ():
+                name, source, _, _ = x.numba
+                for col in NumbaIndicator.named(name).columns(source):
+                    if col not in ("open", "high", "low", "close") and getattr(data, col) is None:
+                        reads = "quote_volume=True" if col == "quote_volume" else "volumes=True"
+                        raise ValueError(f"{x!r} reads {col} and the data has none (load(..., {reads}) reads it)")
             results = self._replay_group(nodes, with_volume=g == 1)
             values = np.full((len(nodes), n, bars), np.nan)
             for c, r in enumerate(results):
@@ -247,8 +317,15 @@ class Evaluation:
 
     @staticmethod
     def _reads_volume(x: Expr) -> bool:
+        # - reads a column beyond the prices: volume, bought_volume or quote_volume
         name, source, _, _ = x.numba
-        return "volume" in NumbaIndicator.named(name).columns(source)
+        return any(c not in ("open", "high", "low", "close") for c in NumbaIndicator.named(name).columns(source))
+
+    def _volume_columns(self, c: int, ok: np.ndarray) -> list[np.ndarray]:
+        # - volume, bought volume and quote volume of symbol c on the bars `ok`, in SeriesReplay.COLUMNS' order; a
+        # - column the data lacks reads 0
+        data = self.data
+        return [np.zeros(int(ok.sum())) if a is None else a[c, ok] for a in (data.volume, data.bought_volume, data.quote_volume)]  # fmt: skip
 
     @staticmethod
     def _numba(x: Expr) -> tuple[str, str, tuple, int] | None:
@@ -265,7 +342,7 @@ class Evaluation:
             ok = ~np.isnan(data.open[c])
             columns = [data.open[c, ok], data.high[c, ok], data.low[c, ok], data.close[c, ok]]
             if with_volume:
-                columns += [data.volume[c, ok], data.bought_volume[c, ok]]
+                columns += self._volume_columns(c, ok)
             times, values = data.grid[ok], np.stack(columns, axis=1)
             parts = [replay.span(times, values, *s, specs) for s in self.spans(c)]
             if not parts:
@@ -334,6 +411,41 @@ def forward_filled(x):
     return out
 
 
+class BeforeOpenView:
+    """
+    Values as a decision just after a bar's open, before its first update, reads them (at(...) with after=None): the
+    bar before's values, except the fields from records (funding, market caps), which are read as of the decision's
+    time, `at` into the bar. A funding payment at 00:00:00.05 is seen by a decision at 00:00:01, as in Qubx.
+
+    Expressions that read no such field are the whole-bar Evaluation's own values (computed once).
+    """
+
+    RECORDS = ("funding_rate", "funding_payment", "capitalization")  # - fields from records with their own times
+
+    def __init__(self, ev: Evaluation, at: int) -> None:
+        self.ev, self.at = ev, at
+        self._columns: dict[str, np.ndarray] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.ev, name)
+
+    def column(self, name: str) -> np.ndarray:
+        if name not in self.RECORDS:
+            return self.ev.column(name)
+        if name not in self._columns:
+            raw = getattr(self.ev.data, name)(self.at)
+            # - as Evaluation.column: payments stay NaN between, held fields are carried over bars with no value
+            self._columns[name] = raw if name == "funding_payment" else forward_filled(np.ascontiguousarray(raw))
+        return self._columns[name]
+
+    def value(self, expr: Expr, keep: bool = False) -> Any:
+        from jet.expressions import Column
+
+        if not any(isinstance(n, Column) and n.name in self.RECORDS for n in expr.nodes()):
+            return self.ev.value(expr, keep)
+        return expr.evaluate(self)
+
+
 class OpenView:
     """
     Values as a decision just after a bar's first update reads them (at(..., after="open")): the bar holds only its
@@ -368,13 +480,13 @@ class OpenView:
         return self._columns["open"]
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
-        from jet.expressions import Array, Binary, Column, Const, Iff, IfHasPosition, InstrumentField, InUniverse, IsIn, Unary  # fmt: skip
+        from jet.expressions import Array, Binary, Column, Const, Iff, IfHasPosition, InstrumentField, InUniverse, IsIn, Time, Unary  # fmt: skip
         from jet.schedules import Schedule
         from jet.sets import Instruments
 
         match expr:
             case Lag():
                 return Lag(expr.x, expr.length).evaluate(self.ev)
-            case Column() | Binary() | Unary() | Iff() | Const() | Array() | IsIn() | InstrumentField() | InUniverse() | Instruments() | Schedule() | IfHasPosition():  # fmt: skip
+            case Column() | Binary() | Unary() | Iff() | Const() | Array() | IsIn() | InstrumentField() | InUniverse() | Instruments() | Schedule() | IfHasPosition() | Time():  # fmt: skip
                 return expr.evaluate(self)
         raise NotImplementedError(f"{expr!r} in a decision at after='open' is not built yet: prices, lag, arithmetic, comparisons and iff are")  # fmt: skip

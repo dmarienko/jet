@@ -88,6 +88,7 @@ catalog = Catalog(
             "capitalization", "fundamental", "asset", "USD", "market cap of the base, the last record before the day"
         ),
         Field("age", "run", "instrument", "ns", "history the row's series holds at a decision"),
+        Field("time", "run", "instrument", "ns", "open time of the bar"),
         Field("symbol", "lookup", "instrument", "", "symbol at its exchange, e.g. BTCUSDT"),
         Field("base", "lookup", "instrument", "", "asset traded, e.g. BTC"),
         Field("quote", "lookup", "instrument", "", "currency prices are in, e.g. USDT"),

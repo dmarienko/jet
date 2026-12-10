@@ -37,16 +37,22 @@ universe >> entry_by(...)                              # - a universe starts a c
 2. Rows of an exchange the lookup has no instruments of (stocks, CFDs) come from the data: the data names its
    `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes (Dmitry,
    2026-12-09: "From the loaded data").
-3. `.if_has_position_then(policy)`: only "wait_for_change", the engine's way, runs (a leaving symbol goes once its
-   position is closed; the reference Qubx runs use it and match). "close" and "wait_for_close" raise until built.
+3. `.if_has_position_then(policy)`: "wait_for_change" (the default; a leaving symbol goes once its position is
+   closed; the reference Qubx runs use it and match) and "close" (at the change, the symbol's orders are cancelled and
+   its position closed at the market, at the change's own time; checked against Qubx, tests/test_leaving.py).
+   "wait_for_close" raises until built. At each universe change, rows delisted within a day of it are left out, as
+   Qubx's set_universe does (Dmitry, 2026-12-10).
 4. `.at(schedule)` over market data: at a time inside bar k, the value of the last bar closed by then (bar k at its
    last second, else bar k - 1), held from bar k on; a non-number keeps the value before.
 5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (Dmitry: the last rate paid, held on every
    bar until the next payment, from the bar the payment falls in) and `capitalization` (Dmitry: per asset, the
    Instrument's underlying, the last record before the bar's day, as Top ranks; `load(..., caps=True)`).
    `funding_payment` (Dmitry: the rate on the bar of each payment, NaN between, Qubx's data type name), so a day's
-   payments are `U.funding_payment.sum("1d")` on any bar length and venue cadence. `x.sum("1d")` sums along time per
-   row; `x.sum(across="symbols")` per bar across the set's rows. A row's asset (per-asset fields) is its Instrument's
+   payments are `U.funding_payment.sum("1d")` on any bar length and venue cadence. `x.sum("1d")`, `x.mean("90d")` and
+   `x.count("24h")`, `x.max / min / std("24h")` along time per row; the same with `across="symbols"` per bar across the
+   set's rows (NaN skipped, as pandas; a count of nothing is 0; std with ddof=1). `x.log()`, `x.ceil()`, `x ** y`,
+   `x.notna()`, `x.isna()`. `U.time` is the bar's open time in ns; `U.listed_at`, `U.delisted_at`
+   read as ns, so `U.time - U.listed_at >= "90d"`. A row's asset (per-asset fields) is its Instrument's
    underlying in Qubx's lookup, no mapping in jet (Dmitry). `open_interest` raises when evaluated: not read yet. The reference cap-ranked universe keeps `top(...)` (its filters are open).
 
 ## Agreed (Dmitry, 2026-12-09) and built: expression methods (phase 2)
@@ -92,7 +98,11 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    (jet.evaluation.OpenView): prices, lag, arithmetic, comparisons, iff, sets, Instrument fields and schedule(...) are
    built; indicators, windows of time and across-symbol methods raise for now. Checked against a Qubx strategy
    reading ohlc[0].close at second 6 (tests/test_after_open.py).
-4. "d" on the row's calendar (sessions) comes after phase 6 (Dmitry, 2026-12-09); "d" is 24 h until then. Case 1 lays
+4. A decision just after a bar's open (after=None, before the first update) reads the bar before, except the fields
+   from records (`funding_rate`, `funding_payment`, `capitalization`), which it reads as of its own time
+   (jet.evaluation.BeforeOpenView): at 00:00:01 it sees the payment made at 00:00:00, as a Qubx strategy does.
+   Checked against Qubx with funding payments every 4 hours (tests/test_funding_open.py).
+5. "d" on the row's calendar (sessions) comes after phase 6 (Dmitry, 2026-12-09); "d" is 24 h until then. Case 1 lays
    its sessions back to back, so a day there is a session already.
 
 

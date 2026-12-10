@@ -132,3 +132,45 @@ class TestGroupedHeld:
             assert level[0, k] == pytest.approx(0.8 * closes[0, k])
         # - 00:59 still reads hour 0's book; 01:43 reads hour 1's, which has not stepped yet
         assert level[0, 59] == pytest.approx(0.8 * closes[0, 44]) and level[0, 103] == 0.0
+
+
+class TestMoreMethods:
+    def test_max_min_std_as_pandas(self):
+        closes = walk(4, 60)
+        ev = evaluated(closes)
+        frame = pd.DataFrame(closes.T)
+        np.testing.assert_allclose(ev.value(U.close.max("10h")), frame.rolling(10, min_periods=1).max().to_numpy().T)
+        np.testing.assert_allclose(ev.value(U.close.min("10h")), frame.rolling(10, min_periods=1).min().to_numpy().T)
+        np.testing.assert_allclose(ev.value(U.close.std("10h")), frame.rolling(10, min_periods=1).std().to_numpy().T)
+        np.testing.assert_allclose(ev.value(U.close.max(across="symbols"))[0], closes.max(axis=0))
+        np.testing.assert_allclose(ev.value(U.close.std(across="symbols"))[0], closes.std(axis=0, ddof=1))
+
+    def test_log_ceil_power_notna(self):
+        x = Array(np.array([[1.0, np.e, -1.0, np.nan]] * 4), "x")
+        ev = evaluated(np.full((4, 4), 100.0))
+        assert (
+            ev.value(x.log())[0, :2].tolist() == pytest.approx([0.0, 1.0]) and np.isnan(ev.value(x.log())[0, 2:]).all()
+        )
+        assert ev.value((x * 2.2).ceil())[0, [0, 2]].tolist() == [3.0, -2.0]
+        assert ev.value(x**2)[0, 2] == 1.0 and ev.value(2**x)[0, 0] == 2.0
+        assert ev.value(x.notna())[0].tolist() == [True, True, True, False]
+        assert ev.value(x.isna())[0].tolist() == [False, False, False, True]
+
+
+class TestLongerBars:
+    def test_hourly_bars_of_minute_data_read_from_the_last_closed_hour(self):
+        # - 1m closes 0, 1, 2, ...: hour h closes at 60 h + 59, and closes at the end of the hour: the decision of its
+        # - last minute (hh:59:59) still reads the hour before
+        closes = np.arange(180, dtype=float)[None, :].repeat(4, axis=0)
+        ev = evaluated(closes, timeframe="1m")
+        hourly = ev.value(U.ohlc("1h").close)
+        assert np.isnan(hourly[0, :60]).all() and hourly[0, 60] == 59.0 and hourly[0, 119] == 59.0
+        assert hourly[0, 120] == 119.0 and hourly[0, 179] == 119.0
+        lagged = ev.value(U.ohlc("1h").close.lag("1h"))
+        assert lagged[0, 120] == 59.0 and np.isnan(lagged[0, 119])
+
+    def test_ewm_as_pandas(self):
+        x = walk(4, 50)
+        ev = evaluated(x)
+        want = pd.DataFrame(x.T).ewm(span=10, adjust=False).mean().to_numpy().T
+        np.testing.assert_allclose(ev.value(Array(x, "x").ewm(span=10)), want, rtol=1e-12)

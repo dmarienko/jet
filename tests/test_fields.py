@@ -63,3 +63,18 @@ class TestFields:
         assert day[0, 23] == pytest.approx(0.0002) and day[0, 24] == pytest.approx(0.0006)
         assert np.isnan(ev.value(U.funding_payment.sum("1d"))[1]).all()
         assert ev.value(U.funding_rate.sum(across="symbols"))[0, 8] == 0.0003
+
+
+class TestTimeMeanCount:
+    def test_time_against_listing_and_windows(self):
+        ev = evaluated()
+        listed = ev.value(U.listed_at)[:, 0]
+        age = ev.value(U.time - U.listed_at)
+        assert age[0, 5] == pd.Timestamp("2024-03-01 05:00").value - listed[0]
+        assert ev.value(U.time - U.listed_at >= "90d")[0, 0]
+        x = Array(np.array([[1.0, np.nan, 3.0, 5.0], [2.0, 4.0, np.nan, np.nan]]).repeat(12, axis=1), "x")
+        assert ev.value(x.mean(across="symbols"))[0, [0, 12, 24]].tolist() == [1.5, 4.0, 3.0]
+        assert ev.value(x.count(across="symbols"))[0, [0, 12, 24]].tolist() == [2.0, 1.0, 1.0]
+        # - along time over the last 24 hourly bars: at bar 30, bars 7-11 hold 1 and bars 24-30 hold 3
+        assert ev.value(x.count("24h"))[0, [11, 23, 30]].tolist() == [12.0, 12.0, 12.0]
+        assert ev.value(x.mean("24h"))[0, 23] == pytest.approx(1.0) and ev.value(x.mean("24h"))[0, 30] == pytest.approx(26 / 12)  # fmt: skip

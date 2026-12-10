@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from numba import njit
 
 from jet.lengths import Length
@@ -121,6 +122,12 @@ class Expr:
     def __ror__(self, other):
         return self._binary("|", other, True)
 
+    def __pow__(self, other):
+        return self._binary("**", other)
+
+    def __rpow__(self, other):
+        return self._binary("**", other, reflected=True)
+
     def __neg__(self):
         return Unary("-", self)
 
@@ -191,9 +198,93 @@ class Expr:
         Sum of the values there are: along time per row over the last `over` (sum("1d")), or per bar across the rows of
         the value's set (sum(across="symbols")).
         """
-        from jet.methods import Sum
+        from jet.methods import Aggregate
 
-        return Sum(self, over, across)
+        return Aggregate(self, "sum", over, across)
+
+    def mean(self, over: str | None = None, across: str | None = None) -> "Expr":
+        """
+        Mean of the values there are, along time (mean("90d")) or across symbols (mean(across="symbols")).
+        """
+        from jet.methods import Aggregate
+
+        return Aggregate(self, "mean", over, across)
+
+    def max(self, over: str | None = None, across: str | None = None) -> "Expr":
+        """
+        Largest value there is, along time (max("24h")) or across symbols (max(across="symbols")).
+        """
+        from jet.methods import Aggregate
+
+        return Aggregate(self, "max", over, across)
+
+    def min(self, over: str | None = None, across: str | None = None) -> "Expr":
+        """
+        Smallest value there is, along time (min("24h")) or across symbols (min(across="symbols")).
+        """
+        from jet.methods import Aggregate
+
+        return Aggregate(self, "min", over, across)
+
+    def std(self, over: str | None = None, across: str | None = None) -> "Expr":
+        """
+        Standard deviation (pandas', ddof=1) of the values there are, along time (std("30d")) or across symbols.
+        """
+        from jet.methods import Aggregate
+
+        return Aggregate(self, "std", over, across)
+
+    def ewm(self, span: float | None = None, alpha: float | None = None, start: float = np.nan) -> "Expr":
+        """
+        Exponentially weighted mean along time, as pandas' ewm(span= or alpha=, adjust=False).mean(), from the first
+        value (or `start`); NaN values are skipped.
+        """
+        from jet.methods import Ewm
+
+        if (span is None) == (alpha is None):
+            raise ValueError("ewm(...) takes span= or alpha=")
+        return Ewm(self, 2.0 / (span + 1.0) if span is not None else float(alpha), start)
+
+    def taker_imbalance(self, period: int) -> "Expr":
+        """
+        The rows' taker imbalance over their last `period` bars (jet.indicators.TakerImbalance), e.g.
+        universe.taker_imbalance(15). Needs the volumes: load(..., volumes=True).
+        """
+        from jet.indicators import TakerImbalance
+
+        return TakerImbalance(period)
+
+    def log(self) -> "Expr":
+        """
+        Natural logarithm (NaN for values not above 0).
+        """
+        return Unary("log", self)
+
+    def ceil(self) -> "Expr":
+        """
+        The smallest whole number not below the value.
+        """
+        return Unary("ceil", self)
+
+    def notna(self) -> "Expr":
+        """
+        True where the value is a number, false where it is NaN.
+        """
+        return Unary("notna", self)
+
+    def isna(self) -> "Expr":
+        """
+        True where the value is NaN.
+        """
+        return Unary("isna", self)
+
+    def count(self, over: str | None = None, across: str | None = None) -> "Expr":
+        """
+        Number of values there are (not NaN), along time (count("24h")) or across symbols (count(across="symbols")).
+        """
+        from jet.methods import Aggregate
+
+        return Aggregate(self, "count", over, across)
 
     def corr(self, other: Any, across: str) -> "Expr":
         """
@@ -285,12 +376,16 @@ class Expr:
             return InstrumentField(name, rows)
         if name == "age":
             return Age(rows)
+        if name == "time":
+            return Time(rows)
         return Column(name, rows)
 
     def ohlc(self, timeframe: str | None = None) -> "Ohlc":
         """
         The rows' whole bars, read by indicators over bars (ta.atr(U.ohlc(), 14)), with their fields:
-        U.ohlc("1d").close. `timeframe` None or the data's: the data's bars.
+        U.ohlc("1h").close. `timeframe` None: the data's bars; a longer one: the data's bars aggregated into it
+        (MarketData.coarse), and what reads only them is computed on them and read at each decision from the last bar
+        closed by then. A series loaded on its own, with its own history, is Bars(timeframe, symbol).
         """
         return Ohlc(self, timeframe)
 
@@ -384,7 +479,7 @@ class Binary(Expr):
     Example: close > ta.ema(close, 48)
     """
 
-    op: str  # - operator, one of + - * / < <= > >= == != & |
+    op: str  # - operator, one of + - * / ** < <= > >= == != & |
     left: Expr  # - left operand
     right: Expr  # - right operand
 
@@ -396,6 +491,7 @@ class Binary(Expr):
         "<": operator.lt,
         "==": operator.eq,
         "!=": operator.ne,
+        "**": operator.pow,
         "<=": operator.le,
         ">": operator.gt,
         ">=": operator.ge,
@@ -419,7 +515,7 @@ class Unary(Expr):
     A value negated (-x), its absolute value (abs(x)) or, for true / false values, inverted (~x).
     """
 
-    op: str  # - "-" for negation, "~" for logical not, "abs" for the absolute value
+    op: str  # - "-" negation, "~" logical not, "abs", "log", "ceil", "notna", "isna"
     operand: Expr  # - value to negate or invert
 
     def evaluate(self, data: Any) -> Any:
@@ -429,6 +525,16 @@ class Unary(Expr):
                 return -value
             case "abs":
                 return np.abs(value)
+            case "log":
+                with np.errstate(all="ignore"):
+                    v = np.asarray(value, dtype=np.float64)
+                    return np.where(v > 0, np.log(np.where(v > 0, v, 1.0)), np.nan)
+            case "ceil":
+                return np.ceil(np.asarray(value, dtype=np.float64))
+            case "notna" | "isna":
+                v = np.asarray(value)
+                known = np.ones(v.shape, dtype=np.bool_) if v.dtype == np.bool_ else ~np.isnan(v.astype(np.float64))
+                return known if self.op == "notna" else ~known
             case _:
                 return ~value
 
@@ -436,7 +542,13 @@ class Unary(Expr):
         return (self.operand,)
 
     def __repr__(self) -> str:
-        return f"abs({self.operand!r})" if self.op == "abs" else f"{self.op}{self.operand!r}"
+        match self.op:
+            case "-" | "~":
+                return f"{self.op}{self.operand!r}"
+            case "abs":
+                return f"abs({self.operand!r})"
+            case _:
+                return f"{self.operand!r}.{self.op}()"
 
 
 @dataclass(eq=False)
@@ -519,6 +631,7 @@ class Column(Expr):
     name: str  # - name of the column: "open", "high", "low", "close", "volume" or "bought_volume"
     rows: Any = None  # - set the column is read off (None: the strategy's universe)
     timeframe: Any = None  # - timeframe of the bars (None: the data's)
+    symbol: str | None = None  # - one symbol's bars (Bars), the same value on every row (None: each row's own)
 
     def evaluate(self, data: Any) -> np.ndarray:
         from jet.marketdata import catalog
@@ -532,6 +645,8 @@ class Column(Expr):
         return () if self.rows is None else (self.rows,)
 
     def __repr__(self) -> str:
+        if self.symbol is not None:
+            return f"Bars({self.timeframe.text!r}, {self.symbol!r}).{self.name}"
         return self.name if self.rows is None else f"{self.rows!r}.{self.name}"
 
 
@@ -571,11 +686,11 @@ class Ohlc(Expr):
     @staticmethod
     def check(timeframe: Any, data: Any, what: str) -> None:
         """
-        Raises an error when bars of `timeframe` are not the data's: only one row's bars of another timeframe are read
-        (U["BTCUSDT"].ohlc("1d")).
+        Raises an error when bars of `timeframe` reach an evaluation on other bars: an expression mixing them with the
+        data's bars in one value (the parts reading only `timeframe` are computed on their own bars).
         """
         if timeframe is not None and Length.of(timeframe).ns != data.bar_ns:
-            raise NotImplementedError(f"{what}: bars of {timeframe} over a set on {Length.of(data.bar_ns).text} data. Only one row's bars of another timeframe are read, e.g. U['BTCUSDT'].ohlc('1d')")  # fmt: skip
+            raise NotImplementedError(f"{what}: bars of {timeframe} mixed with the data's bars in one value; compute the {timeframe} part on its own (it is read at each decision from its last closed bar)")  # fmt: skip
 
     def __repr__(self) -> str:
         rows = "" if self.rows is None else f"{self.rows!r}."
@@ -605,12 +720,33 @@ class Age(Expr):
 
 
 @dataclass(eq=False)
+class Time(Expr):
+    """
+    The bar's open time in ns, read off a set: U.time - U.listed_at >= "90d".
+    """
+
+    rows: Any = None  # - set the field is read off
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        return np.asarray(data.grid, dtype=np.float64)[None, :]
+
+    def children(self) -> tuple[Expr, ...]:
+        return () if self.rows is None else (self.rows,)
+
+    def __repr__(self) -> str:
+        return f"{self.rows!r}.time"
+
+
+@dataclass(eq=False)
 class InstrumentField(Expr):
     """
     A field of each row's Qubx Instrument, the same at every bar: U.base, U.listed_at.
 
-    Rows of the data with no Instrument read None.
+    Rows of the data with no Instrument read None. Times (listed_at, delisted_at, expiry) read as ns, NaN for none, so
+    they compare with U.time.
     """
+
+    TIMES = ("listed_at", "delisted_at", "expiry")  # - fields read as ns
 
     name: str  # - field of Qubx's Instrument, e.g. "base"
     rows: Any = None  # - set the field is read off
@@ -620,6 +756,9 @@ class InstrumentField(Expr):
         for i in data.instruments():
             v = None if i is None else getattr(i, self.name)
             values.append(v.name if self.name == "market_type" and v is not None else v)
+        if self.name in self.TIMES:
+            ns = np.array([np.nan if x is None else float(pd.Timestamp(x).tz_localize(None).value if pd.Timestamp(x).tzinfo else pd.Timestamp(x).value) for x in values])  # fmt: skip
+            return np.broadcast_to(ns[:, None], (data.n_symbols, data.bars))
         out = np.empty(len(values), dtype=object)
         out[:] = values
         return np.broadcast_to(out[:, None], (data.n_symbols, data.bars))
@@ -656,9 +795,10 @@ class IfHasPosition(Expr):
     """
     A universe with what happens to a position whose symbol leaves it, by Qubx's RemovalPolicy names.
 
-      1. "wait_for_change": the symbol leaves once its position is closed. The engine's way: the reference Qubx runs
-         with wait_for_change are matched fill for fill.
-      2. "close" and "wait_for_close": not built in the engine yet.
+      1. "wait_for_change" (the default): the symbol leaves once its position is closed. The reference Qubx runs with
+         wait_for_change are matched fill for fill.
+      2. "close": at the change, the symbol's orders are cancelled and its position is closed at the market.
+      3. "wait_for_close": not built in the engine yet.
     """
 
     x: Expr  # - the universe
@@ -825,13 +965,16 @@ class Buckets(Expr):
 
 class Bars:
     """
-    One symbol's bars of another timeframe, read from the data's series (MarketData.series).
+    One symbol's bars of another timeframe: the symbol's series loaded with the data (MarketData.series), else the
+    data's own bars of the symbol aggregated into that timeframe (MarketData.coarse).
 
-    Values over these bars are computed on their own grid. At each decision they are read as of the last bar finished
-    by then.
+    Values over these bars are computed on their own grid (fields, ta indicators, arithmetic, lag, ewm, ...). At each
+    decision they are read as of the last bar finished by then, the same value on every row.
 
-    Example: Bars("1d", symbol="BTCUSDT").close
+    Example: Bars("1d", symbol="BTCUSDT").close, written U["BTCUSDT"].ohlc("1d").close
     """
+
+    FIELDS = ("open", "high", "low", "close", "volume", "bought_volume", "quote_volume")  # - fields read off the bars
 
     timeframe: Length  # - timeframe of the bars, e.g. "1d"
     symbol: str  # - symbol whose bars are read
@@ -840,15 +983,19 @@ class Bars:
         self.timeframe = Length(timeframe)
         self.symbol = symbol
 
-    @property
-    def close(self) -> "SeriesColumn":
-        return SeriesColumn(self, "close")
+    def __getattr__(self, name: str) -> "Column":
+        if name not in self.FIELDS:
+            raise AttributeError(f"bars have no field {name!r}. Their fields: {', '.join(self.FIELDS)}")
+        return Column(name, None, self.timeframe, self.symbol)
+
+    def __dir__(self) -> list[str]:
+        return sorted({*super().__dir__(), *self.FIELDS})
 
     def ret(self, length: str) -> "SeriesExpr":
         """
         The close over the close `length` earlier, minus 1, counted in the series' bars.
         """
-        return SeriesRet(self.close, length)
+        return SeriesRet(SeriesColumn(self, "close"), length)
 
 
 class SeriesExpr(Expr):

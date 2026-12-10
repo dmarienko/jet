@@ -7,6 +7,7 @@ or over the strategy's universe when the value reads no set. A method with a win
 """
 
 import datetime
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -177,35 +178,78 @@ class Several(tuple):
 
 
 @dataclass(eq=False)
-class Sum(Expr):
+class Aggregate(Expr):
     """
-    A sum of the values there are (NaN skipped): per row along time over the bars of the last `over`, or per bar across
-    the rows of the value's set (across="symbols"). NaN where there is none.
+    A sum, mean, count, max, min or std of the values there are (NaN skipped, as pandas): per row along time over the
+    bars of the last `over`, or per bar across the rows of the value's set (across="symbols"). With no value the result
+    is NaN, and a count is 0. std is pandas' (ddof=1): NaN with fewer than 2 values. A true / false value counts as
+    1 / 0 and every row of it is counted.
     """
 
-    x: Expr  # - value summed
+    x: Expr  # - value aggregated
+    how: str  # - "sum", "mean", "count", "max", "min" or "std"
     over: Any = None  # - window of time, e.g. "1d" (None: across symbols)
-    across: str | None = None  # - "symbols" to sum across rows
+    across: str | None = None  # - "symbols" to aggregate across rows
 
     def __post_init__(self) -> None:
         self.over = Length.of(self.over)
         if self.across is not None:
-            Across.check(self.across, "sum")
+            Across.check(self.across, self.how)
         if (self.over is None) == (self.across is None):
-            raise ValueError('sum(...) is either along time, sum("1d"), or across symbols, sum(across="symbols")')
+            raise ValueError(f"{self.how}(...) is either along time, {self.how}(\"1d\"), or across symbols, {self.how}(across=\"symbols\")")  # fmt: skip
 
     def evaluate(self, data: Any) -> np.ndarray:
         if self.across:
             v = Across.values(data, self.x)
-            return np.where((~np.isnan(v)).any(axis=0), np.nansum(v, axis=0), np.nan)[None, :]
+            known = ~np.isnan(v)
+            count = known.sum(axis=0).astype(np.float64)
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                match self.how:
+                    case "count":
+                        out = count
+                    case "sum":
+                        out = np.where(count > 0, np.nansum(v, axis=0), np.nan)
+                    case "mean":
+                        out = np.where(count > 0, np.nansum(v, axis=0) / count, np.nan)
+                    case "max":
+                        out = np.nanmax(v, axis=0)
+                    case "min":
+                        out = np.nanmin(v, axis=0)
+                    case _:
+                        out = np.where(count > 1, np.nanstd(v, axis=0, ddof=1), np.nan)
+            return out[None, :]
         v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
-        return pd.DataFrame(v.T).rolling(self.over.bars(data.bar_ns), min_periods=1).sum().to_numpy().T
+        rolling = pd.DataFrame(v.T).rolling(self.over.bars(data.bar_ns), min_periods=0 if self.how == "count" else 1)
+        return getattr(rolling, self.how)().to_numpy().T
 
     def children(self) -> tuple[Expr, ...]:
         return (self.x,)
 
     def __repr__(self) -> str:
-        return f"{self.x!r}.sum({self.over!r})" if self.over is not None else f"{self.x!r}.sum(across='symbols')"
+        return f"{self.x!r}.{self.how}({self.over!r})" if self.over is not None else f"{self.x!r}.{self.how}(across='symbols')"  # fmt: skip
+
+
+@dataclass(eq=False)
+class Ewm(Expr):
+    """
+    Per row along time, the exponentially weighted mean as pandas' ewm(adjust=False).mean(): s = (1 - alpha) * s +
+    alpha * x at each value, starting at the first value (or at `start`); a NaN value keeps s (pandas' ignore_na=True).
+    """
+
+    x: Expr  # - value smoothed
+    alpha: float  # - weight of the newest value, 2 / (span + 1) for a span
+    start: float = np.nan  # - value before the first (NaN: the first value)
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        v = np.ascontiguousarray(np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars)))  # fmt: skip
+        return ewm_kernel(v, float(self.alpha), float(self.start))
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x,)
+
+    def __repr__(self) -> str:
+        return f"{self.x!r}.ewm(alpha={self.alpha})"
 
 
 @dataclass(eq=False)
@@ -494,4 +538,19 @@ def along_groups(v, group, n_groups, how, alpha, start):
                     state[g] = x if np.isnan(s) else s + x
                 count[g] += 1
             out[c, k] = count[g] if how == 4 else state[g]
+    return out
+
+
+@njit(cache=True)
+def ewm_kernel(v, alpha, start):
+    # - per row along time: s = (1 - alpha) * s + alpha * x at each value (pandas' order), NaN values keep s
+    rows, bars = v.shape
+    out = np.full((rows, bars), np.nan)
+    for c in range(rows):
+        s = start
+        for k in range(bars):
+            x = v[c, k]
+            if not np.isnan(x):
+                s = x if np.isnan(s) else (1.0 - alpha) * s + alpha * x
+            out[c, k] = s
     return out

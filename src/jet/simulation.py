@@ -13,8 +13,8 @@ from jet.chain import Chain
 from jet.data import MarketData
 from jet.engine.core import Engine, RunInputs
 from jet.engine.exchange import Bars, FundingRecords, Venue
-from jet.evaluation import Evaluation, OpenView
-from jet.expressions import Age, Expr, IfHasPosition, PositionValue
+from jet.evaluation import BeforeOpenView, Evaluation, OpenView
+from jet.expressions import Age, Column, Expr, IfHasPosition, PositionValue
 from jet.indicators import Qubx, QubxOutput, TakerImbalance
 from jet.lengths import Length
 from jet.result import Result, Results
@@ -129,6 +129,17 @@ class Simulator:
         stop = data.grid[-1] + 1 if s.stop is None else self._time(s.stop)
         open_at, open_on, enter_on, after_at, after_on = self._entry_decisions(strategy, stop)
         open_rules = rules
+        if open_on.any() and any(
+            isinstance(n, Column) and n.name in BeforeOpenView.RECORDS
+            for e in strategy.expressions()
+            for n in e.nodes()
+        ):
+            # - the same rules on values as a decision just after a bar's open reads them: records as of its time
+            whole, self._ev = self._ev, BeforeOpenView(self._ev, open_at)
+            try:
+                open_rules = tactic.rules(self, strategy)
+            finally:
+                self._ev = whole
         if after_on.any():
             # - the same rules on values as a decision just after a bar's first update reads them
             whole, self._ev = self._ev, OpenView(self._ev)
@@ -160,6 +171,7 @@ class Simulator:
             capital=s.capital,
             start_symbols=np.array([data.symbols.index(c) for c in s.instruments], dtype=np.int64),
             universe_slot=int((self._ev.offsets <= self._universe_at(strategy)).sum()),
+            universe_at=self._universe_at(strategy),
             universe_changes=np.concatenate([[True], (rules.universe[1:] != rules.universe[:-1]).any(axis=1)]),
             warmup=self._warmup_ns(),
             decide_at=self.decide_at(),
@@ -170,6 +182,12 @@ class Simulator:
             after_at=after_at,
             after_on=after_on,
             open_rules=open_rules,
+            close_leaving=int(
+                any(
+                    isinstance(n, IfHasPosition) and n.policy == "close"
+                    for n in (strategy.universe.nodes() if strategy.universe is not None else ())
+                )
+            ),
         )
 
     def _calendar_days(self, strategy: Slots) -> None:
@@ -296,6 +314,38 @@ class Simulator:
         # - a decision falls at the last second of its bar, as Qubx's schedule "<timeframe> -1s" fires
         return self.data.bar_ns - self.SECOND
 
+    def _without_delisting(self, strategy: Slots, mask: np.ndarray, first: int) -> np.ndarray:
+        """
+        The universe without the rows delisted within a day of each universe change, as Qubx's set_universe leaves them
+        out (DelistingDetector, delisting_check_days=1; Dmitry, 2026-12-10).
+
+          1. The changes: the times of the universe's .at(...) schedules and a Top's rebuilds, else the run's first bar.
+          2. A change at time T applies from the bar T falls in until the next change. A row delisted at or before
+             T + 1 day is out under it.
+          3. Rows with no Instrument, or not delisted, are kept.
+        """
+        data = self.data
+        delisted = np.array([np.nan if i is None or i.delisted_at is None else float(self._ns(i.delisted_at)) for i in data.instruments()])  # fmt: skip
+        if np.isnan(delisted).all():
+            return mask
+        times: list[int] = []
+        for n in strategy.universe.nodes():
+            match n:
+                case Held():
+                    times += n.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1).tolist()
+                case Top():
+                    times += [t.value for t in n.lists]
+        changes = np.unique(np.array(times or [int(data.grid[first])], dtype=np.int64))
+        j = np.searchsorted(changes, data.grid + data.bar_ns, side="left") - 1
+        when = changes[np.maximum(j, 0)]
+        out = ~(delisted[:, None] <= (when + MarketData.DAY_NS)[None, :])
+        return np.asarray(mask, dtype=np.bool_) & out
+
+    @staticmethod
+    def _ns(t: Any) -> int:
+        ts = pd.Timestamp(t)
+        return (ts.tz_convert(None) if ts.tzinfo else ts).value
+
     def _universe_at(self, strategy: Slots) -> int:
         """
         Time into a bar (ns) when a change of the universe applies: a Top's time of day, the time into the bar of an
@@ -373,8 +423,8 @@ class Simulator:
         ):
             raise NotImplementedError("a universe over values read at decisions is not built yet")
         for n in () if strategy.universe is None else strategy.universe.nodes():
-            if isinstance(n, IfHasPosition) and n.policy != "wait_for_change":
-                raise NotImplementedError(f"if_has_position_then({n.policy!r}) is not built in the engine: a symbol leaving with a position leaves once the position is closed (Qubx's 'wait_for_change')")  # fmt: skip
+            if isinstance(n, IfHasPosition) and n.policy == "wait_for_close":
+                raise NotImplementedError("if_has_position_then('wait_for_close') is not built in the engine: 'wait_for_change' (the default) and 'close' are")  # fmt: skip
         key = ("evaluation", id(strategy.universe))
         if key in self._cache:
             sources, ev = self._cache[key]
@@ -383,7 +433,7 @@ class Simulator:
         else:
             universe = np.ones((self.data.n_symbols, self.data.bars), dtype=np.bool_)
             if strategy.universe is not None:
-                universe = Instruments.mask_of(self.data, strategy.universe)
+                universe = self._without_delisting(strategy, Instruments.mask_of(self.data, strategy.universe), first)
             ev = Evaluation(
                 self.data, universe, first, tuple(self.data.symbols.index(c) for c in s.instruments), offsets,
                 self._universe_at(strategy), self._warmup_ns(), self.decide_at(), indicators,

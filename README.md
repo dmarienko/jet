@@ -64,7 +64,8 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
   symbol, a series of lists by date, or a true / false frame of dates by symbols: each list holds from its date to the
   next); joined with `U + V`. A set, or any true / false value over one, is a universe: `universe >> entry_by(...)`,
   held at times with `.at(schedule)` (Qubx's schedule format), `.if_has_position_then("wait_for_change")` (the
-  engine's way; "close" and "wait_for_close" raise until built).
+  default) or `("close")` ("wait_for_close" raises until built); rows delisted within a day of a universe change are
+  left out, as Qubx's set_universe does.
 - Fields are read only off a set (`jet.marketdata.catalog`, listed by `dir(U)`; a typo raises naming the closest):
   `U.close`, `universe.high`, `universe.age`, `U.base`, `U.listed_at` (the row's Qubx Instrument), `U.ohlc()` for
   indicators over whole bars, `U["BTCUSDT"].ohlc("1d").close` for one row's bars of another timeframe. `quote_volume` (load(quote_volume=True)),
@@ -77,7 +78,8 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
   their own grid. Expressions are kept in dicts and sets by identity.
 - Methods as pandas names them (`jet.methods`): across the rows of the value's set at each bar,
   `x.median(across="symbols")`, `x.rank(across="symbols", desc=, method=, pct=)`, `x.quantile(q, across="symbols")`,
-  `x.corr(y, across="symbols")`, `x.sum(across="symbols")`; along time per row, `x.sum("1d")`, `x.quantile(q, over="30d")`, `x.ffill()`,
+  `x.corr(y, across="symbols")`, `x.sum / mean / count / max / min / std(across="symbols")`; along time
+  per row, `x.sum / mean / count / max / min / std("1d")`, `x.log()`, `x.ceil()`, `x ** y`, `x.notna()`, `x.isna()`, `x.quantile(q, over="30d")`, `x.ffill()`,
   `x.between_time("09:30", "16:00", tz=...)`, `x.clip(lower, upper)`; both pooled,
   `x.quantile((1/3, 2/3), over="30d", across="symbols", min_count=, min_period="30d")` (a tuple of levels gives a
   tuple of quantiles computed together); `x.groupby("base").max()` (across rows with one Instrument field: all, any,

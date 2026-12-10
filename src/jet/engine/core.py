@@ -28,16 +28,22 @@ from jet.engine.exchange import (
     Bars,
     FundingRecords,
     Exchange,
+    OrderKind,
     Pending,
     Venue,
     book,
     can_fill,
+    cancel_all,
     charge_funding,
     equity,
     leave,
     match,
+    on_grid,
+    place,
     reorder,
 )
+
+LEAVE_TAG = 99  # - tag of the market order closing a position whose symbol leaves the universe (policy "close")
 
 
 @njit(cache=True)
@@ -145,12 +151,14 @@ def update(ex, v, bars, state, rules, prices, c, k, u, on_fill):
 
 # - not cached: numba cannot cache a function that takes jitted functions (the tactic's)
 @njit
-def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, on_join, on_leave):
+def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, close_leaving, t_change, on_join, on_leave):
     """
     Applies bar k's universe, as Qubx's set_universe does.
 
       1. Symbols join. Their data comes from their first update from now on.
-      2. A symbol asked to leave goes now when flat, else once flat (the tactic then calls `leave`).
+      2. A symbol asked to leave goes now when flat. With a position: with `close_leaving`, its orders are cancelled
+         and the position is closed at the market, and it goes now (Qubx's "close"); else it goes once flat (the tactic
+         then calls `leave`; Qubx's "wait_for_change", as the reference runs).
       3. Each step rebuilds the iterator's order.
 
     A joining symbol's stream starts with its warmup history, the bars opening from `warmup` before its first update,
@@ -180,7 +188,16 @@ def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, on_join, on
         if want:
             ex.leaving[c] = 0
         elif ex.member[c] == 1 and ex.leaving[c] == 0:
-            if ex.qty[c] != 0.0:
+            if ex.qty[c] != 0.0 and close_leaving == 1:
+                cancel_all(ex, c)
+                to_trade = on_grid(-ex.qty[c], v.lot_scale[c], False)
+                if to_trade != 0.0:
+                    # - at the change's own time, at the quote before the bar's next update (as Qubx's scheduled change)
+                    place(ex, v, c, OrderKind.MARKET, to_trade, 0.0, LEAVE_TAG, 0, False, t_change)
+                leave(ex, c)
+                on_leave(ex, v, state, rules, c)
+                n_left += 1
+            elif ex.qty[c] != 0.0:
                 ex.leaving[c] = 1
             else:
                 leave(ex, c)
@@ -201,7 +218,7 @@ def wants_change(ex, rules, k):
 # - not cached: numba's cache fails to store a function that takes jitted functions as arguments (KeyError and
 # - ReferenceError on saving its index, measured). The functions it calls are cached.
 @njit(nogil=True)
-def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, decide_at, decide_on, enter_on, open_at, open_on, after_at, after_on, open_rules, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
+def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes, warmup, decide_at, decide_on, enter_on, open_at, open_on, after_at, after_on, open_rules, close_leaving, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
     """
     Runs the bars from `bars.first`.
 
@@ -245,7 +262,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
                 fi += 1
             if ex.popped[0] < 0:
                 hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k, t_open)
-            decide(ex, v, state, rules, k - 1, t_open, True)
+            decide(ex, v, state, open_rules, k - 1, t_open, True)
         # - the funding records in this bar, before its first update, each at its own time
         while fi < len(f_bar) and f_bar[fi] <= k:
             c = f_symbol[fi]
@@ -261,7 +278,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
                     ex.next_time[x] = next_update(bars, x, k, u)
                     ex.popped[0] = x
                     ex.popped_time[0] = t_slot
-                change_universe(ex, v, bars, state, rules, k, u, warmup, joined, on_join, on_leave)
+                change_universe(ex, v, bars, state, rules, k, u, warmup, joined, close_leaving, b_time[k] + universe_at, on_join, on_leave)  # fmt: skip
             x = ex.popped[0]
             if x >= 0 and ex.popped_time[0] == t_slot:
                 ex.popped[0] = -1
@@ -320,6 +337,7 @@ class RunInputs:
     capital: float  # - starting cash
     start_symbols: np.ndarray  # - symbols in the universe before its first change (Qubx's simulate(instruments=...))
     universe_slot: int  # - index (0-3) of the bar update before which a universe change applies
+    universe_at: int  # - time into the bar (ns) of a universe change
     universe_changes: np.ndarray  # - 1 for bars whose universe differs from the previous bar's
     warmup: int  # - history (ns) loaded for a symbol joining the universe
     decide_at: int  # - time (ns) after the bar open when the decision runs
@@ -329,7 +347,9 @@ class RunInputs:
     open_on: np.ndarray  # - 1 for bars with an open decision, which reads the bar before
     after_at: int  # - time (ns) after the bar open of the after-open decisions (-1: none)
     after_on: np.ndarray  # - 1 for bars with an after-open decision, which reads the bar's open
-    open_rules: Any  # - the tactic's rules on values as an after-open decision reads them (the run's rules if none)
+    # - the tactic's rules on values as an open or after-open decision reads them (the run's rules when the same)
+    open_rules: Any
+    close_leaving: int  # - 1: a symbol leaving the universe with a position is closed at the market (Qubx's "close")
 
 
 @dataclass
@@ -362,9 +382,9 @@ class Engine:
         reorder(ex)
         out_equity = np.full(x.bars.close.shape[0], np.nan)
         run(
-            ex, x.venue, x.bars, x.funding, state, x.rules, x.universe_slot, x.universe_changes, x.warmup, x.decide_at, x.decide_on,
-            x.enter_on, x.open_at, x.open_on, x.after_at, x.after_on, x.open_rules, out_equity,
+            ex, x.venue, x.bars, x.funding, state, x.rules, x.universe_slot, x.universe_at, x.universe_changes, x.warmup, x.decide_at, x.decide_on,
+            x.enter_on, x.open_at, x.open_on, x.after_at, x.after_on, x.open_rules, x.close_leaving, out_equity,
             tactic.on_join, tactic.on_leave, tactic.on_fill, tactic.decide,
         )  # fmt: skip
-        tags = {t.value: t.name.lower() for t in tactic.Tag}
+        tags = {t.value: t.name.lower() for t in tactic.Tag} | {LEAVE_TAG: "leave"}
         return EngineOutput(ex.fills[: int(ex.n_fills[0])], out_equity, ex.counts, tags, ex.paid[: int(ex.n_paid[0])])

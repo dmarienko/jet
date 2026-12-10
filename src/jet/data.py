@@ -77,6 +77,8 @@ class MarketData:
     grid: np.ndarray = field(init=False)  # - bar open times in ns, derived from start and timeframe
     bar_ns: int = field(init=False)  # - bar length in ns
     _instruments: list | None = field(default=None, init=False)  # - each row's Instrument, kept once looked up
+    _columns: dict = field(default_factory=dict, init=False)  # - columns as expressions read them, kept once made
+    _coarse: dict = field(default_factory=dict, init=False)  # - the data's bars aggregated by timeframe, kept once made
 
     DAY_NS = 86_400 * 1_000_000_000  # - one day in ns
 
@@ -116,6 +118,84 @@ class MarketData:
         """
         return expr.evaluate(self)
 
+    def coarse(self, timeframe: Any) -> "MarketData":
+        """
+        The data's bars aggregated into bars of `timeframe`, a whole number of the data's bars, as Qubx's simulator
+        builds a strategy's longer bars from the data's: open the first, high the highest, low the lowest, close the
+        last, volumes summed; NaN where no bar of the data falls in. Kept once made.
+        """
+        tf = Length.of(timeframe)
+        tf.bars(self.bar_ns)
+        if tf.ns not in self._coarse:
+            start = int(self.grid[0] - self.grid[0] % tf.ns)
+            idx = (self.grid - start) // tf.ns
+            n = int(idx[-1]) + 1
+
+            def agg(a: np.ndarray | None, how: str) -> np.ndarray | None:
+                if a is None:
+                    return None
+                g = pd.DataFrame(a.T).groupby(idx)
+                r = g.sum(min_count=1) if how == "sum" else getattr(g, how)()
+                out = np.full((self.n_symbols, n), np.nan)
+                out[:, r.index.to_numpy()] = r.to_numpy().T
+                return out
+
+            self._coarse[tf.ns] = MarketData(
+                pd.Timestamp(start), tf.text, self.symbols, agg(self.open, "first"), agg(self.high, "max"),
+                agg(self.low, "min"), agg(self.close, "last"), self.tick_size, self.lot_size, self.min_size,
+                self.min_notional, volume=agg(self.volume, "sum"), bought_volume=agg(self.bought_volume, "sum"),
+                quote_volume=agg(self.quote_volume, "sum"), aux=self.aux, exchange=self.exchange,
+                market_type=self.market_type, quote=self.quote, calendar=self.calendar,
+            )  # fmt: skip
+        return self._coarse[tf.ns]
+
+    def one_series(self, symbol: str, timeframe: Any) -> "MarketData":
+        """
+        One symbol's bars of `timeframe` as data of one row: its series loaded with the data (`series`), with its own
+        history, else the data's row of the symbol aggregated (coarse).
+        """
+        tf = Length.of(timeframe)
+        frame = self.series.get((symbol, tf.text))
+        if frame is None:
+            if symbol not in self.symbols:
+                raise KeyError(f"Bars({tf.text!r}, {symbol!r}): no such series in the data and no row of {symbol} to make it from")  # fmt: skip
+            whole, c = self.coarse(tf), self.symbols.index(symbol)
+            pick = lambda a: None if a is None else a[c : c + 1]  # noqa: E731
+            return MarketData(
+                pd.Timestamp(int(whole.grid[0])), tf.text, [symbol], pick(whole.open), pick(whole.high), pick(whole.low),
+                pick(whole.close), whole.tick_size[c : c + 1], whole.lot_size[c : c + 1], whole.min_size[c : c + 1],
+                whole.min_notional[c : c + 1], volume=pick(whole.volume), bought_volume=pick(whole.bought_volume),
+                quote_volume=pick(whole.quote_volume), exchange=self.exchange,
+            )  # fmt: skip
+        times = pd.DatetimeIndex(frame.index)
+        grid = pd.date_range(times[0], times[-1], freq=pd.Timedelta(tf.ns, "ns"))
+        f = frame.reindex(grid)
+        col = lambda k: None if k not in f else f[k].to_numpy(np.float64)[None, :]  # noqa: E731
+        one = np.ones(1)
+        return MarketData(grid[0], tf.text, [symbol], col("open"), col("high"), col("low"), col("close"), one, one, one, one, volume=col("volume"), quote_volume=col("quote_volume"))  # fmt: skip
+
+    def column(self, name: str) -> np.ndarray:
+        """
+        (symbols, bars) a field as expressions read it: each row's last value carried over bars with no value, except
+        funding_payment (NaN between payments). Kept once made.
+        """
+        if name not in self._columns:
+            from jet.evaluation import forward_filled
+
+            match name:
+                case "funding_payment":
+                    self._columns[name] = self.funding_payment()
+                    return self._columns[name]
+                case "funding_rate" | "capitalization":
+                    raw = getattr(self, name)()
+                case _:
+                    raw = getattr(self, name)
+                    if raw is None:
+                        reads = "quote_volume=True" if name == "quote_volume" else "volumes=True"
+                        raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
+            self._columns[name] = forward_filled(np.ascontiguousarray(raw))
+        return self._columns[name]
+
     def instruments(self) -> list[Any]:
         """
         Each row's Qubx Instrument:
@@ -143,36 +223,44 @@ class MarketData:
             self._instruments = out
         return self._instruments
 
-    def funding_rate(self) -> np.ndarray:
+    def funding_rate(self, at: int | None = None) -> np.ndarray:
         """
         (symbols, bars) the last funding rate paid, held on every bar until the next payment, from the bar the payment
-        falls in; NaN before the first (Dmitry, 2026-12-10).
+        falls in; NaN before the first (Dmitry, 2026-12-10). With `at`, as funding_payment(at).
         """
-        return pd.DataFrame(self.funding_payment().T).ffill().to_numpy().T
+        return pd.DataFrame(self.funding_payment(at).T).ffill().to_numpy().T
 
-    def funding_payment(self) -> np.ndarray:
+    def funding_payment(self, at: int | None = None) -> np.ndarray:
         """
         (symbols, bars) the funding rate of each payment on the bar the payment falls in, NaN on the other bars.
+
+        With `at` (ns into a bar), as a decision `at` into the next bar reads them (at(...) just after a bar's open):
+        index j holds the payments after grid[j] + at, up to grid[j + 1] + at.
         """
         if self.funding is None:
             raise ValueError("funding_rate reads the funding payments: load(..., funding=True)")
         f = self.funding
         out = np.full((self.n_symbols, self.bars), np.nan)
-        k = np.searchsorted(self.grid, f.time, side="right") - 1
+        if at is None:
+            k = np.searchsorted(self.grid, f.time, side="right") - 1
+        else:
+            k = np.searchsorted(self.grid + self.bar_ns + at, f.time, side="left")
         inside = (k >= 0) & (k < self.bars)
         # - records are in time order, so a later payment in the same bar is written last
         out[f.symbol[inside], k[inside]] = f.rate[inside]
         return out
 
-    def capitalization(self) -> np.ndarray:
+    def capitalization(self, at: int | None = None) -> np.ndarray:
         """
         (symbols, bars) each row's asset's market cap: on every bar of a day, the last record before the day starts
         (as Top ranks), the asset being the Instrument's underlying (PEPE for 1000PEPEUSDT). Read from aux "caps".
+        With `at`, index j holds the value of the day of grid[j + 1] + at, as a decision then reads it.
         """
         caps = self.aux.get("caps")
         if caps is None:
             raise ValueError("capitalization reads the market caps: load(..., caps=True, aux=<storage>)")
-        day_start = self.grid - self.grid % self.DAY_NS
+        when = self.grid if at is None else self.grid + self.bar_ns + at
+        day_start = when - when % self.DAY_NS
         out = np.full((self.n_symbols, self.bars), np.nan)
         by_asset = {a: g for a, g in caps.groupby("asset")}
         for c, i in enumerate(self.instruments()):

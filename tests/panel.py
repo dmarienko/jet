@@ -15,6 +15,7 @@ from qubx.core.lookups import lookup
 from qubx.data.storages.handy import HandyStorage
 
 from jet import Chain, MarketData, SimulationSettings, Simulator
+from jet.data import Funding
 
 
 @dataclass
@@ -38,6 +39,7 @@ class Panel:
     maker: float = 0.0002  # - maker fee as a fraction (0.0002 is 0.02%)
     taker: float = 0.0005  # - taker fee as a fraction
     warmup: str | None = None  # - history Jet loads before a symbol joins (None for Qubx's default)
+    funding_hours: int | None = None  # - hours between made-up funding payments (None: no funding)
 
     @property
     def instruments(self) -> list[Instrument]:
@@ -74,6 +76,27 @@ class Panel:
             out[sym] = frame
         return out
 
+    def funding(self) -> dict[str, pd.DataFrame]:
+        """
+        Made-up funding payments per symbol, every `funding_hours` from the start, each 20 ms after the hour as venues
+        record them: funding_rate and funding_interval_hours, indexed by payment time.
+        """
+        if self.funding_hours is None:
+            return {}
+        rng = np.random.default_rng(self.seed + 1)
+        times = pd.date_range(self.start, periods=self.hours // self.funding_hours + 1, freq=f"{self.funding_hours}h")
+        times = times[times <= self.grid[-1]] + pd.Timedelta("20ms")
+        return {
+            s: pd.DataFrame(
+                {
+                    "funding_rate": rng.normal(0.0, 0.0003, len(times)).round(6),
+                    "funding_interval_hours": self.funding_hours,
+                },
+                index=times,
+            )  # fmt: skip
+            for s in self.symbols
+        }
+
     def market_data(self) -> MarketData:
         frames = self.frames()
         rows = lambda name: np.array([frames[s][name].to_numpy(np.float64) for s in self.symbols])  # noqa: E731
@@ -82,6 +105,8 @@ class Panel:
             self.start, "1m", list(self.symbols), rows("open"), rows("high"), rows("low"),
             rows("close"), tick_size=np.array([i.tick_size for i in ins]), lot_size=np.array([i.lot_size for i in ins]),
             min_size=np.array([i.min_size for i in ins]), min_notional=np.array([i.min_notional for i in ins]),
+            funding=Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy()) for j, f in enumerate(self.funding().values())]) if self.funding_hours else None,
+            exchange=self.exchange,
         )  # fmt: skip
 
     def jet_result(self, strategy: Chain):
@@ -100,11 +125,14 @@ class Panel:
         A Qubx simulation of `strategy` on the same bars, as its TradingSessionResult.
         """
         storage = HandyStorage({f"{self.exchange}:SWAP:{s}": f for s, f in self.frames().items()})
+        for s, f in self.funding().items():
+            # - funding payments as Qubx's funding_payment records (HandyStorage reads a funding_rate column as another type)
+            storage._get_or_create_reader(self.exchange, "SWAP").add(s, "funding_payment", f.rename_axis("timestamp"))
         stop = self.grid[-1] + pd.Timedelta("1min")
         result = simulate(
             strategy, data=storage, capital=self.capital, instruments=[f"{self.exchange}:SWAP:{s}" for s in self.symbols],
             commissions=f"maker={self.maker * 100},taker={self.taker * 100}", start=self.run_from, stop=str(stop),
-            debug="WARNING", silent=True, enable_funding=False, **options,
+            debug="WARNING", silent=True, enable_funding=self.funding_hours is not None, **options,
         )  # fmt: skip
         return result[0] if isinstance(result, list) else result
 

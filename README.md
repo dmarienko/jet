@@ -59,7 +59,8 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
 
 - Sets of instruments (`jet.sets`): `exchanges.perps(exchange, quoted="USDT")`, `exchanges.stocks(exchange)`,
   `exchanges.cfd(exchange)` from Qubx's instrument lookup (delisted ones included); an exchange the lookup has no
-  instruments of takes the data's rows (`MarketData(exchange=, market_type=, quote=, calendar=)`). Narrowed with
+  instruments of takes the data's rows (`MarketData(exchange=, market_type=, quote=, calendar=)`); on daily bars of a
+  session calendar ("XNAS", sessions from exchange_calendars) a length in days counts sessions. Narrowed with
   `U["BTCUSDT"]`, `U[[...]]` (unknown names skipped with one warning), `U[condition]`, `U[dated]` (a frame of date and
   symbol, a series of lists by date, or a true / false frame of dates by symbols: each list holds from its date to the
   next); joined with `U + V`. A set, or any true / false value over one, is a universe: `universe >> entry_by(...)`,
@@ -107,9 +108,11 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
   n days, weeks, months, quarters or years: `"1d at 00:00:30"`, `"2w on SUN at 00:00"`, `"1mo at 00:00:30"`, `"1q at
   00:00"`, `"1y at 00:00"`. Other spellings raise.
 - Decisions at each bar's close, its last second (Qubx's schedule "1Min -1s"), on the data's timeframe. Runs:
-  `simulate(data, chain, **settings)` gives a Result, `simulate(data, name=chain, ...)` the Results by name, on one
-  simulator: a dict with Qubx's reports over all the runs (`tearsheet()`, `monthly_returns_table()`,
-  `pnl_by_symbols()`, `to_qubx()`). A Result has the same reports for its run.
+  `simulate(data, chain, **settings)` gives a Result, `simulate(data, name=chain, ...)` or `simulate(data, a, b)` the
+  Results, on one simulator: a dict read by name or by position (`runs["name"]`, `runs[0]`), with Qubx's reports over
+  all the runs (`tearsheet()`, `monthly_returns_table()`, `pnl_by_symbols()`, `to_qubx()`, `summary()`). A Result has
+  the same reports for its run, and shows its period, Qubx's figures of the run (return, CAGR, Sharpe, max drawdown,
+  as tearsheet() has them), fills, fees and funding in colour (as text, and as a table in notebooks).
 - Data: `load(universe=<set, true / false value over sets, top(...)> or a chain with one, or symbols=..., timeframe=..., volumes=..., funding=..., series=[Bars(...)], storage=...,
   aux=..., start=..., stop=..., folder=...)` (`jet.loading.Loader`): the symbols on any of a top's lists over
   the period (each list from what was known before its day), or every instrument the universe's sets may hold in the

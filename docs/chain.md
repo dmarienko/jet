@@ -33,15 +33,24 @@ universe >> entry_by(...)                              # - a universe starts a c
 ```
 
 1. A field read off a set says which rows `median(across="symbols")` works over: `universe.close.median(...)` over the
-   universe's rows at each bar, `U.close.median(...)` over all of U's.
+   universe's rows at each bar, `U.close.median(...)` over all of U's. A true / false value read off a set holds none
+   of the rows the set leaves out: `(V.quote_volume.mean("24h") >= 1e6).at("1h")` with `V = U[~U.base.isin(...)]`
+   never holds the bases V drops.
 2. Rows of an exchange the lookup has no instruments of (stocks, CFDs) come from the data: the data names its
    `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes (Dmitry,
    2026-12-09: "From the loaded data").
 3. `.if_has_position_then(policy)`: "wait_for_change" (the default; a leaving symbol goes once its position is
-   closed; the reference Qubx runs use it and match) and "close" (at the change, the symbol's orders are cancelled and
+   closed, whatever closed it, as Qubx's on_alter_position; the reference Qubx runs use it and match;
+   tests/test_universe_order.py) and "close" (at the change, the symbol's orders are cancelled and
    its position closed at the market, at the change's own time; checked against Qubx, tests/test_leaving.py).
    "wait_for_close" raises until built. At each universe change, rows delisted within a day of it are left out, as
-   Qubx's set_universe does (Dmitry, 2026-12-10).
+   Qubx's set_universe does (Dmitry, 2026-12-10). A change and an open decision of one bar run in time order: a
+   change on the hour comes before a decision at the hour's first second, which sees the symbols that just joined,
+   at their last close (their warmup history's), and not those that just left. Such a decision reads the bar before's
+   market data, and the sets and `.at(...)` values as they stand at its time: `x.sum(across="symbols")` over a
+   universe set at 06:00:00 sums over that universe at 06:00:01 (tests/test_universe_order.py).
+   Not built: Qubx's "wait_for_change" also lets a leaving symbol go, closing its position, when the strategy sends
+   it a signal; jet's tactics still trade such a signal.
 4. `.at(schedule)` over market data: at a time inside bar k, the value of the last bar closed by then (bar k at its
    last second, else bar k - 1), held from bar k on; a non-number keeps the value before.
 5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (Dmitry: the last rate paid, held on every
@@ -102,8 +111,8 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    from records (`funding_rate`, `funding_payment`, `capitalization`), which it reads as of its own time
    (jet.evaluation.BeforeOpenView): at 00:00:01 it sees the payment made at 00:00:00, as a Qubx strategy does.
    Checked against Qubx with funding payments every 4 hours (tests/test_funding_open.py).
-5. "d" on the row's calendar (sessions) comes after phase 6 (Dmitry, 2026-12-09); "d" is 24 h until then. Case 1 lays
-   its sessions back to back, so a day there is a session already.
+5. "d" on the row's calendar (sessions): built for daily bars (Dmitry, 2026-12-10, "let's do a"; below). On intraday
+   bars "d" is 24 h, and raises on rows with a session calendar.
 
 
 ## Agreed (Dmitry, 2026-12-09) and built: signals and fees (phase 4)
@@ -114,8 +123,28 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    close at every bar without a crossing.
 2. Fees are a set method: `U.fees(maker=, taker=)`, raising on a set over more than one exchange, quote or market type;
    no bare `fees(...)`. A top-ranked strategy declares them on its venue's set, `exchanges.perps("BINANCE.UM").fees(...)`.
-3. Until "d" follows the row's calendar (after phase 6), a length in days on intraday rows with a session calendar
-   raises, naming the length and the rows, instead of reading "1d" as 24 h. Daily rows (case 1) are not affected.
+3. A length in days on intraday rows with a session calendar raises, naming the length and the rows, instead of
+   reading "1d" as 24 h. Daily rows: below.
+
+
+## Agreed (Dmitry, 2026-12-10) and built: "d" on daily bars of a session calendar
+
+Daily bars on real dates, rows with a session calendar (the Instrument's `calendar`, e.g. `MarketData(...,
+calendar="XNAS")`; sessions from exchange_calendars). A day with no session holds no bar.
+
+1. A length in days counts sessions: `c.lag("2d")` on a Monday is Thursday's close, `after("2d")` from a Thursday
+   decision exits on Monday (tests/test_sessions.py).
+2. No decision falls on a day without a session. Results are on the data's dates: fills on their session's date,
+   equity held over the days with no session.
+3. How: the simulator lays the sessions end to end (jet.data.MarketData.on_sessions, jet.simulation.Simulator), bar i
+   the i-th session; `start` / `stop` are read as the first session on or after them; arrays given on the data's bars
+   (`Array`) are read on the sessions.
+4. Not built there, and raising with their names: lengths in other units (h, min, w, mo), schedules and `.at(...)`,
+   `at(...)` decisions, dated sets, Top, time fields and groupings by time, other timeframes, funding and market caps;
+   rows of several calendars in one data.
+5. Check: case 1 (101 Nasdaq-100 stocks, 2004-2026) on real dates, 8,320 days of which 5,730 XNAS sessions: 1,311
+   trades, Sharpe 0.71, +166.1 %, max drawdown 11.5 %, CAGR 4.61 %, as with its sessions laid out by hand; every fill on
+   a session date.
 
 
 ## Agreed (Dmitry, 2026-12-09) and built: values known only during the run (phase 5)

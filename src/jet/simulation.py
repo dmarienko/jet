@@ -3,6 +3,8 @@ Runs strategies. A strategy's expressions are evaluated on the data into plain a
 bar.
 """
 
+import dataclasses
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,10 +13,10 @@ import pandas as pd
 
 from jet.chain import Chain
 from jet.data import MarketData
-from jet.engine.core import Engine, RunInputs
-from jet.engine.exchange import Bars, FundingRecords, Venue
+from jet.engine.core import Engine, EngineOutput, RunInputs
+from jet.engine.exchange import Bars, Fill, FundingRecords, Venue
 from jet.evaluation import BeforeOpenView, Evaluation, OpenView
-from jet.expressions import Age, Column, Expr, IfHasPosition, PositionValue
+from jet.expressions import Age, Expr, IfHasPosition, PositionValue
 from jet.indicators import Qubx, QubxOutput, TakerImbalance
 from jet.lengths import Length
 from jet.result import Result, Results
@@ -60,9 +62,20 @@ class Simulator:
 
     Values a strategy shares with an earlier run on the same simulator are evaluated once. Shared values come from the
     same expression objects, as strategy.replace(...) keeps them.
+
+    On daily bars of rows with a session calendar (stocks on "XNAS"), the runs read the sessions laid end to end, so
+    that a length in days counts sessions and no decision falls on a day without a session (Dmitry, 2026-12-10):
+
+      1. Bar i of the runs is the i-th session of the data, stamped `first session + i days`.
+      2. `start` and `stop` are read as the first session on or after them.
+      3. Results are on the data's own bars: fills on their session's date, equity held over days with no session.
+      4. Lengths other than days, and values read at times or dates, raise an error there (`_session_checks`).
     """
 
-    data: MarketData  # - market data shared by all runs
+    data: MarketData  # - market data the runs read: the data given, or its sessions laid end to end (below)
+    real: MarketData  # - the data as given; results are on its bars
+    # - on daily bars of a session calendar (MarketData.sessions): the index in `real` of each bar of `data`, else None
+    at_sessions: np.ndarray | None
     settings: SimulationSettings  # - start, stop, capital and the other run settings
     engine: Engine  # - numba engine the runs go through
     _ev: Evaluation | None  # - evaluation of the strategy being run (None before the first run)
@@ -72,7 +85,9 @@ class Simulator:
     SECOND = 1_000_000_000  # - one second in ns
 
     def __init__(self, data: MarketData, settings: SimulationSettings | None = None) -> None:
-        self.data = data
+        self.real, self.data, self.at_sessions = data, data, None
+        if data.sessions() is not None:
+            self.data, self.at_sessions = data.on_sessions()
         self.settings = settings or SimulationSettings()
         self.engine = Engine()
         self._ev = None
@@ -80,16 +95,19 @@ class Simulator:
 
     def run(self, strategy: Chain | Step | Slots) -> Result:
         x = self.inputs(strategy)
-        return Result(self.data, self.engine.run(x), x.capital, x.bars.first, x.venue.maker, x.venue.taker)
+        out, first = self.engine.run(x), x.bars.first
+        if self.at_sessions is not None:
+            out, first = self._on_real_bars(out), int(self.at_sessions[first])
+        return Result(self.real, out, x.capital, first, x.venue.maker, x.venue.taker)
 
     @classmethod
-    def simulate(cls, data: MarketData, *strategies: Chain | Step, **named: Any) -> Result | list[Result] | Results:
+    def simulate(cls, data: MarketData, *strategies: Chain | Step, **named: Any) -> Result | Results:
         """
         Runs strategies (chains) on one new Simulator of the data with these settings, so values they share are
         evaluated once.
 
           1. `simulate(data, chain, **settings)` returns the strategy's Result.
-          2. `simulate(data, chain, variant, ...)` returns a list of Results.
+          2. `simulate(data, chain, variant, ...)` returns the Results by position: runs[0], runs[1], ...
           3. `simulate(data, a=chain, b=variant, ...)` returns the Results by name: a dict with Qubx's reports over
              all of them (`tearsheet()`, `monthly_returns_table()`, `pnl_by_symbols()`, `to_qubx()`).
 
@@ -108,7 +126,7 @@ class Simulator:
         if by_name:
             return Results({name: sim.run(s) for name, s in by_name.items()})
         runs = [sim.run(s) for s in strategies]
-        return runs[0] if len(runs) == 1 else runs
+        return runs[0] if len(runs) == 1 else Results({str(i): run for i, run in enumerate(runs)})
 
     def inputs(self, strategy: Chain | Step | Slots) -> RunInputs:
         """
@@ -121,6 +139,7 @@ class Simulator:
                 f"schedule {strategy.schedule!r} differs from the data's bars; only equal is built"
             )
         self._calendar_days(strategy)
+        self._session_checks(strategy)
         self._ev = self.evaluation(strategy)
         tactic = strategy.execution
         if tactic is None:
@@ -129,13 +148,11 @@ class Simulator:
         stop = data.grid[-1] + 1 if s.stop is None else self._time(s.stop)
         open_at, open_on, enter_on, after_at, after_on = self._entry_decisions(strategy, stop)
         open_rules = rules
-        if open_on.any() and any(
-            isinstance(n, Column) and n.name in BeforeOpenView.RECORDS
-            for e in strategy.expressions()
-            for n in e.nodes()
-        ):
-            # - the same rules on values as a decision just after a bar's open reads them: records as of its time
-            whole, self._ev = self._ev, BeforeOpenView(self._ev, open_at)
+        view = BeforeOpenView(self._ev, open_at)
+        if open_on.any() and any(view.differs(e) for e in strategy.expressions()):
+            # - the same rules on values as a decision just after a bar's open reads them: records, held values and sets
+            # - as of its time
+            whole, self._ev = self._ev, view
             try:
                 open_rules = tactic.rules(self, strategy)
             finally:
@@ -195,19 +212,24 @@ class Simulator:
         Raises an error for a length in days on intraday rows with a session calendar: "d" there is to count sessions,
         which is not built yet, and would be read as 24 h.
         """
-        import dataclasses
-        import re
-
         data = self.data
         if data.bar_ns >= MarketData.DAY_NS:
             return
         rows = [s for s, i in zip(data.symbols, data.instruments()) if i is not None and i.calendar]
         if not rows:
             return
+        found = [f"{where}={x.text!r}" for where, x in self._lengths(strategy) if "d" in re.findall(r"[a-z]+", x.text.lower())]  # fmt: skip
+        if found:
+            raise NotImplementedError(f"{', '.join(sorted(set(found)))}: a length in days on {data.timeframe} bars of rows with a session calendar ({', '.join(rows[:5])}{' ...' if len(rows) > 5 else ''}). Days counted as sessions are not built yet; write the length in hours")  # fmt: skip
+
+    def _lengths(self, strategy: Slots) -> list[tuple[str, Length]]:
+        """
+        Every Length in the strategy's parts and the parts inside them (by_side's blocks, ...), with where it is
+        ("TimeExit.after"), and the warmup setting.
+        """
         found, seen = [], set()
 
         def walk(part: Any) -> None:
-            # - every Length in the strategy's parts and the parts inside them (by_side's blocks, ...)
             if id(part) in seen:
                 return
             seen.add(id(part))
@@ -218,14 +240,14 @@ class Simulator:
                 for f in dataclasses.fields(part):
                     v = getattr(part, f.name, None)
                     if isinstance(v, Length):
-                        if "d" in re.findall(r"[a-z]+", v.text.lower()):
-                            found.append(f"{type(part).__name__}.{f.name}={v.text!r}")
+                        found.append((f"{type(part).__name__}.{f.name}", v))
                     else:
                         walk(v)
 
         walk([*(n for e in strategy.expressions() for n in e.nodes()), strategy.execution, strategy.risk])
-        if found:
-            raise NotImplementedError(f"{', '.join(sorted(set(found)))}: a length in days on {data.timeframe} bars of rows with a session calendar ({', '.join(rows[:5])}{' ...' if len(rows) > 5 else ''}). Days counted as sessions are not built yet; write the length in hours")  # fmt: skip
+        if self.settings.warmup is not None:
+            found.append(("warmup", self.settings.warmup))
+        return found
 
     def _entry_decisions(self, strategy: Slots, stop: int) -> tuple[int, np.ndarray, np.ndarray, int, np.ndarray]:
         """
@@ -461,6 +483,60 @@ class Simulator:
         shape = (self.data.n_symbols, self.data.bars)
         return np.ascontiguousarray(np.broadcast_to(value, shape))
 
-    @staticmethod
-    def _time(when: str) -> int:
-        return int(pd.Timestamp(when).value)
+    def _time(self, when: str) -> int:
+        # - on sessions laid end to end, the first session opening at or after `when`
+        t = int(pd.Timestamp(when).value)
+        if self.at_sessions is None:
+            return t
+        i = int(np.searchsorted(self.real.grid[self.at_sessions], t))
+        return int(self.data.grid[0] + i * self.data.bar_ns)
+
+    def _real_times(self, t: np.ndarray) -> np.ndarray:
+        # - times on sessions laid end to end, on their session's date
+        i = (t - self.data.grid[0]) // self.data.bar_ns
+        return self.real.grid[self.at_sessions[i]] + (t - self.data.grid[i])
+
+    def _on_real_bars(self, out: EngineOutput) -> EngineOutput:
+        """
+        A run on sessions laid end to end, on the data's own bars: fill and payment times on their session's date, and
+        equity on every bar, held over the days with no session.
+        """
+        fills, paid = out.fills.copy(), out.funding.copy()
+        fills[:, Fill.TIME] = self._real_times(fills[:, Fill.TIME].astype(np.int64))
+        paid[:, 0] = self._real_times(paid[:, 0].astype(np.int64))
+        equity = np.full(self.real.bars, np.nan)
+        equity[self.at_sessions] = out.equity
+        equity = pd.Series(equity).ffill().to_numpy()
+        return dataclasses.replace(out, fills=fills, funding=paid, equity=equity)
+
+    def _session_checks(self, strategy: Slots) -> None:
+        """
+        On sessions laid end to end, raises an error for what is not built there: lengths in units other than days, and
+        values read at times or dates (schedules and .at(...), at(...) decisions, dated sets, Top, time fields,
+        groupings by time, other timeframes, funding and market caps).
+        """
+        from jet.expressions import Bars as OneSeries
+        from jet.expressions import Buckets, Column, Ohlc, Time
+        from jet.methods import AlongGroups, BetweenTime, DaysUntil, Quantile
+        from jet.schedules import Schedule
+        from jet.sets import Dated
+
+        if self.at_sessions is None:
+            return
+        data, found = self.data, []
+        timed = (Held, Schedule, Dated, Top, Time, Buckets, BetweenTime, AlongGroups, DaysUntil, OneSeries)
+        for n in {id(n): n for e in strategy.expressions() for n in e.nodes()}.values():
+            match n:
+                case _ if isinstance(n, timed):
+                    found.append(type(n).__name__)
+                case Quantile() if n.min_period is not None:
+                    found.append("quantile(min_period=...)")
+                case Column() | Ohlc() if n.timeframe is not None and Length.of(n.timeframe).ns != data.bar_ns:
+                    found.append(f"{n!r}")
+                case Column() if n.name in BeforeOpenView.RECORDS:
+                    found.append(n.name)
+        if strategy.at is not None:
+            found.append("at(...)")
+        found += [f"{where}={x.text!r}" for where, x in self._lengths(strategy) if x.ns > 0 and set(re.findall(r"[a-z]+", x.text.lower())) != {"d"}]  # fmt: skip
+        if found:
+            raise NotImplementedError(f"{', '.join(dict.fromkeys(found))}: not built on daily bars of a session calendar ({self.real.calendar_of_rows()}), where lengths are written in days and count sessions")  # fmt: skip

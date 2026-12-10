@@ -79,6 +79,10 @@ class MarketData:
     _instruments: list | None = field(default=None, init=False)  # - each row's Instrument, kept once looked up
     _columns: dict = field(default_factory=dict, init=False)  # - columns as expressions read them, kept once made
     _coarse: dict = field(default_factory=dict, init=False)  # - the data's bars aggregated by timeframe, kept once made
+    _sessions: list = field(default_factory=list, init=False)  # - sessions() once made, as its one element
+    # - data laid out one bar per session (on_sessions): the number of bars of the data it was made from, and the index
+    # - there of each of its bars (None: not laid out)
+    laid_from: tuple[int, np.ndarray] | None = field(default=None, init=False)
 
     DAY_NS = 86_400 * 1_000_000_000  # - one day in ns
 
@@ -173,6 +177,58 @@ class MarketData:
         col = lambda k: None if k not in f else f[k].to_numpy(np.float64)[None, :]  # noqa: E731
         one = np.ones(1)
         return MarketData(grid[0], tf.text, [symbol], col("open"), col("high"), col("low"), col("close"), one, one, one, one, volume=col("volume"), quote_volume=col("quote_volume"))  # fmt: skip
+
+    def calendar_of_rows(self) -> str | None:
+        """
+        The session calendar of the rows (their Instruments' `calendar`, e.g. "XNAS"), or None when they trade every
+        day. Rows of two calendars, or of a calendar and every day, raise an error: not built.
+        """
+        names = {(None if i is None or not i.calendar or i.calendar == "24/7" else i.calendar) for i in self.instruments()}  # fmt: skip
+        if len(names) > 1:
+            raise NotImplementedError(f"rows of several calendars in one data ({', '.join(sorted(str(n) for n in names))}): not built")  # fmt: skip
+        return names.pop() if names else None
+
+    def sessions(self) -> np.ndarray | None:
+        """
+        On daily bars of rows with a session calendar: True at the bars of its sessions (exchange_calendars), whose dates
+        are the bars' open dates. None on other bars, and for rows trading every day. Kept once made.
+        """
+        if not self._sessions:
+            name = self.calendar_of_rows() if self.bar_ns == self.DAY_NS else None
+            mask = None
+            if name is not None:
+                import exchange_calendars
+
+                first, last = pd.Timestamp(int(self.grid[0])), pd.Timestamp(int(self.grid[-1]))
+                days = exchange_calendars.get_calendar(name, start=first, end=last).sessions_in_range(first, last)
+                mask = np.isin(self.grid, pd.DatetimeIndex(days).tz_localize(None).asi8)
+            self._sessions.append(mask)
+        return self._sessions[0]
+
+    def on_sessions(self) -> tuple["MarketData", np.ndarray]:
+        """
+        The data laid out one bar per session (sessions()), bar i stamped `first session + i days`, so that lengths in
+        days count sessions; and the index in this data of each of its bars. Funding and extra series raise an error:
+        not built on sessions.
+        """
+        mask = self.sessions()
+        if mask is None or not mask.any():
+            raise ValueError(
+                "the data has no sessions: daily bars of rows with a session calendar, opening on the sessions' dates, have"
+            )
+        if self.funding is not None or self.series:
+            raise NotImplementedError("funding or extra series on daily bars of a session calendar: not built")
+        at = np.flatnonzero(mask)
+        pick = lambda a: None if a is None else a[:, at]  # noqa: E731
+        out = MarketData(
+            pd.Timestamp(int(self.grid[at[0]])), self.timeframe.text, self.symbols, pick(self.open), pick(self.high),
+            pick(self.low), pick(self.close), self.tick_size, self.lot_size, self.min_size, self.min_notional,
+            volume=pick(self.volume), bought_volume=pick(self.bought_volume), quote_volume=pick(self.quote_volume),
+            aux=self.aux, exchange=self.exchange, market_type=self.market_type, quote=self.quote, calendar=self.calendar,
+        )  # fmt: skip
+        out._instruments = self.instruments()
+        out.laid_from = (self.bars, at)
+        return out, at
 
     def column(self, name: str) -> np.ndarray:
         """

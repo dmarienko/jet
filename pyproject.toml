@@ -11,6 +11,7 @@ dependencies = [
     "numba>=0.60",
     "pyarrow>=15",
     "qubx[connectors]",
+    "exchange-calendars>=4.5",
 ]
 
 [project.optional-dependencies]

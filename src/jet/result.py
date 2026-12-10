@@ -33,6 +33,7 @@ class Result:
     counts: dict[str, int]  # - how often each rare engine path (exchange.Rare) ran
     funding: pd.DataFrame  # - one row per funding payment: time, symbol, amount received (negative when paid)
     _qubx: dict[tuple, Any]  # - Qubx TradingSessionResults made so far, by their settings
+    _performance: dict[str, float] | None  # - Qubx's performance figures of the run, once computed
 
     def __init__(self, data: MarketData, output: EngineOutput, capital: float, first: int = 0, maker: float = 0.0, taker: float = 0.0) -> None:  # fmt: skip
         self.data = data
@@ -42,6 +43,7 @@ class Result:
         self.taker = taker
         self.output = output
         self._qubx = {}
+        self._performance = None
         f = output.fills
         tags = output.tags
         self.fills = pd.DataFrame(
@@ -125,13 +127,65 @@ class Result:
 
         return CurveStats(self.curve(since), mid).figures()
 
+    def summary(self) -> dict[str, Any]:
+        """
+        What the run's displays show: its period and bars; Qubx's figures of the run (the ones to_qubx().performance()
+        and tearsheet() give, from jet.metrics.QubxSession.performance: gain, return on the capital, CAGR, Sharpe and
+        max drawdown; NaN when they cannot be made, e.g. a run shorter than a day); fills by tag, fees and funding
+        received.
+        """
+        from jet.metrics import QubxSession
+
+        equity = self.equity.iloc[self.first :].dropna()
+        try:
+            if self._performance is None:
+                self._performance = QubxSession().performance(self)
+            perf = self._performance
+            gain = float(perf["gain"])
+            figures = dict(ret=100 * gain / self.capital, cagr=float(perf["cagr"]), sharpe=float(perf["sharpe"]), dd=float(perf["mdd_pct"]))  # fmt: skip
+        except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+            gain = np.nan
+            figures = dict(ret=np.nan, cagr=np.nan, sharpe=np.nan, dd=np.nan)
+        return dict(
+            start=equity.index[0] if len(equity) else None, stop=equity.index[-1] if len(equity) else None,
+            timeframe=self.data.timeframe.text, symbols=int(self.fills["symbol"].nunique()), of=self.data.n_symbols,
+            capital=self.capital, equity=self.capital + gain, **figures,
+            fills=len(self.fills), tags=self.fills["tag"].value_counts().to_dict(), fees=float(self.fills["fee"].sum()),
+            funding=float(self.funding["amount"].sum()),
+        )  # fmt: skip
+
+    def __repr__(self) -> str:
+        return Display.text(self.summary())
+
+    def _repr_html_(self) -> str:
+        return Display.html([("run", self.summary())])
+
 
 class Results(dict[str, Result]):
     """
-    Runs by name, as `simulate(data, a=chain, b=variant, ...)` gives them, with Qubx's reports over all of them.
+    Runs by name, as `simulate(data, a=chain, b=variant, ...)` gives them, with Qubx's reports over all of them. A run
+    is read by its name or by its position: runs["a"], runs[0], runs[-1].
 
-    Example: runs.tearsheet(), runs.monthly_returns_table(), runs.pnl_by_symbols(), runs["a"].fills
+    Example: runs.tearsheet(), runs.monthly_returns_table(), runs.pnl_by_symbols(), runs["a"].fills, runs[0]
     """
+
+    def __getitem__(self, key: Any) -> Result:
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+    def summary(self) -> pd.DataFrame:
+        """
+        Each run's summary (Result.summary) as a row.
+        """
+        rows = {name: run.summary() for name, run in self.items()}
+        return pd.DataFrame(rows).T.drop(columns=["tags"])
+
+    def __repr__(self) -> str:
+        return "\n\n".join(f"{Display.bold(name)}\n{Display.text(run.summary())}" for name, run in self.items())
+
+    def _repr_html_(self) -> str:
+        return Display.html([(name, run.summary()) for name, run in self.items()])
 
     def to_qubx(self, **settings: Any) -> list[Any]:
         """
@@ -164,3 +218,60 @@ class Results(dict[str, Result]):
         from qubx.core.metrics import get_symbol_pnls
 
         return get_symbol_pnls(self.to_qubx())
+
+
+class Display:
+    """
+    A run's summary (Result.summary) shown in colour: as text with terminal colours, and as an HTML table in notebooks.
+    Gains green, losses red.
+    """
+
+    GREEN, RED, DIM, BOLD, CYAN, RESET = "\033[32m", "\033[31m", "\033[2m", "\033[1m", "\033[36m", "\033[0m"
+
+    @staticmethod
+    def bold(text: str) -> str:
+        return f"{Display.BOLD}{text}{Display.RESET}"
+
+    @staticmethod
+    def signed(x: float, fmt: str, suffix: str = "") -> str:
+        if not np.isfinite(x):
+            return f"{Display.DIM}n/a{Display.RESET}"
+        color = Display.GREEN if x > 0 else Display.RED if x < 0 else ""
+        return f"{color}{x:{fmt}}{suffix}{Display.RESET}"
+
+    @staticmethod
+    def text(s: dict[str, Any]) -> str:
+        d, c, r = Display.DIM, Display.CYAN, Display.RESET
+        period = "no bars run" if s["start"] is None else f"{s['start']:%Y-%m-%d %H:%M} → {s['stop']:%Y-%m-%d %H:%M}"
+        tags = ", ".join(f"{k} {v:,}" for k, v in s["tags"].items())
+        return "\n".join(
+            [
+                f"{c}jet run{r}  {period}  {d}{s['timeframe']} bars, {s['symbols']} of {s['of']} symbols traded{r}",
+                f"  {d}capital{r} {s['capital']:,.2f} → {d}equity{r} {s['equity']:,.2f}   {d}return{r} {Display.signed(s['ret'], '+,.2f', ' %')}   {d}CAGR{r} {Display.signed(s['cagr'], '+.2f', ' %')}",  # fmt: skip
+                f"  {d}sharpe{r} {Display.signed(s['sharpe'], '.2f')}   {d}max drawdown{r} {Display.RED}{s['dd']:.2f} %{r}",
+                f"  {d}fills{r} {s['fills']:,} ({tags})   {d}fees{r} {s['fees']:,.2f}   {d}funding received{r} {Display.signed(s['funding'], '+,.2f')}",  # fmt: skip
+            ]
+        )
+
+    @staticmethod
+    def html(runs: list[tuple[str, dict[str, Any]]]) -> str:
+        def cell(x: float, fmt: str, suffix: str = "", sign: bool = True) -> str:
+            if not np.isfinite(x):
+                return '<td style="color:#888">n/a</td>'
+            color = ("#1a7f37" if x > 0 else "#cf222e" if x < 0 else "inherit") if sign else "inherit"
+            return f'<td style="text-align:right;color:{color};font-weight:600">{x:{fmt}}{suffix}</td>'
+
+        head = "".join(f'<th style="text-align:right;padding:2px 10px">{h}</th>' for h in ("run", "period", "bars", "symbols", "capital", "equity", "return", "CAGR", "Sharpe", "max DD", "fills", "fees", "funding"))  # fmt: skip
+        rows = []
+        for name, s in runs:
+            period = "—" if s["start"] is None else f"{s['start']:%Y-%m-%d} → {s['stop']:%Y-%m-%d}"
+            rows.append(
+                f'<tr><td style="font-weight:700">{name}</td><td>{period}</td><td>{s["timeframe"]}</td>'
+                f'<td style="text-align:right">{s["symbols"]} / {s["of"]}</td>'
+                f'<td style="text-align:right">{s["capital"]:,.0f}</td><td style="text-align:right">{s["equity"]:,.0f}</td>'
+                + cell(s["ret"], "+,.2f", " %") + cell(s["cagr"], "+.2f", " %") + cell(s["sharpe"], ".2f")
+                + f'<td style="text-align:right;color:#cf222e">{s["dd"]:.2f} %</td>'
+                f'<td style="text-align:right">{s["fills"]:,}</td><td style="text-align:right">{s["fees"]:,.0f}</td>'
+                + cell(s["funding"], "+,.0f") + "</tr>"
+            )  # fmt: skip
+        return f'<table style="border-collapse:collapse;font-family:monospace"><tr>{head}</tr>{"".join(rows)}</table>'

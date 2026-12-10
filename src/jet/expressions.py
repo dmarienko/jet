@@ -458,6 +458,10 @@ class Array(Expr):
 
     def evaluate(self, data: Any) -> np.ndarray:
         v = self.values
+        laid = data.laid_from
+        if laid is not None and v.shape[-1] == laid[0] != data.bars:
+            # - values on the bars of the data given, read on its sessions laid end to end
+            v = v[..., laid[1]]
         if v.ndim == 1 and v.shape[0] == data.bars:
             return v.reshape(1, -1)
         if v.ndim == 2 and v.shape == (data.n_symbols, data.bars):

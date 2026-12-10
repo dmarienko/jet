@@ -100,26 +100,9 @@ class QubxSession:
         from qubx.core.metrics import TradingSessionResult
 
         data = result.data
-        start = pd.Timestamp(int(data.grid[result.first]))
-        end = pd.Timestamp(stop) if stop is not None else pd.Timestamp(int(data.grid[-1] + data.bar_ns))
-        samples = pd.date_range(start.ceil(self.freq), end, freq=self.freq, inclusive="left")
-        # - the events in time order, a fill before a funding payment at one time, the engine's order kept
-        f, paid = result.output.fills, result.output.funding
-        times = np.concatenate([f[:, 0], paid[:, 0]]).astype(np.int64)
-        kinds = np.concatenate([np.zeros(len(f), dtype=np.int64), np.ones(len(paid), dtype=np.int64)])
-        order = np.lexsort((kinds, times))
-        symbols = np.concatenate([f[:, 1], paid[:, 1]]).astype(np.int64)[order]
-        values = np.zeros((len(times), 4))
-        values[: len(f)] = f[:, 2:6]
-        values[len(f) :, 0] = paid[:, 2]
-        venue = Venue.of(data.tick_size, data.lot_size, data.min_size, data.min_notional, result.maker, result.taker)
-        # - laid out as the frame keeps its columns (each column's rows side by side), so it takes them without a copy
-        rows = np.zeros((data.n_symbols, len(self.FIELDS), len(samples)))
-        episodes = np.zeros((data.n_symbols, len(samples)), dtype=np.int64)
-        portfolio_rows(
-            Exchange.empty(data.n_symbols, 0.0, 1, 1024), venue, times[order], symbols, kinds[order], values[order],
-            data.grid, data.close, data.bar_ns - 5_000_000_000, samples.values.astype(np.int64), rows, episodes,
-        )  # fmt: skip
+        samples = self._samples(result, stop)
+        rows, episodes = self._rows(result, samples, False)
+        start, end = str(pd.Timestamp(int(data.grid[result.first]))), str(self._end(result, stop))
         # - P&L and commissions per row, as Qubx's split_cumulative_pnl gives them: the first row as it is
         for j in (self.FIELDS.index("PnL"), self.FIELDS.index("Commissions")):
             rows[:, j, 1:] = rows[:, j, 1:] - rows[:, j, :-1]
@@ -140,10 +123,74 @@ class QubxSession:
         )
         instruments = [lookup.find_symbol(self.exchange, symbol) for symbol in data.symbols]
         return TradingSessionResult(
-            0, self.name, str(start), str(end), [self.exchange], [i for i in instruments if i is not None],
+            0, self.name, start, end, [self.exchange], [i for i in instruments if i is not None],
             result.capital, self.base_currency, f"maker={result.maker * 100},taker={result.taker * 100}",
             portfolio, self._executions(result), pd.DataFrame(), pd.DataFrame(), "jet", {}, True,
         )  # fmt: skip
+
+    def performance(self, result: Result, stop: str | None = None) -> dict[str, float]:
+        """
+        Gain, CAGR, Sharpe and max drawdown in % of the run, as Qubx's performance() gives them for `of(result)`, from
+        the run's total P&L alone (no log per symbol, which makes performance() take seconds on long runs).
+
+          1. Total P&L and commissions at each `freq` sample: the portfolio log's, summed over the symbols.
+          2. Equity is the capital plus the P&L less the commissions.
+          3. Returns are equity's changes in % (qubx portfolio_returns), compounded per day (per week or month when
+             `freq` is longer than a day), as qubx aggregate_returns does.
+          4. Sharpe and CAGR are qubx sharpe_ratio and cagr of those, on 365 days a year. Max drawdown is the largest
+             fall from the running peak, in % of that peak (0 with no fills).
+        """
+        from qubx.core.metrics import DAILY_365, cagr, portfolio_returns, sharpe_ratio
+
+        samples = self._samples(result, stop)
+        totals, _ = self._rows(result, samples, True)
+        pnl = pd.Series(totals[0, 0] - totals[0, 4], index=samples)
+        equity = result.capital + pnl
+        returns = portfolio_returns(pd.DataFrame({"Total_PnL": pnl}), method="pct", init_cash=result.capital)
+        step = pd.Timedelta(self.freq)
+        rule = "D" if step <= pd.Timedelta("1D") else "W" if step <= pd.Timedelta("7D") else "ME"
+        # - qubx aggregate_returns compounds each period as ((x + 1).cumprod() - 1).iloc[-1], 0 for an empty period
+        grown = (returns + 1.0).groupby(pd.Grouper(freq=rule)).cumprod()
+        periods = grown.groupby(pd.Grouper(freq=rule)).last().fillna(1.0) - 1.0
+        peak = equity.cummax()
+        dd = 100 * float(((peak - equity) / peak).max()) if len(result.fills) else 0.0
+        return dict(
+            gain=float(equity.iloc[-1] - equity.iloc[0]), cagr=float(cagr(periods, DAILY_365)),
+            sharpe=float(sharpe_ratio(periods, 0.0, DAILY_365)), mdd_pct=dd,
+        )  # fmt: skip
+
+    def _end(self, result: Result, stop: str | None) -> pd.Timestamp:
+        data = result.data
+        return pd.Timestamp(stop) if stop is not None else pd.Timestamp(int(data.grid[-1] + data.bar_ns))
+
+    def _samples(self, result: Result, stop: str | None) -> pd.DatetimeIndex:
+        start = pd.Timestamp(int(result.data.grid[result.first]))
+        return pd.date_range(start.ceil(self.freq), self._end(result, stop), freq=self.freq, inclusive="left")
+
+    def _rows(self, result: Result, samples: pd.DatetimeIndex, total: bool) -> tuple[np.ndarray, np.ndarray]:
+        """
+        The portfolio log's values per symbol, field and sample (portfolio_rows), and the episodes' starts. With
+        `total` one row of P&L and commissions summed over the symbols.
+        """
+        data = result.data
+        # - the events in time order, a fill before a funding payment at one time, the engine's order kept
+        f, paid = result.output.fills, result.output.funding
+        times = np.concatenate([f[:, 0], paid[:, 0]]).astype(np.int64)
+        kinds = np.concatenate([np.zeros(len(f), dtype=np.int64), np.ones(len(paid), dtype=np.int64)])
+        order = np.lexsort((kinds, times))
+        symbols = np.concatenate([f[:, 1], paid[:, 1]]).astype(np.int64)[order]
+        values = np.zeros((len(times), 4))
+        values[: len(f)] = f[:, 2:6]
+        values[len(f) :, 0] = paid[:, 2]
+        venue = Venue.of(data.tick_size, data.lot_size, data.min_size, data.min_notional, result.maker, result.taker)
+        # - laid out as the frame keeps its columns (each column's rows side by side), so it takes them without a copy
+        rows = np.zeros((1 if total else data.n_symbols, len(self.FIELDS), len(samples)))
+        episodes = np.zeros((0 if total else data.n_symbols, len(samples)), dtype=np.int64)
+        portfolio_rows(
+            Exchange.empty(data.n_symbols, 0.0, 1, 1024), venue, times[order], symbols, kinds[order], values[order],
+            data.grid, data.close, data.bar_ns - 5_000_000_000, samples.values.astype(np.int64), rows, episodes, total,
+        )  # fmt: skip
+        return rows, episodes
 
     def _executions(self, result: Result) -> pd.DataFrame:
         f = result.fills
@@ -166,7 +213,7 @@ class QubxSession:
 
 
 @njit(cache=True)
-def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_update, samples, rows, episodes):
+def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_update, samples, rows, episodes, total):
     # - Per sample and symbol, the state before the sample:
     # -   1. The fills (kinds 0: qty, price, fee, taker in `values`) are booked by the engine's own `book` on `ex`.
     # -   2. The funding payments (kinds 1: amount) are added to the realized P&L.
@@ -174,6 +221,7 @@ def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_updat
     # -      whichever came later.
     # - rows holds cumulative P&L, Pos, Price, Value, cumulative commissions, the three at the episode's open, and
     # - cumulative funding. episodes holds the episode's start (ns), or the smallest int64 (NaT) for none.
+    # - With `total`, rows[0] holds only the P&L and commissions summed over the symbols.
     n = close.shape[0]
     none = np.iinfo(np.int64).min
     realized = np.zeros(n)
@@ -218,7 +266,12 @@ def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_updat
             q = ex.qty[c]
             mark = fill_price[c] if fill_at[c] > close_at[c] else last_close[c]
             held = q != 0.0
-            rows[c, 0, s] = realized[c] + (q * (mark - ex.avg_price[c]) if held else 0.0)
+            pnl = realized[c] + (q * (mark - ex.avg_price[c]) if held else 0.0)
+            if total:
+                rows[0, 0, s] += pnl
+                rows[0, 4, s] += fees[c]
+                continue
+            rows[c, 0, s] = pnl
             rows[c, 1, s] = q
             rows[c, 2, s] = ex.avg_price[c] if held else 0.0
             rows[c, 3, s] = q * mark if held else 0.0

@@ -106,12 +106,15 @@ class Instruments(Expr):
     @staticmethod
     def mask_of(data: Any, x: Any) -> np.ndarray:
         """
-        (symbols, bars) mask of a true / false value on `data`: NaN and 0 are false.
+        (symbols, bars) mask of a true / false value on `data`: NaN and 0 are false. A value read off a set is false
+        outside that set's rows: (U[cond].close > 0) holds no row U[cond] leaves out.
         """
         v = np.asarray(data.value(x) if isinstance(x, Expr) else x)
         if v.dtype != np.bool_:
             v = np.nan_to_num(v.astype(np.float64), nan=0.0) != 0
-        return np.broadcast_to(v, (data.n_symbols, data.bars))
+        mask = np.broadcast_to(v, (data.n_symbols, data.bars))
+        rows = Expr.rows_of(x) if isinstance(x, Expr) and not isinstance(x, Instruments) else None
+        return mask if rows is None else mask & Instruments.mask_of(data, rows)
 
     @staticmethod
     def outermost(x: Expr) -> list["Instruments"]:
@@ -390,6 +393,7 @@ class Rows:
     """
 
     bars = 1
+    laid_from = None  # - as MarketData.laid_from: not laid out by sessions
 
     def __init__(self, instruments: list[Any]) -> None:
         self._instruments = instruments

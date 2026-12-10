@@ -96,6 +96,10 @@ class Evaluation:
         return self.data.bar_ns
 
     @property
+    def laid_from(self) -> tuple[int, np.ndarray] | None:
+        return self.data.laid_from
+
+    @property
     def symbols(self) -> list[str]:
         return self.data.symbols
 
@@ -414,10 +418,15 @@ def forward_filled(x):
 class BeforeOpenView:
     """
     Values as a decision just after a bar's open, before its first update, reads them (at(...) with after=None): the
-    bar before's values, except the fields from records (funding, market caps), which are read as of the decision's
-    time, `at` into the bar. A funding payment at 00:00:00.05 is seen by a decision at 00:00:01, as in Qubx.
+    bar before's values, except what changes at its own times, read as of the decision's time, `at` into the bar:
 
-    Expressions that read no such field are the whole-bar Evaluation's own values (computed once).
+      1. Fields from records (funding, market caps). A funding payment at 00:00:00.05 is seen by a decision at
+         00:00:01, as in Qubx.
+      2. Values held from a schedule's times (x.at(...)), dated sets and a top's rows, when they change at or before
+         the decision's time into the bar. A universe set at 06:00:00 is the one a decision at 06:00:01 sums across,
+         as the engine applies it first (Qubx runs both in time order).
+
+    Expressions that read none of those are the whole-bar Evaluation's own values (computed once).
     """
 
     RECORDS = ("funding_rate", "funding_payment", "capitalization")  # - fields from records with their own times
@@ -425,6 +434,8 @@ class BeforeOpenView:
     def __init__(self, ev: Evaluation, at: int) -> None:
         self.ev, self.at = ev, at
         self._columns: dict[str, np.ndarray] = {}
+        self._kept: dict[int, tuple[Expr, Any]] = {}
+        self._seen: dict[int, np.ndarray | None] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.ev, name)
@@ -439,11 +450,63 @@ class BeforeOpenView:
         return self._columns[name]
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
+        if not self.differs(expr):
+            return self.ev.value(expr, keep)
+        hit = self._kept.get(id(expr))
+        if hit is None:
+            seen = self.changes_seen(expr)
+            if seen is None:
+                hit = (expr, expr.evaluate(self))
+            else:
+                # - at bar k - 1, which the decision in bar k reads: bar k's value where it changed by the decision
+                whole = expr.evaluate(self) if any(self.differs(c) for c in expr.children()) else self.ev.value(expr)
+                out = np.array(np.broadcast_to(whole, np.shape(whole)))
+                k = np.flatnonzero(seen)
+                out[..., k - 1] = out[..., k]
+                hit = (expr, out)
+            self._kept[id(expr)] = hit
+        return hit[1]
+
+    def differs(self, expr: Expr) -> bool:
+        """
+        Whether the expression reads a record field, or a value or set changing at or before the decision's time.
+        """
         from jet.expressions import Column
 
-        if not any(isinstance(n, Column) and n.name in self.RECORDS for n in expr.nodes()):
-            return self.ev.value(expr, keep)
-        return expr.evaluate(self)
+        return any(
+            (isinstance(n, Column) and n.name in self.RECORDS) or self.changes_seen(n) is not None for n in expr.nodes()
+        )
+
+    def changes_seen(self, node: Expr) -> np.ndarray | None:
+        """
+        For a held value, a dated set or a top: True at the bars k (k >= 1) where it changes at or before the
+        decision's time into bar k. None for other expressions, and when it never does.
+        """
+        from jet.runvalues import Held
+        from jet.sets import Dated
+        from jet.universe import Top
+
+        if id(node) in self._seen:
+            return self._seen[id(node)]
+        data = self.ev.data
+        out = None
+        match node:
+            case Held():
+                since = node.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1) - data.grid[0]
+                k = since[since % data.bar_ns <= self.at] // data.bar_ns
+                out = np.zeros(data.bars, dtype=np.bool_)
+                out[k[(k >= 1) & (k < data.bars)]] = True
+            case Dated():
+                # - a dated list applies from the first bar opening at or after its date
+                out = np.ones(data.bars, dtype=np.bool_)
+            case Top() if node.at_ns % data.bar_ns <= self.at:
+                out = np.ones(data.bars, dtype=np.bool_)
+        if out is not None:
+            out[0] = False
+            if not out.any():
+                out = None
+        self._seen[id(node)] = out
+        return out
 
 
 class OpenView:

@@ -22,7 +22,7 @@ from jet.expressions import Binary, Const, Expr, PositionValue
 from jet.risk import Exit, Stop, Take, TimeExit
 from jet.runvalues import TargetCode
 from jet.lengths import Length
-from jet.targets import FixedLeverage, SizedTarget, Stagger
+from jet.targets import FixedLeverage, FixedRisk, SizedTarget, Stagger
 
 if TYPE_CHECKING:
     from jet.simulation import Simulator
@@ -259,6 +259,7 @@ class Market(Tactic):
         if strategy.max_entries is not None or strategy.rank_by is not None:
             raise NotImplementedError("entry_by(market(...), max_entries=..., rank_by=...): built for ladder so far")
         mults = {"stop": np.zeros(2), "take": np.zeros(2)}
+        factors = {"stop": np.full(2, np.nan), "take": np.full(2, np.nan)}
         vols = set()
         for block, sides in strategy.risk.sides():
             if block.part != 1.0:
@@ -267,13 +268,16 @@ class Market(Tactic):
                 case TimeExit() | Exit():
                     continue
                 case Stop():
-                    vols.add(self.per_side(mults["stop"], block, block.price, sides, "stop"))
+                    vols.add(self.per_side(mults["stop"], factors["stop"], block, block.price, sides, "stop"))
                 case Take():
                     if len(block.prices()) != 1:
                         raise NotImplementedError(f"market reads one {block.label()} with one price per side so far")
-                    vols.add(self.per_side(mults["take"], block, block.prices()[0], sides, "take"))
+                    vols.add(self.per_side(mults["take"], factors["take"], block, block.prices()[0], sides, "take"))
                 case _:
                     raise NotImplementedError(f"market reads stop, take, after and when so far, not {block.label()}")
+        vols.discard(None)
+        if isinstance(self.target.sizer, FixedRisk) and not vols and np.isnan(factors["stop"]).any():
+            raise NotImplementedError("FixedRisk sizes by the stop's distance: give each side a stop, position.open_price -+ n * volatility or position.open_price * factor")  # fmt: skip
         if len(vols) > 1:
             raise NotImplementedError("the stops and takes of market must be measured in one volatility expression")
         vol = next(iter(vols), None)
@@ -284,6 +288,8 @@ class Market(Tactic):
             **self.target.sizer.market_rules(sim, vols),
             stop_mult=mults["stop"],
             take_mult=mults["take"],
+            stop_factor=factors["stop"],
+            take_factor=factors["take"],
             **sim.exit_arrays(strategy.risk.sides()),
             universe=sim.universe_rows(strategy),
             bar_ns=data.bar_ns,
@@ -299,19 +305,43 @@ class Market(Tactic):
     def state(self, rules: MarketRules, n: int) -> Trackers:
         return Trackers.empty(n, len(rules.time_after))
 
-    def per_side(self, mults: np.ndarray, block: Stop | Take, price: Expr, sides: tuple[int, int], kind: str) -> Expr:
+    def per_side(self, mults: np.ndarray, factors: np.ndarray, block: Stop | Take, price: Expr, sides: tuple[int, int], kind: str) -> Expr | None:  # fmt: skip
         """
-        Puts a stop's or take's multiple of the volatility in `mults` at its side, and gives the volatility expression.
+        Puts a stop's or take's measure at its side and gives the volatility expression it is measured in:
+
+          1. position.open_price -+ n * volatility (Qubx's AtrRiskTracker): n in `mults`, the volatility returned.
+          2. position.open_price * factor (Qubx's StopTakePositionTracker): the factor in `factors`, None returned.
 
         The block must be in BySide, one per side.
         """
         if sides == (1, 1):
             raise NotImplementedError(f"market reads {block.label()} inside by_side(long=..., short=...) so far: its price is below a long's entry and above a short's, or the reverse")  # fmt: skip
         side = sides.index(1)
-        if mults[side] != 0:
+        if mults[side] != 0 or not np.isnan(factors[side]):
             raise NotImplementedError(f"market reads one {block.label()} with one price per side so far")
+        factor = self.open_price_factor(price, side, kind)
+        if factor is not None:
+            factors[side] = factor
+            return None
         mults[side], vol = self.open_price_offset(price, side, kind)
         return vol
+
+    @staticmethod
+    def open_price_factor(price: Expr, side: int, kind: str) -> float | None:
+        """
+        The factor of a price written as position.open_price * factor (or factor * position.open_price), None for
+        another form. A factor on the wrong side of 1 (a long's stop above its entry, ...) raises an error.
+        """
+        if not (isinstance(price, Binary) and price.op == "*"):
+            return None
+        for value, number in ((price.left, price.right), (price.right, price.left)):
+            if isinstance(value, PositionValue) and value.name == "open_price" and isinstance(number, Const):
+                factor = float(number.value)
+                below = (side == 0) == (kind == "stop")
+                if (factor < 1) != below or factor <= 0:
+                    raise ValueError(f"{kind}({price!r}) on the {'long' if side == 0 else 'short'} side: the factor must be {'below' if below else 'above'} 1")  # fmt: skip
+                return factor
+        return None
 
     @staticmethod
     def open_price_offset(price: Expr, side: int, kind: str) -> tuple[float, Expr]:

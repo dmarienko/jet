@@ -37,8 +37,8 @@ class FixedRisk:
         `vols` holds the volatility expressions the stops and takes are measured in. The size comes from the stop's
         distance, so there must be one.
         """
-        if len(vols) != 1:
-            raise NotImplementedError("FixedRisk sizes by the stop's distance: market reads a stop (and a take) measured in one volatility expression")  # fmt: skip
+        if len(vols) > 1:
+            raise NotImplementedError("FixedRisk sizes by the stop's distance: market reads stops and takes measured in one volatility expression")  # fmt: skip
         none = np.zeros((0, 0))
         return dict(sizing=0, risk=self.risk, divide=self.per_symbol, volatility=none, price=none)
 

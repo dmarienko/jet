@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from jet import Array, MarketData, SimulationSettings, Simulator, entry_by, exchanges, market
+from jet.sets import Instruments
 from jet.targets import FixedRisk
 
 U = exchanges.perps("BINANCE.UM")  # - Binance USD-M perpetuals quoted in USDT
@@ -43,6 +44,13 @@ class TestRows:
     def test_field_typo_names_the_closest(self):
         with pytest.raises(AttributeError, match="Closest: close"):
             U.clsoe
+
+    def test_condition_on_a_set_holds_only_its_rows(self):
+        ev = evaluated(hourly(["BTCUSDT", "ETHUSDT", "USDCUSDT"], np.full((3, 4), 100.0), exchange="BINANCE.UM"))
+        V = U[~U.base.isin(["USDC"])]
+        universe = V.close > 0
+        assert Instruments.mask_of(ev, universe)[:, 0].tolist() == [True, True, False]
+        assert ev.value(universe.ohlc().close.count(across="symbols"))[0, 0] == 2
 
     def test_union_mask(self):
         data = hourly(["BTCUSDT", "ETHUSDT", "SOLUSDT"], np.full((3, 4), 100.0), exchange="BINANCE.UM")

@@ -175,6 +175,12 @@ def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, close_leavi
             live = first_update(bars, c, k, u)
             kh = max(0, -(-(live - warmup - bars.time[0]) // bar_ns))
             ex.next_time[c] = first_update(bars, c, kh, 0) if kh <= k else live
+            # - its last price is its warmup history's last close, as Qubx's warmup leaves its quote for a decision
+            # - before its first live update
+            for j in range(k - 1, kh - 1, -1):
+                if not np.isnan(bars.close[j, c]):
+                    ex.last[c] = bars.close[j, c]
+                    break
             joined[c] = 1
             n_joined += 1
             on_join(ex, v, state, rules, c)
@@ -204,6 +210,20 @@ def change_universe(ex, v, bars, state, rules, k, u, warmup, joined, close_leavi
                 on_leave(ex, v, state, rules, c)
                 n_left += 1
     return n_joined + n_left > 0
+
+
+# - not cached: numba cannot cache a function that takes jitted functions (the tactic's)
+@njit
+def release_flat(ex, v, state, rules, on_leave, only=-1):
+    """
+    A symbol asked to leave goes once flat, as Qubx's on_alter_position does for "wait_for_change": symbol `only`, or
+    every symbol when it is -1.
+    """
+    lo, hi = (0, len(ex.member)) if only < 0 else (only, only + 1)
+    for c in range(lo, hi):
+        if ex.leaving[c] == 1 and ex.qty[c] == 0.0:
+            leave(ex, c)
+            on_leave(ex, v, state, rules, c)
 
 
 @njit(cache=True)
@@ -251,10 +271,24 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
             prices[c, 1] = lo if rising else h
             prices[c, 2] = h if rising else lo
             prices[c, 3] = cl
+        # - a universe change before the bar's first update and not after its open decision runs before that decision
+        change_first = (
+            open_on[k] and k > bars.first and universe_slot == 0 and universe_at <= open_at and changes[k]
+        ) and wants_change(ex, rules, k)
         if open_on[k] and k > 0:
             # - an open decision: after the funding records before its time, before the bar's first update. An update
             # - already handed out by the last decision is at or after its time, so it runs at once.
             t_open = b_time[k] + open_at
+            if change_first:
+                t_change = b_time[k] + universe_at
+                while fi < len(f_bar) and (f_bar[fi] < k or (f_bar[fi] == k and f_time[fi] < t_change)):
+                    c = f_symbol[fi]
+                    if f_bar[fi] == k and member[c] == 1:
+                        charge_funding(ex, c, f_rate[fi], f_time[fi])
+                    fi += 1
+                if ex.popped[0] < 0:
+                    hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k, t_change)
+                change_universe(ex, v, bars, state, rules, k, 0, warmup, joined, close_leaving, t_change, on_join, on_leave)  # fmt: skip
             while fi < len(f_bar) and (f_bar[fi] < k or (f_bar[fi] == k and f_time[fi] < t_open)):
                 c = f_symbol[fi]
                 if f_bar[fi] == k and member[c] == 1:
@@ -263,6 +297,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
             if ex.popped[0] < 0:
                 hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k, t_open)
             decide(ex, v, state, open_rules, k - 1, t_open, True)
+            release_flat(ex, v, state, rules, on_leave)
         # - the funding records in this bar, before its first update, each at its own time
         while fi < len(f_bar) and f_bar[fi] <= k:
             c = f_symbol[fi]
@@ -272,7 +307,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
         for u in range(4):
             t_slot = b_time[k] + offsets[u]
             # - the first universe applies at the first record (Qubx's fit at boot), later ones at `universe_slot`
-            if (u == universe_slot or (k == bars.first and u == 0)) and (k == bars.first or changes[k]) and wants_change(ex, rules, k):  # fmt: skip
+            if (u == universe_slot or (k == bars.first and u == 0)) and (k == bars.first or changes[k]) and not change_first and wants_change(ex, rules, k):  # fmt: skip
                 x = pop_next(ex)
                 if x >= 0 and ex.next_time[x] == t_slot:
                     ex.next_time[x] = next_update(bars, x, k, u)
@@ -284,6 +319,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
                 ex.popped[0] = -1
                 if ex.member[x] == 1:
                     update(ex, v, bars, state, rules, prices, x, k, u, on_fill)
+                    release_flat(ex, v, state, rules, on_leave, x)
             reordered[0] = 0
             i = 0
             while i < n_order[0]:
@@ -298,6 +334,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
                         bid, ask = p - half_tick[c], p + half_tick[c]
                         if open_orders[c] > 0 and (stops[c] > 0 or ask <= buy_max[c] or bid >= sell_min[c]):
                             update(ex, v, bars, state, rules, prices, c, k, u, on_fill)
+                            release_flat(ex, v, state, rules, on_leave, c)
                             if reordered[0] == 1:
                                 reordered[0] = 0
                                 i = 0
@@ -315,11 +352,13 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
                 # - bar's open (open_rules). It runs once the next update is handed out, which runs right after it.
                 hand_out_next(ex, bars, k)
                 decide(ex, v, state, open_rules, k, b_time[k] + after_at, True)
+                release_flat(ex, v, state, rules, on_leave)
         if k < n_bars - 1 and decide_on[k]:
             # - the decision runs once the next record is handed out: a funding record at the next bar's open, else
             # - the first symbol's next update
             hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k + 1, np.iinfo(np.int64).min)
             decide(ex, v, state, rules, k, bars.time[k] + decide_at, enter_on[k])
+            release_flat(ex, v, state, rules, on_leave)
         out_equity[k] = equity(ex)
 
 

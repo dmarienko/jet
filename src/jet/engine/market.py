@@ -73,6 +73,8 @@ class MarketRules(structref.StructRefProxy):
         "price",  # - close price for InverseVolatility sizing, shape (bars, symbols), empty for FixedRisk
         "stop_mult",  # - stop distance from entry in units of vol, for long and short (0: no stop)
         "take_mult",  # - take distance from entry in units of vol, for long and short (0: no take)
+        "stop_factor",  # - stop at entry x this factor, rounded down to the tick, for long and short (NaN: none)
+        "take_factor",  # - take at entry x this factor, rounded down to the tick, for long and short (NaN: none)
         "time_after",  # - position age (ns) at which each TimeExit closes the position
         "time_part",  # - fraction of the position each TimeExit closes (always 1.0: Market refuses part=)
         "time_side",  # - 1 where a TimeExit applies to the side (long, short), shape (blocks, 2)
@@ -84,10 +86,11 @@ class MarketRules(structref.StructRefProxy):
         "bar_ns",  # - bar length (ns)
     )
 
-    def __new__(cls, signal, vol, sizing, risk, divide, volatility, price, stop_mult, take_mult, time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
+    def __new__(cls, signal, vol, sizing, risk, divide, volatility, price, stop_mult, take_mult, stop_factor, take_factor, time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
             cls, signal, vol, int(sizing), float(risk), int(divide), volatility, price, stop_mult, take_mult,
-            time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, int(bar_ns),
+            stop_factor, take_factor, time_after, time_part, time_side, exit_when, exit_block, exit_side, universe,
+            int(bar_ns),
         )  # fmt: skip
 
 
@@ -263,8 +266,10 @@ def decide(ex, v, tr, r, k, t, enter):
             continue
         side = 0 if s > 0 else 1
         m_stop, m_take = r.stop_mult[side], r.take_mult[side]
-        # - the stop and take are measured in the volatility: Qubx's AtrRiskTracker drops a signal without one
-        stops = r.sizing == 0 or m_stop > 0 or m_take > 0
+        f_stop, f_take = r.stop_factor[side], r.take_factor[side]
+        # - a stop or take measured in the volatility: Qubx's AtrRiskTracker drops a signal without one. One at a
+        # - factor of the entry (StopTakePositionTracker) reads no volatility.
+        stops = (r.sizing == 0 and np.isnan(f_stop)) or m_stop > 0 or m_take > 0
         # - `vol` is empty when no stop or take reads it
         a = r.vol[k, c] if stops else np.nan
         if stops and not (np.isfinite(a) and a > 0):
@@ -273,10 +278,15 @@ def decide(ex, v, tr, r, k, t, enter):
             continue
         entry = ex.ask[c] if s > 0 else ex.bid[c]
         stop = np.nan
-        if r.sizing == 0 or m_stop > 0:
+        if not np.isnan(f_stop):
+            # - StopTakePositionTracker: entry x (1 -+ stop_risk), rounded down to the tick on both sides
+            stop = on_grid(entry * f_stop, v.tick_scale[c], False)
+        elif r.sizing == 0 or m_stop > 0:
             stop = entry - m_stop * a if side == 0 else entry + m_stop * a
         take = np.nan
-        if m_take > 0:
+        if not np.isnan(f_take):
+            take = on_grid(entry * f_take, v.tick_scale[c], False)
+        elif m_take > 0:
             take = entry + m_take * a if side == 0 else entry - m_take * a
         if r.sizing == 2:
             # - qubx.trackers.sizers FixedLeverageSizer, in its order of operations

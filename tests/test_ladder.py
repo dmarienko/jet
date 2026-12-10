@@ -21,7 +21,9 @@ from panel import Panel
 from qubx.core.basics import DataType, Deal, Instrument, Order
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
-from jet import Array, Fees, Ladder, MaxPositions, Strategy, Take, TimeExit, position
+from jet import Array, Chain, after, costs, entry_by, exit_by, ladder, position, take, exchanges
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 
 
 @dataclass
@@ -256,22 +258,18 @@ class TestLadder:
                 out.add((int(t.value), s))
         return out
 
-    def jet_strategy(self) -> Strategy:
+    def jet_strategy(self) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
         entry = np.zeros((len(p.symbols), len(grid)), dtype=bool)
         for t, s in self.decisions():
             entry[p.symbols.index(s), np.searchsorted(grid, t) - 1] = True
-        return Strategy(
-            entry=Array(entry, "entry"),
-            size=0.1,
-            execution=Ladder(first_below=0.002, add_levels=(-0.004, -0.008), add_sizes=(1.0, 2.0)),
-            risk=Take(price=[position.avg_price * x for x in (1.006, 1.008, 1.010)])
-            + TimeExit("40min", part=0.5)
-            + TimeExit("90min"),
-            limits=MaxPositions(1),
-            costs=Fees(maker=p.maker, taker=p.taker),
-        )
+        dip = Array(entry, "entry")
+        return (
+            entry_by(ladder(dip, size=0.1, first_below=0.002, adds=[(-0.004, 1.0), (-0.008, 2.0)]), max_entries=1)
+            >> exit_by(take([position.avg_price * x for x in (1.006, 1.008, 1.010)]) | after("40min", part=0.5) | after("90min"))
+            >> costs(U.fees(maker=p.maker, taker=p.taker))
+        )  # fmt: skip
 
     def test_fills_equal_to_qubx(self) -> None:
         qubx = self.panel.qubx(PlannedLadder(plan=self.decisions(), capital=self.panel.capital))

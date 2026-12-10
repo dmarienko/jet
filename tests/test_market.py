@@ -16,8 +16,26 @@ from qubx.trackers.composite import CompositeTrackerPerSide
 from qubx.trackers.riskctrl import AtrRiskTracker
 from qubx.trackers.sizers import FixedRiskSizer, InverseVolatilitySizer
 
-from jet import Array, BySide, Exit, Fees, FixedRisk, InverseVolatility, Market, Stop, Strategy, Take, TimeExit, close
-from jet import position
+from jet import (
+    Array,
+    Chain,
+    FixedRisk,
+    InverseVolatility,
+    after,
+    by_side,
+    costs,
+    entry_by,
+    exchanges,
+    exit_by,
+    market,
+    position,
+    stop,
+    take,
+    when,
+)
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
+close = U.close
 
 
 class FixedVolatility(AtrRiskTracker):
@@ -55,7 +73,9 @@ class PlannedSignals(IStrategy):
 
     def on_event(self, ctx: IStrategyContext, event):
         now = int(ctx.time().astype("datetime64[ns]").astype(np.int64))
-        return [i.signal(ctx.time(), s) for i in ctx.instruments if (s := self.plan.get((now, i.symbol)))]
+        return [
+            i.signal(ctx.time(), self.plan[(now, i.symbol)]) for i in ctx.instruments if (now, i.symbol) in self.plan
+        ]
 
     def tracker(self, ctx: IStrategyContext):
         sizer = FixedRiskSizer(self.risk_pct, divide_by_symbols=True)
@@ -68,11 +88,12 @@ class PlannedSignals(IStrategy):
 class TestMarket:
     panel = Panel()  # - bars shared by the Jet and Qubx runs
     volatility = {"BTCUSDT": 90.0, "ETHUSDT": 7.0}  # - volatility per symbol (in price) for stops and takes
-    # - (hour, minute, symbol, side): longs and shorts, a reversal, a repeated side
+    # - (hour, minute, symbol, side): longs and shorts, a reversal, a repeated side, and 0 (target 0: close)
     plan = (
         (2, 10, "BTCUSDT", 1), (2, 10, "ETHUSDT", -1), (4, 0, "BTCUSDT", -1), (5, 30, "ETHUSDT", -1),
         (7, 0, "ETHUSDT", 1), (9, 45, "BTCUSDT", 1), (12, 0, "BTCUSDT", 1), (12, 0, "ETHUSDT", -1),
-        (16, 20, "ETHUSDT", 1), (20, 0, "BTCUSDT", -1), (25, 0, "ETHUSDT", -1), (28, 0, "BTCUSDT", 1),
+        (12, 30, "BTCUSDT", 0), (16, 20, "ETHUSDT", 1), (17, 0, "ETHUSDT", 0), (20, 0, "BTCUSDT", -1),
+        (25, 0, "ETHUSDT", -1), (28, 0, "BTCUSDT", 1),
     )  # fmt: skip
 
     def decisions(self) -> dict[tuple[int, str], int]:
@@ -82,23 +103,22 @@ class TestMarket:
         day = pd.Timestamp(self.panel.start)
         return {(int((day + pd.Timedelta(hours=h, minutes=m, seconds=59)).value), s): x for h, m, s, x in self.plan}
 
-    def jet_strategy(self) -> Strategy:
+    def jet_strategy(self) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
-        signal = np.zeros((len(p.symbols), len(grid)))
+        signal = np.full((len(p.symbols), len(grid)), np.nan)  # - NaN: no signal
         for (t, s), x in self.decisions().items():
             # - the decision in a bar's last second is the bar's
             signal[p.symbols.index(s), np.searchsorted(grid, t) - 1] = x
         vol = Array(np.array([[self.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
-        return Strategy(
-            target=Array(signal, "signal") * FixedRisk(0.04, per_symbol=True),
-            execution=Market(),
-            risk=BySide(
-                long=Stop(price=position.open_price - 3.0 * vol) + Take(price=position.open_price + 5.0 * vol),
-                short=Stop(price=position.open_price + 2.0 * vol) + Take(price=position.open_price - 4.0 * vol),
-            ),
-            costs=Fees(maker=p.maker, taker=p.taker),
-        )
+        return (
+            entry_by(market(Array(signal, "signal") * FixedRisk(0.04, per_symbol=True)))
+            >> exit_by(by_side(
+                long=stop(position.open_price - 3.0 * vol) | take(position.open_price + 5.0 * vol),
+                short=stop(position.open_price + 2.0 * vol) | take(position.open_price - 4.0 * vol),
+            ))
+            >> costs(U.fees(maker=p.maker, taker=p.taker))
+        )  # fmt: skip
 
     def test_as_qubx_result_equal_to_qubx(self) -> None:
         q = self.panel.qubx_result(PlannedSignals(plan=self.decisions(), volatility=self.volatility))
@@ -191,27 +211,26 @@ class TestMarketExits:
             exits={(self.at(h, m), s): sides for h, m, s, sides in self.exits},
         )  # fmt: skip
 
-    def jet_strategy(self) -> Strategy:
+    def jet_strategy(self) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
         bar = lambda h, m: np.searchsorted(grid, self.at(h, m)) - 1  # noqa: E731
-        signal = np.zeros((len(p.symbols), len(grid)))
+        signal = np.full((len(p.symbols), len(grid)), np.nan)  # - NaN: no signal
         for h, m, s, x in self.plan:
             signal[p.symbols.index(s), bar(h, m)] = x
         both, longs = np.zeros(signal.shape, dtype=bool), np.zeros(signal.shape, dtype=bool)
         for h, m, s, sides in self.exits:
             (both if sides == (1, 1) else longs)[p.symbols.index(s), bar(h, m)] = True
         vol = Array(np.array([[self.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
-        return Strategy(
-            target=Array(signal, "signal") * FixedRisk(0.04, per_symbol=True),
-            execution=Market(),
-            risk=BySide(
-                long=Stop(price=position.open_price - 4.0 * vol) + Take(price=position.open_price + 6.0 * vol)
-                + TimeExit("3h") + Exit(when=Array(longs, "long exit"), block_entry="1h"),
-                short=Stop(price=position.open_price + 4.0 * vol) + Take(price=position.open_price - 6.0 * vol)
-                + TimeExit("2h"),
-            ) + Exit(when=Array(both, "exit"), block_entry="1h"),
-            costs=Fees(maker=p.maker, taker=p.taker),
+        return (
+            entry_by(market(Array(signal, "signal") * FixedRisk(0.04, per_symbol=True)))
+            >> exit_by(by_side(
+                long=stop(position.open_price - 4.0 * vol) | take(position.open_price + 6.0 * vol)
+                | after("3h") | when(Array(longs, "long exit"), block="1h"),
+                short=stop(position.open_price + 4.0 * vol) | take(position.open_price - 6.0 * vol)
+                | after("2h"),
+            ) | when(Array(both, "exit"), block="1h"))
+            >> costs(U.fees(maker=p.maker, taker=p.taker))
         )  # fmt: skip
 
     def test_fills_equal_to_qubx(self) -> None:
@@ -233,16 +252,16 @@ class TestMarketRefuses:
     def run(self, risk) -> None:
         p = self.panel
         bars = len(p.grid)
-        side = Array(np.zeros((len(p.symbols), bars)), "signal")
-        p.jet_result(Strategy(target=side * FixedRisk(0.04), execution=Market(), risk=risk))
+        side = Array(np.full((len(p.symbols), bars), np.nan), "signal")
+        p.jet_result(entry_by(market(side * FixedRisk(0.04))) >> exit_by(risk))
 
     @pytest.mark.parametrize(
         "risk, says",
         [
-            (BySide(long=Stop(price=position.open_price - 3.0 * close) + TimeExit("1h", part=0.5)), "part="),
-            (BySide(long=Stop(price=position.open_price - 3.0 * close, part=0.5)), "part="),
-            (Stop(price=position.open_price - 3.0 * close), "inside BySide"),
-            (TimeExit("1h"), "stop's distance"),
+            (by_side(long=stop(position.open_price - 3.0 * close) | after("1h", part=0.5)), "part="),
+            (by_side(long=stop(position.open_price - 3.0 * close, part=0.5)), "part="),
+            (stop(position.open_price - 3.0 * close), "inside by_side"),
+            (after("1h"), "stop's distance"),
         ],
     )
     def test_named_in_the_error(self, risk, says: str) -> None:
@@ -290,23 +309,19 @@ class TestMarketInverseVolatility:
     def decisions(self) -> dict[tuple[int, str], int]:
         return TestMarket.decisions(self)
 
-    def jet_strategy(self, stops: bool) -> Strategy:
+    def jet_strategy(self, stops: bool) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
-        signal = np.zeros((len(p.symbols), len(grid)))
+        signal = np.full((len(p.symbols), len(grid)), np.nan)  # - NaN: no signal
         for (t, s), x in self.decisions().items():
             signal[p.symbols.index(s), np.searchsorted(grid, t) - 1] = x
         vol = Array(np.array([[TestMarket.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
-        risk = BySide(
-            long=Stop(price=position.open_price - 3.0 * vol) + Take(price=position.open_price + 5.0 * vol),
-            short=Stop(price=position.open_price + 2.0 * vol) + Take(price=position.open_price - 4.0 * vol),
+        risk = by_side(
+            long=stop(position.open_price - 3.0 * vol) | take(position.open_price + 5.0 * vol),
+            short=stop(position.open_price + 2.0 * vol) | take(position.open_price - 4.0 * vol),
         )  # fmt: skip
-        return Strategy(
-            target=Array(signal, "signal") * InverseVolatility(0.2, period=30, per_universe=True),
-            execution=Market(),
-            risk=risk if stops else None,
-            costs=Fees(maker=p.maker, taker=p.taker),
-        )
+        chain = entry_by(market(Array(signal, "signal") * InverseVolatility(0.2, period=30, per_universe=True)))
+        return (chain >> exit_by(risk) if stops else chain) >> costs(U.fees(maker=p.maker, taker=p.taker))
 
     @pytest.mark.parametrize("stops", [True, False])
     def test_fills_equal_to_qubx(self, stops: bool) -> None:

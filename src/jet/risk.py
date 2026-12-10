@@ -1,5 +1,5 @@
 """
-Risk blocks: exits on an open position, added together with `+`.
+Risk blocks: exits on an open position, joined with `|` (whichever triggers first) in a chain's `exit(...)`.
 
 All blocks are active together, and each acts at most once per position. Within one bar the engine:
 
@@ -21,12 +21,17 @@ class RiskBlock:
     """
 
     part: float  # - fraction of the position to close (1.0 for the whole position)
+    called: str  # - the block's name in a chain, e.g. "take"
 
-    def __add__(self, other: "RiskBlock | Risk") -> "Risk":
-        return Risk((self,)) + other
+    def __or__(self, other: "RiskBlock | Risk") -> "Risk":
+        return Risk((self,)) | other
+
+    def __bool__(self) -> bool:
+        # - Python's `or` can't be redefined: `a or b` would keep `a` and drop `b`
+        raise TypeError('exits are joined with |, e.g. stop(...) | after("1d"), not with or / and')
 
     def label(self) -> str:
-        return type(self).__name__
+        return self.called
 
     def check_part(self) -> None:
         if not 0.0 < self.part <= 1.0:
@@ -42,8 +47,8 @@ class Take(RiskBlock):
     before that fill.
 
     Examples:
-        Take(price=position.avg_price * 1.0056)
-        Take(price=[position.avg_price * (1 + x) for x in (0.0056, 0.00567, 0.0058)])
+        take(position.avg_price * 1.0056)
+        take([position.avg_price * (1 + x) for x in (0.0056, 0.00567, 0.0058)])
     """
 
     # - take price, an expression over position values, or a list of them by number of adds filled (the last also used
@@ -51,10 +56,12 @@ class Take(RiskBlock):
     price: Any
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
 
+    called = "take"
+
     def __post_init__(self) -> None:
         if isinstance(self.price, (list, tuple)):
             if not self.price:
-                raise ValueError("Take(price=[]): give at least one price")
+                raise ValueError("take([]): give at least one price")
             self.price = tuple(Expr.wrap(p) for p in self.price)
         else:
             self.price = Expr.wrap(self.price)
@@ -74,11 +81,13 @@ class Stop(RiskBlock):
 
     The stop is placed once the position reaches its target.
 
-    Example: Stop(price=position.open_price - 4.0 * atr)
+    Example: stop(position.open_price - 4.0 * atr)
     """
 
     price: Any  # - stop price, an expression over a position value
     part: float = 1.0  # - fraction of the position to close (1.0 for the whole position)
+
+    called = "stop"
 
     def __post_init__(self) -> None:
         self.price = Expr.wrap(self.price)
@@ -92,19 +101,18 @@ class BySide(RiskBlock):
 
     A missing side has no blocks.
 
-    Example: BySide(long=Stop(price=position.open_price - 3.0 * atr), short=Stop(price=position.open_price + 2.0 * atr))
+    Example: by_side(long=stop(position.open_price - 3.0 * atr), short=stop(position.open_price + 2.0 * atr))
     """
 
     long: Any = None  # - risk blocks for long positions, or None for none
     short: Any = None  # - risk blocks for short positions, or None for none
     part: float = 1.0  # - not used: each block inside has its own part
 
+    called = "by_side"
+
     def __post_init__(self) -> None:
         self.long = Risk.of(self.long)
         self.short = Risk.of(self.short)
-
-    def label(self) -> str:
-        return "BySide"
 
 
 @dataclass(eq=False)
@@ -114,18 +122,20 @@ class TimeExit(RiskBlock):
 
     The age is counted in bars from the first fill.
 
-    Example: TimeExit("5d")
+    Example: after("5d")
     """
 
     after: Length  # - age at which the position is sold, e.g. "5d"
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
+
+    called = "after"
 
     def __post_init__(self) -> None:
         self.after = Length.of(self.after)
         self.check_part()
 
     def label(self) -> str:
-        return f"TimeExit({self.after}{'' if self.part == 1.0 else f', part={self.part:g}'})"
+        return f"after({self.after}{'' if self.part == 1.0 else f', part={self.part:g}'})"
 
 
 @dataclass(eq=False)
@@ -133,19 +143,19 @@ class Exit(RiskBlock):
     """
     Sells at the close (taker) on a bar where a condition is true.
 
-    Example: Exit(when=rel_24h <= -0.15, every="1h", block_entry="24h")
+    Example: when((rel_24h <= -0.15) & schedule("1h -1s"), block="24h")
     """
 
-    when: Any  # - condition on which the position is sold
-    every: Length | None = None  # - period at whose end the condition is checked, e.g. "1h" (None for every bar)
+    when: Any  # - condition on which the position is sold, e.g. checked only at some times with & schedule(...)
     # - time after the condition held during which no new position is opened on the symbol (None for no wait)
-    block_entry: Length | None = None
+    block: Length | None = None
     part: float = 1.0  # - fraction of the position to sell (1.0 for the whole position)
+
+    called = "when"
 
     def __post_init__(self) -> None:
         self.when = Expr.wrap(self.when)
-        self.every = Length.of(self.every)
-        self.block_entry = Length.of(self.block_entry)
+        self.block = Length.of(self.block)
         self.check_part()
 
 
@@ -157,12 +167,14 @@ class Risk:
 
     blocks: tuple[RiskBlock, ...] = ()  # - risk blocks, in the order written
 
-    def __add__(self, other: "RiskBlock | Risk") -> "Risk":
+    def __or__(self, other: "RiskBlock | Risk") -> "Risk":
         more = other.blocks if isinstance(other, Risk) else (other,)
         for b in more:
             if not isinstance(b, RiskBlock):
                 raise TypeError(f"{type(b).__name__} is not a risk block")
         return Risk(self.blocks + more)
+
+    __bool__ = RiskBlock.__bool__
 
     def sides(self) -> list[tuple[RiskBlock, tuple[int, int]]]:
         """

@@ -12,6 +12,7 @@ import pandas as pd
 
 from jet.expressions import Expr
 from jet.lengths import Length
+from jet.steps import Step
 
 
 _DEFAULT_BLACKLIST = (
@@ -221,7 +222,7 @@ class RebuildTimes:
 
 
 @dataclass(eq=False)
-class Top(Expr):
+class Top(Expr, Step):
     """
     Universe of the `n` largest assets by market capitalization, traded as perpetuals.
 
@@ -236,7 +237,8 @@ class Top(Expr):
     A list applies from the bar its rebuild falls in until the bar of the next rebuild. The list of the period the data
     starts in applies from the first bar. Evaluates to a (symbols, bars) mask.
 
-    Example: Top(20, by=MarketCap(stamps=7), every="1mo at 00:00:30")
+    Written in a chain as `top(20, by=MarketCap(stamps=7), every="1mo at 00:00:30")`, after `perps(...)`, whose venue
+    and quote it takes.
     """
 
     n: int  # - number of assets in the universe
@@ -256,6 +258,9 @@ class Top(Expr):
     lists: dict = field(default_factory=dict, compare=False, repr=False)  # - cache of built lists, by rebuild time
     # - caps and daily bars the cached lists were built from
     tables: list = field(default_factory=list, compare=False, repr=False)
+
+    called = "top"
+    stage = Step.UNIVERSE
 
     def __post_init__(self) -> None:
         self.rebuilds
@@ -388,4 +393,4 @@ class Top(Expr):
         return out
 
     def __repr__(self) -> str:
-        return f"Top({self.n}, by={self.by}, every={self.every!r})"
+        return f"top({self.n}, by={self.by}, every={self.every!r})"

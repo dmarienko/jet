@@ -10,10 +10,13 @@ import numpy as np
 from qubx.core.series import OHLCV
 from qubx.ta import indicators as ta
 
-from jet import close, high, low, ohlc
+from jet import exchanges
 from jet import ta as ta_
 from jet.engine.exchange import Bars
 from jet.indicators import SeriesReplay, TakerImbalance
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
+close, high, low, ohlc = U.close, U.high, U.low, U.ohlc()
 
 
 class PerUpdate:

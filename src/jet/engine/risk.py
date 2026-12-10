@@ -5,7 +5,8 @@ Each check says what a block does on one symbol at one decision. The tactic then
 orders. The blocks are read from arrays a tactic's rules hold:
 
   1. Exit blocks: `exit_when` (blocks, bars, symbols), true where the condition holds, already read only at each block's
-     `every`. `exit_block` (ns) is the time new positions of the block's sides stay blocked after its condition held.
+     `every`. `exit_block` (ns) is the time new positions of the block's sides stay blocked after its condition held,
+     the decision where it held included (-1: not blocked at all).
      `exit_side` (blocks, 2) is 1 where the block applies to longs and to shorts.
   2. TimeExit blocks: `time_after` (ns) is the position age at which each acts, the blocks closing part listed first.
      `time_part` is the fraction of the position each closes, 1.0 for all of it. `time_side` is as `exit_side`.

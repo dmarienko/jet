@@ -1,15 +1,21 @@
 """
-Targets: what a strategy holds, a side sized by FixedRisk or InverseVolatility, or a Stagger of books.
+Targets: a side times FixedRisk, InverseVolatility or FixedLeverage is market's target, a Stagger is limit's.
 """
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from qubx.trackers.sizers import annual_factor_sqrt
 
-from jet.expressions import Expr, ohlc
+from jet.expressions import Column, Expr, Ohlc
 from jet.indicators import Qubx, ta
 from jet.lengths import Length
+
+if TYPE_CHECKING:
+    from jet.simulation import Simulator
+
+CLOSE = Column("close")  # - the strategy universe's close, one object so the simulator's cache finds it again
 
 
 @dataclass
@@ -17,12 +23,24 @@ class FixedRisk:
     """
     A size that loses a set share of equity if the position's stop is hit, as Qubx's FixedRiskSizer computes it.
 
-    Example: side * FixedRisk(0.04, per_symbol=True)
+    Example: market(side * FixedRisk(0.04, per_symbol=True))
     """
 
     risk: float  # - share of equity lost if the stop is hit
     # - divide the size by the number of symbols in the universe at each decision (Qubx's divide_by_symbols)
     per_symbol: bool = False
+
+    def market_rules(self, sim: "Simulator", vols: set[Expr]) -> dict[str, Any]:
+        """
+        The sizing fields of Market's rules (jet.engine.market.MarketRules): sizing 0, the risk, and whether to divide.
+
+        `vols` holds the volatility expressions the stops and takes are measured in. The size comes from the stop's
+        distance, so there must be one.
+        """
+        if len(vols) != 1:
+            raise NotImplementedError("FixedRisk sizes by the stop's distance: market reads a stop (and a take) measured in one volatility expression")  # fmt: skip
+        none = np.zeros((0, 0))
+        return dict(sizing=0, risk=self.risk, divide=self.per_symbol, volatility=none, price=none)
 
     def __rmul__(self, side: Any) -> "SizedTarget":
         return SizedTarget(Expr.wrap(side), self)
@@ -42,7 +60,7 @@ class InverseVolatility:
     `period` bars. With a shorter warmup, Qubx's sizer reads the missing bars from storage at its first sizing, and Jet
     does not.
 
-    Example: side * InverseVolatility(0.25)
+    Example: market(side * InverseVolatility(0.25))
     """
 
     target_risk: float  # - target annualized volatility of the position, as a share of equity
@@ -54,7 +72,21 @@ class InverseVolatility:
 
     def __post_init__(self) -> None:
         Qubx.check_period(self.period, "InverseVolatility(period=...)")
-        self.atr = ta.atr(ohlc, self.period, self.smoother, percentage=True)
+        self.atr = ta.atr(Ohlc(), self.period, self.smoother, percentage=True)
+
+    def market_rules(self, sim: "Simulator", vols: set[Expr]) -> dict[str, Any]:
+        """
+        The sizing fields of Market's rules (jet.engine.market.MarketRules): sizing 1, the target risk, whether to
+        divide, and the volatility and close each decision reads.
+        """
+        volatility = self.volatility(sim.data.timeframe)
+        return dict(
+            sizing=1,
+            risk=self.target_risk,
+            divide=self.per_universe,
+            volatility=sim.cached("volatility", (self,), lambda: sim.full(volatility, np.float64).T.copy()),
+            price=sim.cached("close", (CLOSE,), lambda: sim.full(CLOSE, np.float64).T.copy()),
+        )
 
     def volatility(self, timeframe: Length) -> Expr:
         """
@@ -66,14 +98,38 @@ class InverseVolatility:
         return SizedTarget(Expr.wrap(side), self)
 
 
+@dataclass
+class FixedLeverage:
+    """
+    A size of `leverage` times the equity per unit of side, as Qubx's FixedLeverageSizer computes it.
+
+    Example: market(side * FixedLeverage(0.1)), 10 % of the equity per symbol
+    """
+
+    leverage: float  # - position value per unit of side, as a multiple of the equity
+    # - divide the size by the number of symbols in the universe at each decision (Qubx's split_by_symbols)
+    per_symbol: bool = False
+
+    def market_rules(self, sim: "Simulator", vols: set[Expr]) -> dict[str, Any]:
+        """
+        The sizing fields of Market's rules (jet.engine.market.MarketRules): sizing 2, the leverage, and whether to
+        divide.
+        """
+        none = np.zeros((0, 0))
+        return dict(sizing=2, risk=self.leverage, divide=self.per_symbol, volatility=none, price=none)
+
+    def __rmul__(self, side: Any) -> "SizedTarget":
+        return SizedTarget(Expr.wrap(side), self)
+
+
 @dataclass(eq=False)
 class SizedTarget:
     """
-    A side and its sizing: the `target` of a Market strategy.
+    A side and its sizing, market's target: e.g. cross * FixedRisk(0.01).
     """
 
     side: Expr  # - side to hold: +1 long, -1 short, 0 for no new target
-    sizer: FixedRisk | InverseVolatility  # - sizing used to compute the quantity
+    sizer: FixedRisk | InverseVolatility | FixedLeverage  # - sizing of the target
 
 
 @dataclass(eq=False)

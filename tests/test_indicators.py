@@ -16,10 +16,29 @@ from qubx.ta import indicators as qubx_ta
 from test_market import PlannedSignals
 from test_replay import PerUpdate
 
-from jet import Array, BySide, Fees, FixedRisk, Market, SimulationSettings, Simulator, Stop, Strategy, Take, Where
-from jet import close, high, low, ohlc, position, ta
+from jet import (
+    Array,
+    Chain,
+    FixedRisk,
+    SimulationSettings,
+    Simulator,
+    iff,
+    by_side,
+    costs,
+    entry_by,
+    exchanges,
+    exit_by,
+    market,
+    position,
+    stop,
+    ta,
+    take,
+)
 from jet.engine.exchange import Bars
 from jet.indicators import SeriesReplay
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
+close, high, low, ohlc = U.close, U.high, U.low, U.ohlc()
 
 
 class TestQubxOnWholeBars:
@@ -136,20 +155,19 @@ class TestQubxInARun:
     panel = Panel()  # - bars shared by the Jet and Qubx runs
     volatility = {"BTCUSDT": 90.0, "ETHUSDT": 7.0}  # - volatility per symbol (in price) for stops and takes
 
-    def jet_strategy(self) -> Strategy:
+    def jet_strategy(self) -> Chain:
         p = self.panel
         rsi, trend = ta.rsi(close, 14), ta.super_trend(ohlc, 22, 3.0)
         vol = Array(np.array([[self.volatility[s]] * len(p.grid) for s in p.symbols]), "volatility")
-        return Strategy(
-            target=Where((rsi < 35) & (trend > 0), 1, Where((rsi > 65) & (trend < 0), -1, 0))
-            * FixedRisk(0.04, per_symbol=True),  # fmt: skip
-            execution=Market(),
-            risk=BySide(
-                long=Stop(price=position.open_price - 3.0 * vol) + Take(price=position.open_price + 5.0 * vol),
-                short=Stop(price=position.open_price + 2.0 * vol) + Take(price=position.open_price - 4.0 * vol),
-            ),
-            costs=Fees(maker=p.maker, taker=p.taker),
-        )
+        side = iff((rsi < 35) & (trend > 0), 1, iff((rsi > 65) & (trend < 0), -1))  # - NaN elsewhere: no signal
+        return (
+            entry_by(market(side * FixedRisk(0.04, per_symbol=True)))
+            >> exit_by(by_side(
+                long=stop(position.open_price - 3.0 * vol) | take(position.open_price + 5.0 * vol),
+                short=stop(position.open_price + 2.0 * vol) | take(position.open_price - 4.0 * vol),
+            ))
+            >> costs(U.fees(maker=p.maker, taker=p.taker))
+        )  # fmt: skip
 
     def test_fills_equal_to_qubx(self) -> None:
         qubx = self.panel.qubx(IndicatorSignals(volatility=self.volatility))
@@ -187,10 +205,8 @@ class TestNumbaCopies:
         assert read.numba is not None
         p = self.panel
         vol = Array(np.full((len(p.symbols), len(p.grid)), 50.0), "volatility")
-        strategy = Strategy(
-            target=Where(read > 0, 1, 0) * FixedRisk(0.01),
-            execution=Market(),
-            risk=BySide(long=Stop(price=position.open_price - 3.0 * vol)),
+        strategy = entry_by(market(iff(read > 0, 1, 0) * FixedRisk(0.01))) >> exit_by(
+            by_side(long=stop(position.open_price - 3.0 * vol))
         )
         sim = Simulator(p.market_data(), SimulationSettings(start=p.run_from, capital=p.capital, instruments=p.symbols))
         sim.inputs(strategy)

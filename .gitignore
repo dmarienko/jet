@@ -16,3 +16,4 @@ dist/
 # - local editor and agent settings
 .mcp.json
 .vscode/
+demo/2.0 Design.canvas

@@ -1,0 +1,350 @@
+# Strategies as chains
+
+A strategy is written as a chain of steps joined by `>>`, read left to right. It is the only way to write one. The
+chain gives the slots the engine reads (`jet.slots.Slots`, internal), so the engine and its results are as before.
+
+```python
+top20 >> entry_by(market(cross * FixedRisk(0.01))) >> exit_by(stop(...) | after("7d")) >> costs(U.fees(...) + funding())
+```
+
+## Agreed (Dmitry, 2026-12-08)
+
+1. The shape `top20 >> entry_by(...) >> exit_by(...) >> costs(...)`: `>>` between steps.
+2. A tactic holds its own signal and sizing: `market(cross * FixedRisk(0.01))`, `ladder(dip, size=0.004, ...)`,
+   `limit(Stagger(...))`. `entry_by(...)` holds one tactic, and the most symbols held at once: `max_entries=4`.
+3. `|` joins exits inside `exit_by(...)`: whichever triggers first acts. Python's `or` can't be redefined, so `or` and
+   `and` between exits raise an error instead of dropping one.
+4. Costs are one step, the fees and funding added: `costs(U.fees(...) + funding())`.
+5. `at("00:00:01", ...)`: the times of the entry decisions, a step before `entry_by` (Qubx's schedule format since phase 3).
+
+## Agreed (Dmitry, 2026-12-09) and built: sets of instruments and their fields
+
+This is what jet has of the rules agreed for the chain's shape (phase 1).
+
+```python
+U = exchanges.perps("BINANCE.UM", quoted="USDT")      # - rows from Qubx's lookup, delisted ones included
+U["BTCUSDT"], U[["BTCUSDT", "ETHUSDT"]]                # - by symbol; unknown names in a list: skipped, one warning
+U[~U.base.isin(["USDC", "FDUSD"])]                     # - by a condition (Instrument fields or market data)
+U[frame]                                               # - dated lists: each holds from its date to the next
+B + H                                                  # - the rows of both
+universe = U[...].at("@00:00:30")                      # - a set, or a true / false value over one, held at times
+universe.close, universe.age, U.base, U.ohlc()         # - fields only off a set; dir(U) lists them
+universe >> entry_by(...)                              # - a universe starts a chain
+```
+
+1. A field read off a set says which rows `median(across="symbols")` works over: `universe.close.median(...)` over the
+   universe's rows at each bar, `U.close.median(...)` over all of U's.
+2. Rows of an exchange the lookup has no instruments of (stocks, CFDs) come from the data: the data names its
+   `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes (Dmitry,
+   2026-12-09: "From the loaded data").
+3. `.if_has_position_then(policy)`: only "wait_for_change", the engine's way, runs (a leaving symbol goes once its
+   position is closed; the reference Qubx runs use it and match). "close" and "wait_for_close" raise until built.
+4. `.at(schedule)` over market data: at a time inside bar k, the value of the last bar closed by then (bar k at its
+   last second, else bar k - 1), held from bar k on; a non-number keeps the value before.
+5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (Dmitry: the last rate paid, held on every
+   bar until the next payment, from the bar the payment falls in) and `capitalization` (Dmitry: per asset, the
+   Instrument's underlying, the last record before the bar's day, as Top ranks; `load(..., caps=True)`).
+   `funding_payment` (Dmitry: the rate on the bar of each payment, NaN between, Qubx's data type name), so a day's
+   payments are `U.funding_payment.sum("1d")` on any bar length and venue cadence. `x.sum("1d")` sums along time per
+   row; `x.sum(across="symbols")` per bar across the set's rows. A row's asset (per-asset fields) is its Instrument's
+   underlying in Qubx's lookup, no mapping in jet (Dmitry). `open_interest` raises when evaluated: not read yet. The reference cap-ranked universe keeps `top(...)` (its filters are open).
+
+## Agreed (Dmitry, 2026-12-09) and built: expression methods (phase 2)
+
+```python
+iff(cond, a)                                           # - a where cond holds, NaN (no signal) elsewhere; replaces Where
+x == 2, x != 0                                         # - comparisons, as < and > (Dmitry: "== builds a comparison")
+x.rank(desc=True, across="symbols", method="dense")    # - across the rows of x's set at each bar, as pandas' rank
+lo, hi = x.quantile((1/3, 2/3), over="30d", across="symbols", min_period="30d").at("@00:00:00")
+x.corr(y, across="symbols"), x.clip(lo, hi), x.ffill(), x.between_time("07:00", "19:45", tz="America/New_York")
+U.groupby("base").count(), x.groupby("base").max()     # - across the rows sharing an Instrument field
+x.groupby("hour").ewm(alpha=0.8, start=0.0)            # - along time, over the bars of one hour of the day
+x.groupby("date").max()                                # - along time, that day's bars up to the bar
+U.days_until(events, on="entry", by="symbol") == 0     # - days to the row's next date in a frame
+```
+
+1. `quantile`: across="symbols" alone per bar; `over` alone per row over the last `over` of bars (from the first bar,
+   with at least `min_count` values); both pooled over every row's values in the window. `min_period`: no value until
+   it has passed since the first value, counted in dates when it is whole days (as Buckets' warm-up). A pooled
+   quantile under `.at(...)` is computed only at the bars `.at` reads.
+2. A pooled quantile held at midnight gives Buckets' thirds: checked bar for bar on made-up data
+   (tests/test_methods.py), and the reference model2 run with it gives the same fills. Buckets checks the upper cut
+   first when a value is at both: `iff(x >= hi, 1.5, iff(x <= lo, 0.5, 1.0))` repeats it.
+3. A NaN condition in `iff` is false.
+4. Not built from the canvas, not on phase 2's list: `notna`, `ceil`, `std(window)`, `sum(window)`, `sum(across=)`,
+   `ewm` without `groupby`, `between_time`'s shifted clock (`tz="America/New_York+7h"`).
+
+## Agreed (Dmitry, 2026-12-09) and built: times (phase 3)
+
+```python
+schedule("1h -1s")                          # - true on the bar whose decision is at hh:59:59; replaces Every / every=
+when((rel_24h <= -0.15) & schedule("1h -1s"), block="24h")
+at("8h +1s")                                # - entry decisions in Qubx's schedule format; several specs for odd times
+at("@09:30", after="close")                 # - at the last second of the bar the time falls in
+at("30 9 * * * 6", after="open")            # - right after the bar's first update, reading the bar's open
+```
+
+1. A time falls on the bar whose decision (its last second) is the first at or after it.
+2. `at(...)`, after=None: a time before a bar's first update is an open decision (reads the bar before); a time at a
+   bar's last second is that bar's decision; a time inside the bar raises, naming after="open" and after="close".
+3. after="open": a time before the bar's second update gives a decision after every symbol's first update, before the
+   second ones, as Qubx runs a scheduled event at that time. It reads the bar's open as the bar's prices
+   (jet.evaluation.OpenView): prices, lag, arithmetic, comparisons, iff, sets, Instrument fields and schedule(...) are
+   built; indicators, windows of time and across-symbol methods raise for now. Checked against a Qubx strategy
+   reading ohlc[0].close at second 6 (tests/test_after_open.py).
+4. "d" on the row's calendar (sessions) comes after phase 6 (Dmitry, 2026-12-09); "d" is 24 h until then. Case 1 lays
+   its sessions back to back, so a day there is a session already.
+
+
+## Agreed (Dmitry, 2026-12-09) and built: signals and fees (phase 4)
+
+1. In `market(side * sizing)`, a side of 0 is a target of 0 and closes the position, as Qubx's sizers turn an emitted 0
+   into target 0; NaN is no signal and does nothing. Checked against Qubx with planned 0 signals (tests/test_market.py).
+   A crossing written `iff(up, 1, iff(down, -1))` leaves NaN between crossings; `iff(up, 1, iff(down, -1, 0))` would
+   close at every bar without a crossing.
+2. Fees are a set method: `U.fees(maker=, taker=)`, raising on a set over more than one exchange, quote or market type;
+   no bare `fees(...)`. A top-ranked strategy declares them on its venue's set, `exchanges.perps("BINANCE.UM").fees(...)`.
+3. Until "d" follows the row's calendar (after phase 6), a length in days on intraday rows with a session calendar
+   raises, naming the length and the rows, instead of reading "1d" as 24 h. Daily rows (case 1) are not affected.
+
+
+## Agreed (Dmitry, 2026-12-09) and built: values known only during the run (phase 5)
+
+```python
+level = target.at("1h +44min +59s").groupby("hour").ewm(alpha=0.8, start=0.0)   # - 24 books in one series
+held = tranches(level, times=[f"@{h:02d}:44:59" for h in range(24)], price=U.close, of_lag="7d", flat_within=0.4)
+U >> entry_by(limit(held, price="close")) >> costs(U.fees(maker=0.0002, taker=0.0002) + funding())
+```
+
+1. `portfolio.equity` and `portfolio.equity.lag(...)` in a target: the parts that read them are generated as numba code
+   (option (a)), with the three rules: a non-number at a scheduled time is no signal and keeps the last value; the
+   equity is recorded at every decision of the target; a lag before the first record reads the first record.
+2. `tranches(level, times, price, of_lag, flat_within)` (jet.helpers): the books written from those methods.
+3. A method along time grouped by a part of the time, over a value held at times (`x.at(...)`), steps only at the bars
+   where a value is taken: on 1m bars `groupby("hour").ewm(...)` steps each hour's book once a day. A non-number
+   taken there does not step it.
+4. Checked on the reference run with 24 hourly books: the books written this way equal the precomputed levels at all 59,736
+   decisions that have one, and the run gives the same 18,194 fills.
+
+
+## Agreed (Dmitry, 2026-12-09 / 10) and built: resting orders (phase 6)
+
+```python
+buy = stops(long=hi, short=lo, active=win, per_side=1, per="1d", oco=True) * FixedLeverage(1.0)
+U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...)) >> costs(U.fees(...))
+```
+
+1. `stops(...)` (jet.engine.stops): at each entry decision the entry stops are cancelled and placed again at that
+   decision's levels, on a flat symbol where `active` holds and the side has fills left (`per_side` per `per`). A stop
+   fills at its level (Qubx's accurate_stop_orders_execution); one the quote has already reached is not placed, as
+   Qubx's simulated exchange refuses it. `oco`: a fill cancels the other side's stop. Sized by FixedLeverage at the
+   level. Exits: `after` and `when`.
+2. `entry_by(..., max_entries=n, per="1d")`: at most n entries of the strategy in each period; the entry that uses the
+   last one cancels every other entry stop (stops so far; a ladder's max_entries stays positions at once).
+3. Checked against Qubx strategies placing their own stop orders (tests/test_stops.py).
+4. Ladder has no `active=` (Dmitry, 2026-12-10: "no variants that changed executions"): its first bid is moved at each
+   decision where the entry holds and cancelled at the first where it does not; `first_lives` is gone.
+5. Not built from the canvas: FixedRisk sizing of stops (4a, 4b), a `stop(...)` exit at a level for stops,
+   `max_leverage=`, at(..., tz=), `.at(..., after=)`.
+
+## Chosen, not yet agreed
+
+1. Variants: `chain.with_(size=...)` (instead of building each variant from shared parts).
+2. The names inside the steps: `ladder`, `market`, `limit`, `take`, `stop`, `after`, `when`, `by_side`, `fees`,
+   `funding`; and `perps`, `top`.
+3. Choices of this implementation, where it differs from the design sketch:
+   - Expressions keep their names: `ta.ema(close, 900)` (periods in bars, as Qubx takes them), `Bars`, `Buckets`,
+     `TakerImbalance`, `MarketCap`, `position.avg_price`. The sketch's `ema(close, "15h")`, `cap(...)`, `bars(...)`,
+     `thirds(...)` and `avg_price` would be a separate renaming.
+   - `ladder(adds=[(level, size), ...])` takes the adds as pairs, and `take([...])` its prices by number of adds as a
+     list (the sketch's `by_adds(...)` is not built).
+   - `when(..., block="24h")`, the time new positions stay blocked, was `block_entry`.
+   - `perps` takes the venue as Qubx's lookup names it: `perps("BINANCE.UM")`.
+   - `top` keeps its arguments: `blacklist=` (the sketch wrote `without=`).
+   - `limit(Stagger(...))`, the staggered books, is a tactic the sketch did not have.
+
+## Operators
+
+| operator | meaning | example |
+|---|---|---|
+| `>>` | then: the next step | `universe >> entry_by(...)`, `perps("BINANCE.UM") >> top(10, by=MarketCap(stamps=7))` |
+| `&` `\|` `~` | and, or, not of conditions | `dip & (universe.age >= "24h")` |
+| `\|` between exits | whichever triggers first | `take(...) \| after("5d")` |
+| `*` | scales a size or a side; a side times a sizing is market's target | `cross * FixedRisk(0.01)` |
+| `+` between costs | both charged | `U.fees(...) + funding()` |
+
+## Steps
+
+A chain goes in this order, each step once. Steps in brackets are optional.
+
+| step | what it gives the engine |
+|---|---|
+| `[universe]` | a set or a true / false value over one, starting the chain: the symbols traded at each time |
+| `[perps(venue, quote="USDT")]` | the perpetuals a `top` ranks: its venue and quote |
+| `[top(n, by=MarketCap(...), every=...)]` | the symbols traded at each time (no universe or top: every symbol of the data) |
+| `[at("HH:MM:SS", ...)]` | the times of day of the entry decisions (none: every bar's decision) |
+| `entry_by(tactic, max_entries=None, rank_by=None)` | the tactic, with its own signal and sizing; the most symbols held at once, and the order in which symbols take free places (ladder only so far) |
+| `[exit_by(a \| b \| ...)]` | the exits that close open positions |
+| `[costs(U.fees(...) + funding())]` | the fees and funding charged |
+
+1. A step that can't come where it is written raises an error naming the order, when the chain is written.
+2. Position values (`position.avg_price`, ...) are read inside `exit_by` only. In a tactic's signal or size they raise
+   an error when written.
+
+The tactics, inside `entry_by(...)`:
+
+- `ladder(entry, size, first_below, adds=[(level, size), ...], compound=False)`: on a bar where `entry` is true, a
+  first bid of `size` times the starting capital (times the equity at the decision with `compound=True)`,
+  `first_below` under the close (a number or an expression), moved at each decision where `entry` holds and cancelled
+  at the first where it does not (no `active=`: Dmitry, 2026-12-10, only spellings that keep the reference
+  executions), then adds at each level from the first
+  fill's price, each its multiple of the first buy. With entry_by's `rank_by`, first bids are placed only for the free
+  places, on the symbols of the highest rank first, and a resting first bid holds its place.
+- `market(side * FixedRisk(...))`, `market(side * InverseVolatility(...))` or `market(side * FixedLeverage(...))`: the
+  side (+1 long, -1 short, 0 for no new target) times the sizing is the target. Trades the gap between the target and
+  the position at the market. FixedLeverage is Qubx's FixedLeverageSizer: side x leverage x equity / price.
+- `limit(Stagger(books, leverage, ...))`: one limit order per decision towards the books' target.
+
+The exits, joined with `|` inside `exit_by(...)`:
+
+- `take(price)`, or `take([price, ...])` by number of adds for a ladder: a resting order filled as maker. A ladder's
+  take over `position.avg_price` rests until filled. A take at a price of the market data (e.g. `close + 0.5 * atr`)
+  is placed again at each decision, at that decision's price.
+- `stop(price)`: a stop order, filled at its price.
+- `after("5d", part=1.0)`: sells at the close once the position is that old.
+- `when(condition, block=None)`: sells at the close where the condition holds; checked only at some times with
+  `& schedule(...)`, e.g. `when(cond & schedule("1h -1s"))` at each hour's last bar. New positions stay blocked for `block` after it held, the decision where it held included. With no `block`,
+  a new position may open at that decision.
+- `by_side(long=..., short=...)`: exits for each side. Market reads one stop and one take per side here.
+
+The costs, added with `+` inside `costs(...)`: `U.fees(maker=..., taker=...)` (a set method; a set over more than one exchange, quote or market type raises), `funding()`.
+
+The entry decisions' times, `at(...)`:
+
+- A time just after a bar's open (before its first update, 5 s by default): the decision runs after the bar's funding
+  records up to that time and before its first update, where Qubx's schedule fires. It reads the bar before, the last
+  one finished, and trades at its quote. E.g. `at("00:00:01", "08:00:01", "16:00:01")` on 1h bars enters after each
+  funding settlement.
+- A time at a bar's last second: that bar's own decision.
+- Exits keep deciding at every bar's last second. Other times raise an error.
+
+## Examples (made up)
+
+A moving-average crossing on the top 20, sized by a fixed risk with a stop per side:
+
+```python
+from jet import FixedRisk, MarketCap, by_side, costs, entry_by, exchanges, exit_by, funding, iff, market, perps
+from jet import position, stop, ta, top
+
+U = exchanges.perps("BINANCE.UM")
+top20 = perps("BINANCE.UM") >> top(20, by=MarketCap(stamps=7), every="1d at 00:00:30")
+close = top20.close
+fast, slow = ta.ema(close, 360), ta.ema(close, 2880)
+above, was_above = fast > slow, fast.lag("1m") > slow.lag("1m")
+cross = iff(above & ~was_above, 1, iff(~above & was_above, -1))   # - NaN elsewhere: no signal (0 would close)
+
+crossing = (
+    top20
+    >> entry_by(market(cross * FixedRisk(0.01, per_symbol=True)))
+    >> exit_by(by_side(long=stop(position.open_price - 0.03 * close), short=stop(position.open_price + 0.03 * close)))
+    >> costs(U.fees(maker=0.0002, taker=0.0005) + funding())
+)
+```
+
+A ladder buying an oversold RSI, with takes by number of adds and a time exit:
+
+```python
+from jet import after, exchanges, ladder, take
+
+universe = exchanges.perps("BINANCE.UM")[["BTCUSDT", "ETHUSDT", "SOLUSDT"]]
+oversold = ta.rsi(universe.close, 14) < 25
+rsi_ladder = (
+    universe
+    >> entry_by(ladder(oversold, size=0.005, first_below=0.002, adds=[(-0.03, 1.0), (-0.06, 2.0)]), max_entries=3)
+    >> exit_by(take([position.avg_price * x for x in (1.008, 1.01, 1.012)]) | after("3d"))
+    >> costs(U.fees(maker=0.0002, taker=0.0005))
+)
+```
+
+Staggered books on one symbol's data, one limit order per decision:
+
+```python
+from jet import Stagger, limit
+
+books = entry_by(limit(Stagger(books=3, leverage=signal, flat_within=0.05, of_lag="3h", max_leverage=2.0))) >> costs(
+    U.fees(maker=0.0002, taker=0.0002)
+)
+```
+
+## Variants and reading a chain
+
+1. `chain.with_(size=0.004)` replaces an argument of the one step or tactic that has it, e.g. `with_(max_entries=5)`,
+   `with_(target=cross * InverseVolatility(0.15))`. `chain.with_(top=top(...))` or `with_(ladder=ladder(...))` replaces
+   a step or the tactic by its name. An argument two of them have raises an error asking for the name.
+2. The steps not changed are the same objects, so a variant and its chain share their values: run together, an
+   indicator they both read is computed once.
+3. `chain.top`, `chain.ladder`, `chain.size`: a step or the tactic by its name, or an argument of the one that has it.
+4. `chain.entries`: where a ladder's entry condition may open a position, a symbol in the universe outside the `block`
+   time of a `when`. For sizes that read past entries, e.g. `Buckets(..., among=chain.entries, ...)`.
+
+```python
+rsi = ta.rsi(universe.close, 14)
+deeper = rsi_ladder.with_(size=rsi_ladder.size * Buckets(rsi, among=rsi_ladder.entries, over="60d", at=(0.5,), values=(1.5, 1.0)))
+runs = simulate(data, base=rsi_ladder, deeper=deeper, start="2023-01-02", capital=100_000, warmup="1d")
+runs.tearsheet()  # - and runs.monthly_returns_table(), runs.pnl_by_symbols(), runs.to_qubx(), runs["base"].fills
+```
+
+## Planned: several market types together (first version agreed, not built)
+
+The 2026-12-09 sets replace this section's `venue(...)` and `.of(...)`: legs are rows of `B + H` with Instrument fields
+(`U.market_type`, `U.base`), grouped with `groupby("base")` (phase 2).
+
+One strategy holding each asset on several legs, of any market type Qubx's lookup has (SPOT, MARGIN, SWAP, FUTURE,
+...), e.g. long spot and short perp. The names are proposals.
+
+```python
+spot, perp = venue("BINANCE", "SPOT"), venue("BINANCE.UM", "SWAP")   # - perps("BINANCE.UM") is venue(..., "SWAP")
+basis = close.of(perp) / close.of(spot) - 1                          # - an expression reads one leg with .of(...)
+
+carry = (
+    (spot & perp) >> top(20, by=MarketCap(stamps=7))                 # - ranks assets, trades each on both legs
+    >> entry_by(market(iff(basis > 0.002, 1, 0) * legs({spot: +1, perp: -1}) * FixedRisk(0.01)))
+    >> exit_by(when(basis < 0.0005) | after("14d"))
+    >> costs(U.fees(maker=0.0001, taker=0.0001, on=spot) + U.fees(maker=0.0002, taker=0.0005, on=perp) + funding())
+)
+```
+
+What it needs:
+
+1. A row of the data is a Qubx Instrument from Qubx's lookup, one per leg of each asset. What the engine does on a row
+   comes from the Instrument's fields: `market_type`, `contract_size`, `inverse`, `expiry`, `margin_tradable`,
+   `calendar`, and the tick, lot and minimum sizes. `venue(exchange, market_type)` only says which Instruments to look
+   up. Today a row is a symbol on one exchange and market type, and the loader keeps only the Instrument's tick, lot and
+   minimum sizes.
+2. Fees per leg in the engine. Today one maker / taker pair covers every row. Funding is already per row, from its
+   records, and rows without funding records pay none.
+3. `legs(...)`: the target split into a signed weight per leg. Market trades each leg as its own row.
+4. The Qubx session (`jet.metrics.QubxSession`) per row's exchange and market type.
+5. The check against Qubx: its `simulate` takes instruments by exchange and commissions per exchange.
+6. Dated futures need a roll at the Instrument's `expiry`. Options need more than bars, and are not in the first
+   version.
+
+To check against a Qubx run when built: a spot sale below zero (the account keeps a spot holding as the asset's
+balance; the Instrument has `margin_tradable`).
+
+## Extending
+
+What an extension is depends on what it reads:
+
+1. Market data only (features, model predictions, regime labels, cut-offs refitted over time): a new expression.
+2. The strategy's own positions (an order type, an exit, a sizer reading equity): a tactic or a risk block with its numba
+   module. A tactic is a `jet.execution.Tactic` subclass, held by `entry_by`: it sets `called` (its name in a chain)
+   and gives its expressions, its rules for the engine and its empty state.
+3. Trained on the strategy's own trades: two runs, the first simulated, a model fitted on its trades, the second
+   simulated with the model as a condition. Not built yet.
+
+## Internal
+
+`jet.slots.Slots` is the form the engine reads: universe, execution (the tactic), risk, max_entries and costs. A chain
+makes it (`chain.slots`). It is not exported, and the engine's tests build it by hand only to check that a chain gives
+it.

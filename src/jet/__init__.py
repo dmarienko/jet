@@ -1,62 +1,84 @@
 """
-Jet: strategies written as expressions over (time, symbol) and named blocks, simulated bar by bar on plain arrays.
+Jet: strategies written as chains of steps over expressions of (time, symbol), simulated bar by bar on plain arrays.
+
+    universe = exchanges.perps("BINANCE.UM")[["BTCUSDT", "ETHUSDT"]]
+    c = universe.close
+    data = load(universe=universe, ...)
+    strategy = universe >> entry_by(market(side * FixedRisk(0.01))) >> ...
+    simulate(data, name=strategy, start=..., capital=...)
+
+Market data is read off a set: universe.close, U["BTCUSDT"].ohlc("1d").close (jet.marketdata.catalog).
 """
 
+from jet.chain import Chain, after, at, by_side, costs, entry_by, exit_by, funding, ladder, limit, market, stops
+from jet.chain import perps, stop, take, top, when
 from jet.data import MarketData
-from jet.execution import Ladder, Limit, Market
-from jet.expressions import Array, Bars, Buckets, InUniverse, Where
-from jet.expressions import age, close, high, low, ohlc, position
+from jet.expressions import Array, Bars, Buckets, InUniverse, iff
+from jet.expressions import position
 from jet.indicators import Qubx, TakerImbalance, ta
 from jet.loading import Loader
-from jet.portfolio import Fees, Funding, MaxPositions
-from jet.result import Result
-from jet.risk import BySide, Exit, Stop, Take, TimeExit
-from jet.targets import FixedRisk, InverseVolatility, Stagger
+from jet.result import Result, Results
+from jet.helpers import tranches
+from jet.marketdata import catalog
+from jet.runvalues import portfolio
+from jet.schedules import schedule
+from jet.sets import exchanges
 from jet.simulation import SimulationSettings, Simulator
-from jet.strategy import Strategy
-from jet.universe import MarketCap, Top
+from jet.targets import FixedLeverage, FixedRisk, InverseVolatility, Stagger
+from jet.universe import MarketCap
 
-# - `data = load(...)`, then `simulate(data, strategy, ...)` or `simulate(data, a=strategy, b=variant, ...)`
+# - `data = load(...)`, then `simulate(data, chain, ...)` or `simulate(data, a=chain, b=variant, ...)`
 load = Loader.load
 simulate = Simulator.simulate
 
 __all__ = [
+    # - the sets of instruments a strategy reads and trades
+    "exchanges",
+    "catalog",
+    # - the steps of a chain
+    "perps",
+    "top",
+    "at",
+    "entry_by",
+    "exit_by",
+    "costs",
+    # - inside them: the tactics, the exits, the costs
+    "ladder",
+    "market",
+    "limit",
+    "stops",
+    "take",
+    "stop",
+    "after",
+    "when",
+    "by_side",
+    "funding",
+    "Chain",
+    # - expressions, sizings and rankings
     "Array",
     "Bars",
     "Buckets",
     "InUniverse",
-    "InverseVolatility",
-    "BySide",
-    "Exit",
-    "Fees",
-    "FixedRisk",
-    "Funding",
-    "Ladder",
-    "Limit",
-    "Loader",
-    "Market",
-    "MarketCap",
-    "MarketData",
-    "MaxPositions",
-    "Result",
+    "iff",
+    "schedule",
+    "tranches",
     "Qubx",
+    "TakerImbalance",
+    "ta",
+    "FixedRisk",
+    "FixedLeverage",
+    "InverseVolatility",
+    "Stagger",
+    "MarketCap",
+    "position",
+    "portfolio",
+    # - data and runs
+    "Loader",
+    "MarketData",
+    "Result",
+    "Results",
     "SimulationSettings",
     "Simulator",
-    "Stagger",
-    "Stop",
-    "Strategy",
-    "Take",
-    "TakerImbalance",
-    "TimeExit",
-    "Top",
-    "Where",
-    "position",
-    "age",
-    "close",
-    "high",
-    "low",
-    "ohlc",
     "load",
     "simulate",
-    "ta",
 ]

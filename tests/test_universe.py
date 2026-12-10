@@ -12,8 +12,8 @@ import pandas as pd
 import pytest
 from qubx.data.storages.handy import HandyStorage
 
-from jet import MarketCap, Top, load
-from jet.universe import RebuildTimes
+from jet import MarketCap, load, top
+from jet.universe import RebuildTimes, Top
 
 
 class Market:
@@ -93,7 +93,7 @@ class TestRebuilds:
     market = Market()  # - caps, daily bars and hourly bars used by the tests
 
     def top(self, every: str) -> Top:
-        return Top(3, by=MarketCap(stamps=7), every=every)
+        return top(3, by=MarketCap(stamps=7), every=every)
 
     @pytest.mark.parametrize("every", ["1d at 00:00:30", "2d at 06:00", "1w on SUN at 00:00", "2w on wed at 12:30:00", "1mo at 00:00:30", "3mo at 00:00"])  # fmt: skip
     def test_spellings_taken(self, every: str) -> None:

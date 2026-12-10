@@ -2,7 +2,7 @@
 Reads market data from storage into MarketData. Every argument is given explicitly. Read tables are kept on disk, so
 a later session reads local files.
 
-Example: data = load(universe=Top(...), timeframe="1m", storage=..., aux=..., start=..., stop=...)
+Example: data = load(universe=top(...), timeframe="1m", storage=..., aux=..., start=..., stop=...)
 """
 
 import time
@@ -17,9 +17,11 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from jet.chain import Chain
 from jet.data import Funding, MarketData
 from jet.expressions import Bars
 from jet.lengths import Length
+from jet.sets import Instruments
 from jet.universe import Top
 
 
@@ -70,18 +72,22 @@ class Loader:
 
     Read tables are kept in `folder` and reused by later loads. A run's warmup comes from bars after `start`.
 
-    Example: load(universe=Top(20, by=MarketCap()), timeframe="1h", storage=..., aux=..., start="2023-01-01",
+    Example: load(universe=top(20, by=MarketCap()), timeframe="1h", storage=..., aux=..., start="2023-01-01",
     stop="2024-01-01")
     """
 
     storage: Any  # - Qubx storage with bars, funding and series (a StorageRegistry URI or an IStorage)
     start: str  # - first bar to read
     stop: str  # - end of the period to read (excluded)
-    universe: Top | None = None  # - Top universe whose symbols are read (None: only symbols)
+    # - a set of instruments, a true / false value over sets, a top, or a chain with one of them, whose symbols are
+    # - read (None: only symbols)
+    universe: Any = None
     symbols: tuple[str, ...] = ()  # - symbols to read besides the universe's
     timeframe: Length = "1m"  # - timeframe of the bars
     volumes: bool = False  # - True to read volume and taker buy volume too
     funding: bool = False  # - True to read funding payments too
+    caps: bool = False  # - True to read the market caps from `aux` too (a Top's universe reads them anyway)
+    quote_volume: bool = False  # - True to read the bars' quote volume too
     series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
     series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
     aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
@@ -98,6 +104,12 @@ class Loader:
     def __post_init__(self) -> None:
         self.timeframe = Length.of(self.timeframe)
         self.series_history = Length.of(self.series_history)
+        match self.universe:
+            case Chain():
+                universe = self.universe.slots_universe()
+                if universe is None:
+                    raise ValueError("load(universe=chain): the chain has no universe. Give load(..., symbols=...) instead")  # fmt: skip
+                self.universe = universe
 
     @classmethod
     def load(cls, **settings: Any) -> MarketData:
@@ -120,7 +132,20 @@ class Loader:
             f"<c>{exchange}</c> <c>{self.timeframe}</c> bars, {self._range(start, stop)}, from <c>{self._name(self.storage)}</c>, cache <m>{where}</m>"
         )
         aux, symbols = {}, set(self.symbols)
-        if self.universe is not None:
+        if self.caps and not isinstance(self.universe, Top):
+            if self.aux is None:
+                raise ValueError("load(..., caps=True) reads the market caps from aux: give aux=<storage>")
+            aux["caps"] = self._caps(start - pd.Timedelta(days=40))
+        if self.universe is not None and not isinstance(self.universe, Top):
+            # - every instrument the universe's sets may hold, listed before the period's end and not delisted before it
+            listed = [
+                i for i in Instruments.listed_in(self.universe)
+                if (i.listed_at is None or pd.Timestamp(i.listed_at).tz_localize(None) < stop)
+                and (i.delisted_at is None or pd.Timestamp(i.delisted_at).tz_localize(None) > start)
+            ]  # fmt: skip
+            symbols |= {i.symbol for i in listed}
+            self._say(f"universe: <g>{len(listed)}</g> symbols its sets may hold in the period")
+        elif self.universe is not None:
             if self.aux is None:
                 raise ValueError("a Top universe ranks on market caps and daily bars: give load(..., aux=<storage>)")
             since = self.universe.reads_from(start.value)
@@ -130,10 +155,10 @@ class Loader:
             times = list(lists)
             self._say(f"universe: <g>{len(lists)}</g> lists rebuilt from {times[0]} to {times[-1]}, <g>{len(symbols)}</g> symbols on them")  # fmt: skip
         if not symbols:
-            raise ValueError("no symbols to load: give load(..., universe=Top(...)) or load(..., symbols=...)")
+            raise ValueError("no symbols to load: give load(..., universe=top(...)) or load(..., symbols=...)")
         symbols = sorted(symbols)
         bar_ns = self.timeframe.ns
-        columns = self.OHLC + (self.VOLUMES if self.volumes else ())
+        columns = self.OHLC + (self.VOLUMES if self.volumes else ()) + (("quote_volume",) if self.quote_volume else ())
         grid = np.arange(start.value, stop.value, bar_ns, dtype=np.int64)
         rows = {c: np.full((len(symbols), len(grid)), np.nan) for c in columns}
         # - each symbol's table is copied into the arrays as it comes and then dropped
@@ -155,12 +180,22 @@ class Loader:
             start, self.timeframe, symbols, rows["open"], rows["high"], rows["low"], rows["close"],
             tick_size=np.array([v.tick_size for v in venue]), lot_size=np.array([v.lot_size for v in venue]),
             min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
-            volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"), funding=funding, series=series,
-            aux=aux,
+            volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"), quote_volume=rows.get("quote_volume"),
+            funding=funding, series=series,
+            aux=aux, exchange=exchange,
         )  # fmt: skip
 
     def _exchange(self) -> str:
-        venue = None if self.universe is None else self.universe.venue
+        match self.universe:
+            case None:
+                venue = None
+            case Top():
+                venue = self.universe.venue
+            case _:
+                found = {e for x in Instruments.outermost(self.universe) for e in x.exchanges()}
+                if len(found) != 1:
+                    raise NotImplementedError(f"a universe over {len(found)} exchanges ({', '.join(sorted(found))}): one exchange per run is built")  # fmt: skip
+                venue = found.pop()
         if self.exchange is not None:
             if venue is not None and venue != self.exchange:
                 raise ValueError(f"exchange {self.exchange!r} differs from the universe's {venue!r}")

@@ -9,16 +9,21 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from jet.chain import Chain
 from jet.data import MarketData
 from jet.engine.core import Engine, RunInputs
 from jet.engine.exchange import Bars, FundingRecords, Venue
-from jet.evaluation import Evaluation
-from jet.expressions import Age, Expr, PositionValue
+from jet.evaluation import Evaluation, OpenView
+from jet.expressions import Age, Expr, IfHasPosition, PositionValue
 from jet.indicators import Qubx, QubxOutput, TakerImbalance
 from jet.lengths import Length
-from jet.result import Result
+from jet.result import Result, Results
 from jet.risk import Exit, TimeExit
-from jet.strategy import Strategy
+from jet.runvalues import Held
+from jet.schedules import Times
+from jet.sets import Instruments
+from jet.slots import Slots
+from jet.steps import Step
 from jet.universe import Top
 
 
@@ -73,25 +78,25 @@ class Simulator:
         self._ev = None
         self._cache = {}
 
-    def run(self, strategy: Strategy) -> Result:
+    def run(self, strategy: Chain | Step | Slots) -> Result:
         x = self.inputs(strategy)
         return Result(self.data, self.engine.run(x), x.capital, x.bars.first, x.venue.maker, x.venue.taker)
 
     @classmethod
-    def simulate(
-        cls, data: MarketData, *strategies: Strategy, **named: Any
-    ) -> Result | list[Result] | dict[str, Result]:
+    def simulate(cls, data: MarketData, *strategies: Chain | Step, **named: Any) -> Result | list[Result] | Results:
         """
-        Runs strategies on one new Simulator of the data with these settings, so values they share are evaluated once.
+        Runs strategies (chains) on one new Simulator of the data with these settings, so values they share are
+        evaluated once.
 
-          1. `simulate(data, strategy, **settings)` returns the strategy's Result.
-          2. `simulate(data, strategy, variant, ...)` returns a list of Results.
-          3. `simulate(data, a=strategy, b=variant, ...)` returns a dict of Results by name.
+          1. `simulate(data, chain, **settings)` returns the strategy's Result.
+          2. `simulate(data, chain, variant, ...)` returns a list of Results.
+          3. `simulate(data, a=chain, b=variant, ...)` returns the Results by name: a dict with Qubx's reports over
+             all of them (`tearsheet()`, `monthly_returns_table()`, `pnl_by_symbols()`, `to_qubx()`).
 
         The other arguments are SimulationSettings fields. To share values across calls, keep a
         `Simulator(data, SimulationSettings(...))` and call its `run`.
         """
-        by_name = {k: v for k, v in named.items() if isinstance(v, Strategy)}
+        by_name = {k: v for k, v in named.items() if isinstance(v, (Chain, Step))}
         if strategies and by_name:
             raise TypeError("give the strategies either all by position or all by name")
         settings = SimulationSettings(**{k: v for k, v in named.items() if k not in by_name})
@@ -101,25 +106,36 @@ class Simulator:
         for strategy in by_name.values() if by_name else strategies:
             sim.evaluation(strategy)
         if by_name:
-            return {name: sim.run(s) for name, s in by_name.items()}
+            return Results({name: sim.run(s) for name, s in by_name.items()})
         runs = [sim.run(s) for s in strategies]
         return runs[0] if len(runs) == 1 else runs
 
-    def inputs(self, strategy: Strategy) -> RunInputs:
+    def inputs(self, strategy: Chain | Step | Slots) -> RunInputs:
         """
-        Evaluates the strategy on the data into the inputs the engine reads.
+        Evaluates the strategy (a chain, or the slots it gives) on the data into the inputs the engine reads.
         """
+        strategy = self.slots_of(strategy)
         data, s = self.data, self.settings
         if strategy.schedule is not None and strategy.schedule.ns != data.bar_ns:
             raise NotImplementedError(
                 f"schedule {strategy.schedule!r} differs from the data's bars; only equal is built"
             )
+        self._calendar_days(strategy)
         self._ev = self.evaluation(strategy)
         tactic = strategy.execution
         if tactic is None:
             raise ValueError("the strategy has no `execution`: Ladder, Market or Limit")
         rules = tactic.rules(self, strategy)
         stop = data.grid[-1] + 1 if s.stop is None else self._time(s.stop)
+        open_at, open_on, enter_on, after_at, after_on = self._entry_decisions(strategy, stop)
+        open_rules = rules
+        if after_on.any():
+            # - the same rules on values as a decision just after a bar's first update reads them
+            whole, self._ev = self._ev, OpenView(self._ev)
+            try:
+                open_rules = tactic.rules(self, strategy)
+            finally:
+                self._ev = whole
         costs = strategy.costs
         if costs.funding and data.funding is None:
             raise ValueError(
@@ -127,6 +143,7 @@ class Simulator:
             )
         none = np.zeros(0, dtype=np.int64)
         funding = self._funding() if costs.funding else FundingRecords(none, none, none, np.zeros(0))
+        decide_on = (data.grid < stop) & tactic.acts_on(rules)
         return RunInputs(
             bars=Bars(
                 data.grid,
@@ -146,8 +163,100 @@ class Simulator:
             universe_changes=np.concatenate([[True], (rules.universe[1:] != rules.universe[:-1]).any(axis=1)]),
             warmup=self._warmup_ns(),
             decide_at=self.decide_at(),
-            decide_on=(data.grid < stop) & tactic.acts_on(rules),
+            decide_on=decide_on,
+            enter_on=enter_on,
+            open_at=open_at,
+            open_on=open_on,
+            after_at=after_at,
+            after_on=after_on,
+            open_rules=open_rules,
         )
+
+    def _calendar_days(self, strategy: Slots) -> None:
+        """
+        Raises an error for a length in days on intraday rows with a session calendar: "d" there is to count sessions,
+        which is not built yet, and would be read as 24 h.
+        """
+        import dataclasses
+        import re
+
+        data = self.data
+        if data.bar_ns >= MarketData.DAY_NS:
+            return
+        rows = [s for s, i in zip(data.symbols, data.instruments()) if i is not None and i.calendar]
+        if not rows:
+            return
+        found, seen = [], set()
+
+        def walk(part: Any) -> None:
+            # - every Length in the strategy's parts and the parts inside them (by_side's blocks, ...)
+            if id(part) in seen:
+                return
+            seen.add(id(part))
+            if isinstance(part, (tuple, list)):
+                for x in part:
+                    walk(x)
+            elif dataclasses.is_dataclass(part) and not isinstance(part, type):
+                for f in dataclasses.fields(part):
+                    v = getattr(part, f.name, None)
+                    if isinstance(v, Length):
+                        if "d" in re.findall(r"[a-z]+", v.text.lower()):
+                            found.append(f"{type(part).__name__}.{f.name}={v.text!r}")
+                    else:
+                        walk(v)
+
+        walk([*(n for e in strategy.expressions() for n in e.nodes()), strategy.execution, strategy.risk])
+        if found:
+            raise NotImplementedError(f"{', '.join(sorted(set(found)))}: a length in days on {data.timeframe} bars of rows with a session calendar ({', '.join(rows[:5])}{' ...' if len(rows) > 5 else ''}). Days counted as sessions are not built yet; write the length in hours")  # fmt: skip
+
+    def _entry_decisions(self, strategy: Slots, stop: int) -> tuple[int, np.ndarray, np.ndarray, int, np.ndarray]:
+        """
+        Where entries act, from the chain's `at(...)` (jet.chain.At): (the open decisions' time into the bar, the bars
+        with an open decision, the bars whose last-second decision places entries, the after-open decisions' time into
+        the bar, the bars with an after-open decision).
+
+          1. Without `at`, entries act at every bar's decision, and there are no open decisions.
+          2. after="close": a time marks the last-second decision of the bar it falls in.
+          3. after=None: a time at a bar's last second marks that bar's decision; a time before the bar's first update
+             marks an open decision on that bar. All such times must fall at one time into the bar.
+          4. after="open": a time before the bar's second update marks an after-open decision, right after the first
+             update (at the time, or at the first update when the time comes before it).
+        """
+        data, n = self.data, self.data.bars
+        at = strategy.at
+        after_at, after_on = -1, np.zeros(n, dtype=np.bool_)
+        if at is None:
+            return -1, np.zeros(n, dtype=np.bool_), np.ones(n, dtype=np.bool_), after_at, after_on
+        first, last = int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1
+        fires = np.unique(np.concatenate([Times.between(t, first, last) for t in at.times]))
+        k = (fires - data.grid[0]) // data.bar_ns
+        into = fires - data.grid[k]
+        open_at, open_on, enter_on = -1, np.zeros(n, dtype=np.bool_), np.zeros(n, dtype=np.bool_)
+        match at.after:
+            case "close":
+                enter_on[k] = True
+            case "open":
+                offsets = self._ev.offsets
+                if (into >= offsets[1]).any():
+                    raise NotImplementedError(f"at(..., after='open'): {pd.Timestamp(int(fires[into >= offsets[1]][0])).strftime('%H:%M:%S')} comes after the bar's second update; a time before it is built")  # fmt: skip
+                at_ = np.maximum(into, offsets[0])
+                if len(set(at_.tolist())) > 1:
+                    raise NotImplementedError("at(..., after='open'): times at different delays after a bar's open are not built")  # fmt: skip
+                if len(at_):
+                    after_at = int(at_[0])
+                    after_on[k[(fires < stop) & (k > 0)]] = True
+            case _:
+                enter_on[k[into == self.decide_at()]] = True
+                early = into < self._ev.offsets[0]
+                if len(set(into[early].tolist())) > 1:
+                    raise NotImplementedError("at(...): times at different delays after a bar's open are not built")
+                late = ~early & (into != self.decide_at())
+                if late.any():
+                    raise NotImplementedError(f"at(...): {pd.Timestamp(int(fires[late][0])).strftime('%H:%M:%S')} falls inside a bar after its first update: write after='open' or after='close'")  # fmt: skip
+                if early.any():
+                    open_at = int(into[early][0])
+                    open_on[k[early & (fires < stop)]] = True
+        return open_at, open_on, enter_on, after_at, after_on
 
     def exit_arrays(self, blocks: list[tuple[Any, tuple[int, int]]]) -> dict[str, np.ndarray]:
         """
@@ -167,11 +276,12 @@ class Simulator:
             exit_when=np.array([self._exit_condition(b) for b, _ in exits], dtype=np.bool_).reshape(
                 len(exits), data.bars, data.n_symbols
             ),  # fmt: skip
-            exit_block=np.array([0 if b.block_entry is None else b.block_entry.ns for b, _ in exits], dtype=np.int64),
+            # - -1 for no block: an entry at the decision where the condition held stays allowed
+            exit_block=np.array([-1 if b.block is None else b.block.ns for b, _ in exits], dtype=np.int64),
             exit_side=np.array([x for _, x in exits], dtype=np.int64).reshape(len(exits), 2),
         )
 
-    def universe_rows(self, strategy: Strategy) -> np.ndarray:
+    def universe_rows(self, strategy: Slots) -> np.ndarray:
         return self.cached("universe", (strategy.universe,), lambda: self._universe(strategy.universe).T.copy())
 
     def _warmup_ns(self) -> int:
@@ -186,16 +296,23 @@ class Simulator:
         # - a decision falls at the last second of its bar, as Qubx's schedule "<timeframe> -1s" fires
         return self.data.bar_ns - self.SECOND
 
-    def _universe_at(self, strategy: Strategy) -> int:
+    def _universe_at(self, strategy: Slots) -> int:
         """
-        Time into a bar (ns) when a change of the universe applies. A Top's lists change at its time of day.
+        Time into a bar (ns) when a change of the universe applies: a Top's time of day, the time into the bar of an
+        .at(schedule), else the bar's open.
         """
         if strategy.universe is None:
             return 0
-        tops = {n.at_ns for n in strategy.universe.nodes() if isinstance(n, Top)}
-        if len(tops) > 1:
-            raise NotImplementedError("a universe of Tops rebuilt at different times of day is not built")
-        return tops.pop() % self.data.bar_ns if tops else 0
+        times = set()
+        for n in strategy.universe.nodes():
+            match n:
+                case Top():
+                    times.add(n.at_ns % self.data.bar_ns)
+                case Held():
+                    times |= n.offsets(self.data)
+        if len(times) > 1:
+            raise NotImplementedError("a universe changing at different times into a bar is not built")
+        return times.pop() if times else 0
 
     def _funding(self) -> FundingRecords:
         """
@@ -212,16 +329,13 @@ class Simulator:
 
     def _exit_condition(self, block: Exit) -> np.ndarray:
         """
-        An Exit's `when`, read only on the last bar of each `every` period.
+        An Exit's `when`, as (bars, symbols).
         """
         if any(isinstance(n, PositionValue) for n in block.when.nodes()):
             raise NotImplementedError(f"{block.label()}(when=...) over position values is not built in the engine yet")
 
         def compute() -> np.ndarray:
-            cond = self.full(block.when, np.bool_)
-            if block.every is not None:
-                cond = cond & self.data.closes_of(block.every.ns)[None, :]
-            return np.ascontiguousarray(cond.T)
+            return np.ascontiguousarray(self.full(block.when, np.bool_).T)
 
         return self.cached("exit", (block,), compute)
 
@@ -232,11 +346,24 @@ class Simulator:
         """
         return self.cached(name, (a,), lambda: np.ascontiguousarray(a.T))
 
-    def evaluation(self, strategy: Strategy) -> Evaluation:
+    @staticmethod
+    def slots_of(strategy: Chain | Step | Slots) -> Slots:
+        match strategy:
+            case Chain():
+                return strategy.slots
+            case Step():
+                return Chain((strategy,)).slots
+            case Slots():
+                return strategy
+            case _:
+                raise TypeError(f"{type(strategy).__name__} is not a strategy: write it as a chain, e.g. top(...) >> entry_by(...) >> ...")  # fmt: skip
+
+    def evaluation(self, strategy: Chain | Step | Slots) -> Evaluation:
         """
         What the strategy's expressions are evaluated on. One Evaluation is made per universe and decision time and
         kept. A strategy on an Evaluation already made adds its indicators to it.
         """
+        strategy = self.slots_of(strategy)
         s, data = self.settings, self.data
         offsets = np.array(Bars.update_offsets(data.bar_ns, s.indent.ns // self.SECOND), dtype=np.int64)
         first = 0 if s.start is None else data.position_of(self._time(s.start))
@@ -245,6 +372,9 @@ class Simulator:
             isinstance(n, (Qubx, TakerImbalance, Age)) for n in strategy.universe.nodes()
         ):
             raise NotImplementedError("a universe over values read at decisions is not built yet")
+        for n in () if strategy.universe is None else strategy.universe.nodes():
+            if isinstance(n, IfHasPosition) and n.policy != "wait_for_change":
+                raise NotImplementedError(f"if_has_position_then({n.policy!r}) is not built in the engine: a symbol leaving with a position leaves once the position is closed (Qubx's 'wait_for_change')")  # fmt: skip
         key = ("evaluation", id(strategy.universe))
         if key in self._cache:
             sources, ev = self._cache[key]
@@ -253,7 +383,7 @@ class Simulator:
         else:
             universe = np.ones((self.data.n_symbols, self.data.bars), dtype=np.bool_)
             if strategy.universe is not None:
-                universe = np.broadcast_to(np.asarray(strategy.universe.evaluate(self.data), dtype=np.bool_), universe.shape)  # fmt: skip
+                universe = Instruments.mask_of(self.data, strategy.universe)
             ev = Evaluation(
                 self.data, universe, first, tuple(self.data.symbols.index(c) for c in s.instruments), offsets,
                 self._universe_at(strategy), self._warmup_ns(), self.decide_at(), indicators,

@@ -8,10 +8,28 @@ Lengths of time: parsed once, when the object holding them is made.
 
 import pytest
 
-from jet import BySide, Exit, FixedRisk, Ladder, Loader, Market, MarketCap, SimulationSettings, Stagger, Stop, Strategy
-from jet import TimeExit, Top, close, position
-from jet.expressions import Bars, Buckets, Every, Lag, TrueWithin
+from jet import (
+    FixedRisk,
+    Loader,
+    MarketCap,
+    SimulationSettings,
+    Stagger,
+    after,
+    by_side,
+    entry_by,
+    exchanges,
+    exit_by,
+    market,
+    position,
+    stop,
+    top,
+    when,
+)
+from jet.expressions import Bars, Buckets, Lag, TrueWithin
 from jet.lengths import Length
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
+close = U.close
 
 
 class TestLength:
@@ -36,25 +54,16 @@ class TestBadLengthAtConstruction:
         [
             lambda: Lag(close, "1.5h"),
             lambda: close.lag("-1h"),
-            lambda: Every(close > 0, "abc"),
             lambda: TrueWithin(close > 0, "1.5d"),
             lambda: Buckets(close, among=close > 0, over="30x", at=(0.5,), values=(0.0, 1.0)),
             lambda: Bars("1.5d", symbol="BTCUSDT"),
             lambda: close > "1.5h",
-            lambda: TimeExit("abc"),
-            lambda: Exit(when=close > 0, every="-1h"),
-            lambda: Exit(when=close > 0, block_entry="1.5d"),
-            lambda: Ladder(first_below=0.001, first_lives="soon"),
+            lambda: after("abc"),
+            lambda: when(close > 0, block="1.5d"),
             lambda: Stagger(books=2, leverage=close, of_lag="7x"),
-            lambda: Top(10, by=MarketCap(), history="5x"),
+            lambda: top(10, by=MarketCap(), history="5x"),
             lambda: SimulationSettings(warmup="1.5d"),
             lambda: Loader(storage=None, start="2024-01-01", stop="2024-02-01", timeframe="4x"),
-            lambda: Strategy(
-                schedule="1.5h",
-                target=(close > 0) * FixedRisk(0.01),
-                execution=Market(),
-                risk=BySide(long=Stop(price=position.open_price - 3.0 * close)),
-            ),  # fmt: skip
         ],
     )
     def test_raises_when_made(self, make) -> None:
@@ -64,23 +73,26 @@ class TestBadLengthAtConstruction:
 
 class TestLengthsInARun:
     """
-    Lag, TrueWithin and Every read their lengths in bars of the run's data.
+    Lag and TrueWithin read their lengths in bars of the run's data; schedule(...) its times.
     """
 
     def test_values_on_the_bars(self) -> None:
         import numpy as np
         from panel import Panel
 
-        from jet import Array, SimulationSettings, Simulator, Where
+        import jet
+        from jet import Array, SimulationSettings, Simulator, iff
 
         p = Panel()
         data = p.market_data()
-        lagged, within, every = close.lag("3m"), (close > close.lag("1m")).true_within("2m"), Every(close > 0, "1h")
+        lagged, within, every = (
+            close.lag("3m"),
+            (close > close.lag("1m")).true_within("2m"),
+            (close > 0) & jet.schedule("1h -1s"),
+        )
         vol = Array(np.full((len(p.symbols), len(p.grid)), 50.0), "volatility")
-        strategy = Strategy(
-            target=Where(lagged > 0, 1, 0) * FixedRisk(0.01),
-            execution=Market(),
-            risk=BySide(long=Stop(price=position.open_price - 3.0 * vol)),
+        strategy = entry_by(market(iff(lagged > 0, 1, 0) * FixedRisk(0.01))) >> exit_by(
+            by_side(long=stop(position.open_price - 3.0 * vol))
         )
         sim = Simulator(data, SimulationSettings(start=p.run_from, capital=p.capital, instruments=p.symbols))
         sim.inputs(strategy)

@@ -1,6 +1,6 @@
 """
 The Ladder tactic on the exchange (jet.engine.exchange), with the risk blocks and limit a ladder reads: Take, TimeExit,
-Exit and MaxPositions.
+Exit and max_entries.
 
 At a decision (the end of a bar), in Qubx's order:
 
@@ -9,14 +9,15 @@ At a decision (the end of a bar), in Qubx's order:
      that part. Then the TimeExit blocks that close all of it act. Then the adds neither filled nor resting are placed,
      and then the take.
   3. A first bid `first_below` under the last price is placed on each symbol whose `entry` holds (no position, not
-     blocked, fewer than MaxPositions open). A first bid already resting is moved in place.
+     blocked, fewer than max_entries open). A first bid already resting is moved in place. With a `rank`, bids are
+     placed only for the free places (max_entries less the open ladders), on the symbols of the highest rank first.
   4. First bids of the last decision whose entry no longer holds are cancelled.
 
 On a fill:
 
   1. A first buy starts a ladder, with its adds at `add_levels` under the fill price, sized `add_sizes` times the first
      bid's notional.
-  2. When that ladder makes MaxPositions open, the other first bids are cancelled. A ladder over the limit gets no adds.
+  2. When that ladder makes max_entries open, the other first bids are cancelled. A ladder over the limit gets no adds.
   3. A buy cancels the take until the next decision.
   4. A sale that leaves less than the minimum size ends the ladder and cancels its orders.
 """
@@ -28,7 +29,7 @@ from numba import njit
 from numba.experimental import structref
 
 from jet.engine.exchange import OrderKind, Rare, Struct, cancel, cancel_all, has_orders_besides, is_live, leave, place
-from jet.engine.exchange import adjust_size, set_quotes
+from jet.engine.exchange import adjust_size, equity, set_quotes
 from jet.engine.risk import exit_hit, time_due, time_exit
 
 
@@ -53,16 +54,20 @@ class LadderRules(structref.StructRefProxy):
     """
     Ladder strategy parameters as the engine reads them.
 
-      1. A first bid is placed `first_below` under the last price.
+      1. A first bid is placed `first_below` under the last price, sized `notional`, times the equity with `compound`.
       2. Once the first bid fills, adds rest at `add_levels` relative to the first fill price, sized by `add_sizes`.
       3. The take, TimeExit and Exit blocks close the ladder.
     """
 
     FIELDS = (
-        "first_below",  # - how far below the last price the first bid is placed (fraction)
+        # - how far below the last price the first bid is placed (fraction), shape (bars, symbols), or (1, 1) for one
+        # - number
+        "first_below",
         "add_levels",  # - price of each add relative to the first fill price (fraction, negative: below)
         "add_sizes",  # - size of each add as a multiple of the first bid notional
-        "take_by_adds",  # - take price as a multiple of the average entry, by number of adds filled (empty: no take)
+        "take_by_adds",  # - take price as a multiple of the average entry, by number of adds filled (empty: none)
+        # - take price at each decision, re-placed there, shape (bars, symbols) (empty: none, or take_by_adds)
+        "take_price",
         "time_after",  # - position age (ns) at which each TimeExit acts, partial exits listed first
         "time_part",  # - fraction of the position each TimeExit sells
         "time_side",  # - 1 where a TimeExit applies to the side (long, short), shape (blocks, 2)
@@ -70,17 +75,20 @@ class LadderRules(structref.StructRefProxy):
         "exit_when",
         "exit_block",  # - time (ns) new entries are blocked after each Exit triggers
         "exit_side",  # - 1 where an Exit applies to the side (long, short), shape (blocks, 2)
-        "max_positions",  # - max number of open ladders (MaxPositions)
+        "max_positions",  # - max number of open ladders (max_entries)
         "entry",  # - 1 where a first bid may be placed at the bar's decision, shape (bars, symbols)
-        "notional",  # - first bid notional in cash, shape (bars, symbols)
+        "notional",  # - first bid notional in cash, or as a share of the equity with compound, shape (bars, symbols)
+        "compound",  # - 1: the first bid is notional times the equity at the decision
+        "rank",  # - order in which symbols take the free places, highest first, shape (bars, symbols) (empty: none)
         "universe",  # - 1 where the symbol is in the universe, shape (bars, symbols)
         "bar_ns",  # - bar length (ns)
     )
 
-    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, time_after, time_part, time_side, exit_when, exit_block, exit_side, max_positions, entry, notional, universe, bar_ns):  # fmt: skip
+    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, take_price, time_after, time_part, time_side, exit_when, exit_block, exit_side, max_positions, entry, notional, compound, rank, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
-            cls, float(first_below), add_levels, add_sizes, take_by_adds, time_after, time_part, time_side, exit_when,
-            exit_block, exit_side, int(max_positions), entry, notional, universe, int(bar_ns),
+            cls, first_below, add_levels, add_sizes, take_by_adds, take_price, time_after, time_part, time_side,
+            exit_when, exit_block, exit_side, int(max_positions), entry, notional, int(compound), rank, universe,
+            int(bar_ns),
         )  # fmt: skip
 
 
@@ -92,14 +100,14 @@ class Ladders(structref.StructRefProxy):
     FIELDS = (
         "on",  # - 1 if a ladder is open
         "started",  # - open time (ns) of the first fill's bar, the start of the ladder's age
-        "adds_allowed",  # - 1 if the ladder may place adds (0 when opened over MaxPositions)
+        "adds_allowed",  # - 1 if the ladder may place adds (0 when opened over max_entries)
         "first_price",  # - price of the first fill
         "unit",  # - first bid notional in cash, used to size the adds
         "entry_notional",  # - notional of the resting first bid in cash (NaN: none)
         "entry_made",  # - 1 if a first bid was made since the symbol joined
         "first_id",  # - order id of the first bid (-1: none)
         "take_id",  # - order id of the take (-1: none)
-        "blocked_until",  # - time (ns) until which new positions of each side are blocked (Exit's block_entry), (symbols, 2)
+        "blocked_until",  # - time (ns) until which new positions of each side are blocked (Exit's block), (symbols, 2)
         "entered",  # - 1 if the current decision placed a first bid
         "time_done",  # - 1 once a TimeExit block has acted, shape (symbols, blocks)
         "due",  # - time (ns) when the next TimeExit acts
@@ -229,13 +237,27 @@ def place_adds(ex, v, lad, r, c, t):
 
 
 @njit(cache=True)
-def place_take(ex, v, lad, r, c, t):
-    # - when none rests: a sale of the whole position at the Take's price for the adds filled
+def place_take(ex, v, lad, r, c, k, t):
+    """
+    A sale of the whole position at the take's price.
+
+      1. With a take price per decision (`take_price`), the resting take is cancelled and placed again at the price of
+         decision k.
+      2. Else, when none rests, at the average entry times the multiple for the adds filled (`take_by_adds`).
+    """
     q = ex.qty[c]
-    if len(r.take_by_adds) == 0 or is_live(ex, c, lad.take_id[c]) or q < v.min_size[c]:
+    moving = r.take_price.shape[0] > 0
+    if moving:
+        cancel(ex, c, lad.take_id[c])
+    if (len(r.take_by_adds) == 0 and not moving) or is_live(ex, c, lad.take_id[c]) or q < v.min_size[c]:
         return
-    n = min(adds_filled(lad, v, c), len(r.take_by_adds) - 1)
-    oid = place(ex, v, c, OrderKind.LIMIT, -q, ex.avg_price[c] * r.take_by_adds[n], Tag.TAKE.value, 0, False, t)
+    if moving:
+        price = r.take_price[k, c]
+        if not np.isfinite(price):
+            return
+    else:
+        price = ex.avg_price[c] * r.take_by_adds[min(adds_filled(lad, v, c), len(r.take_by_adds) - 1)]
+    oid = place(ex, v, c, OrderKind.LIMIT, -q, price, Tag.TAKE.value, 0, False, t)
     if oid < 0:
         ex.changed[c] = 1
         return
@@ -298,7 +320,7 @@ def on_fill(ex, v, lad, r, c, qty, price, tag, level, t):
 
 
 @njit(cache=True)
-def run_ladder(ex, v, lad, r, c, t):
+def run_ladder(ex, v, lad, r, c, k, t):
     # - the TimeExit blocks (jet.engine.risk) on the ladder, long: those closing part first, then one closing all
     age = t - lad.started[c]
     while True:
@@ -313,7 +335,7 @@ def run_ladder(ex, v, lad, r, c, t):
         if lad.on[c] == 0:
             return
     place_adds(ex, v, lad, r, c, t)
-    place_take(ex, v, lad, r, c, t)
+    place_take(ex, v, lad, r, c, k, t)
 
 
 @njit(cache=True)
@@ -349,11 +371,11 @@ def first_bid(ex, v, lad, r, c, price, notional, t):
 
 
 @njit(cache=True)
-def decide(ex, v, lad, r, k, t):
+def decide(ex, v, lad, r, k, t, enter):
     set_quotes(ex, v)
     # - the arrays the loops read, taken once: a struct's field is otherwise read again at every use
     member, changed, on, entered, first_id, blocked, due = ex.member, ex.changed, lad.on, lad.entered, lad.first_id, lad.blocked_until, lad.due  # fmt: skip
-    entry, exit_when = r.entry, r.exit_when
+    exit_when = r.exit_when
     n = len(on)
     for c in range(n):
         if member[c] == 0:
@@ -361,24 +383,29 @@ def decide(ex, v, lad, r, k, t):
         # - the Exit blocks (jet.engine.risk) on every symbol of the universe, an open ladder held long
         if exit_hit(exit_when, r.exit_block, r.exit_side, blocked, k, c, t, 0 if on[c] == 1 else -1):
             close_all(ex, v, lad, r, c, t)
+    moving = r.take_price.shape[0] > 0
     for c in range(n):
-        # - a ladder whose orders have not changed since it was last run, with no TimeExit due, has nothing to place
-        if member[c] == 1 and on[c] == 1 and (changed[c] == 1 or t >= due[c]):
+        # - a ladder whose orders have not changed since it was last run, with no TimeExit due and no take to move, has
+        # - nothing to place
+        if member[c] == 1 and on[c] == 1 and (changed[c] == 1 or t >= due[c] or moving):
             changed[c] = 0
-            run_ladder(ex, v, lad, r, c, t)
+            run_ladder(ex, v, lad, r, c, k, t)
     opened = open_ladders(ex, lad)
-    for c in range(n):
-        entered[c] = 0
-        if member[c] == 0 or not entry[k, c]:
-            continue
-        if opened >= r.max_positions or on[c] == 1 or blocked[c, 0] >= t:
-            continue
-        if has_orders_besides(ex, c, Tag.FIRST.value):
-            continue
-        entered[c] = 1
-        first_bid(ex, v, lad, r, c, ex.last[c] * (1 - r.first_below), r.notional[k, c], t)
-        # - a first bid filled when placed opens a ladder
-        opened = open_ladders(ex, lad)
+    # - the equity is read once, before the first bids, as a strategy reads its capital once per decision
+    scale = equity(ex) if r.compound == 1 else 1.0
+    if not enter:
+        entered[:] = 0
+    elif r.rank.shape[0] > 0:
+        ranked_bids(ex, v, lad, r, k, t, opened, scale)
+    else:
+        for c in range(n):
+            entered[c] = 0
+            if opened >= r.max_positions or not may_enter(ex, lad, r, k, c, t):
+                continue
+            entered[c] = 1
+            first_bid(ex, v, lad, r, c, bid_price(ex, r, k, c), r.notional[k, c] * scale, t)
+            # - a first bid filled when placed opens a ladder
+            opened = open_ladders(ex, lad)
     for c in range(n):
         if first_id[c] < 0 or member[c] == 0 or entered[c] == 1 or on[c] == 1:
             continue
@@ -387,6 +414,44 @@ def decide(ex, v, lad, r, k, t):
             lad.entry_notional[c] = np.nan
         # - an id no longer live reads as none from here on
         first_id[c] = -1
+
+
+@njit(cache=True)
+def may_enter(ex, lad, r, k, c, t):
+    # - the entry holds on a symbol of the universe with no ladder, not blocked, and no orders other than a first bid
+    if ex.member[c] == 0 or not r.entry[k, c] or lad.on[c] == 1 or lad.blocked_until[c, 0] >= t:
+        return False
+    return not has_orders_besides(ex, c, Tag.FIRST.value)
+
+
+@njit(cache=True)
+def bid_price(ex, r, k, c):
+    fb = r.first_below
+    return ex.last[c] * (1 - (fb[k, c] if fb.shape[0] > 1 else fb[0, 0]))
+
+
+@njit(cache=True)
+def ranked_bids(ex, v, lad, r, k, t, opened, scale):
+    """
+    First bids for the free places only, on the symbols of the highest rank first.
+
+      1. The free places are max_entries less the ladders open. A resting first bid holds its place until it is
+         cancelled.
+      2. Symbols of equal rank go in the symbols' order. A NaN rank comes last.
+    """
+    n = len(lad.on)
+    can = np.empty(n, dtype=np.int64)
+    m = 0
+    for c in range(n):
+        lad.entered[c] = 0
+        if may_enter(ex, lad, r, k, c, t):
+            can[m] = c
+            m += 1
+    order = np.argsort(-r.rank[k, can[:m]], kind="mergesort")
+    for j in range(min(m, max(r.max_positions - opened, 0))):
+        c = can[order[j]]
+        lad.entered[c] = 1
+        first_bid(ex, v, lad, r, c, bid_price(ex, r, k, c), r.notional[k, c] * scale, t)
 
 
 @njit(cache=True)

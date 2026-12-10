@@ -2,13 +2,13 @@
 The Market tactic on the exchange (jet.engine.exchange).
 
 A signal sets the symbol's target, and the gap is traded at the market. Stop and Take orders from BySide rest at the
-venue. Written after Qubx's FixedRiskSizer, InverseVolatilitySizer and its risk trackers controlled on the broker side
-(qubx.trackers).
+venue. Written after Qubx's FixedRiskSizer, InverseVolatilitySizer, FixedLeverageSizer and its risk trackers
+controlled on the broker side (qubx.trackers).
 
 At a decision:
 
   1. On each symbol of the universe, the Exit blocks whose condition holds keep new positions of their sides off for
-     their `block_entry`, and close a position of their side at the market.
+     their `block` time, and close a position of their side at the market.
   2. The TimeExit blocks of the position's side close the position at the market once it is `after` old. The age is
      counted from the bar of the deal that opened the position (Qubx's episode start).
   3. Every symbol with a signal (+1 long, -1 short), and a volatility when a stop or take is measured in one, gets a
@@ -16,8 +16,11 @@ At a decision:
      `vol` away from the entry.
   4. FixedRisk sizes the target as the capital at risk over the stop's distance: sign x min(equity x risk / |stop /
      entry - 1|, inf) / entry / split. InverseVolatility sizes the target as equity x risk / volatility x signal /
-     split / close. Either target is rounded down to the lot.
+     split / close. FixedLeverage sizes it as signal x leverage x equity / entry / split. The target is rounded down
+     to the lot.
   5. Each symbol's gap to its target is sent as a market order, symbol by symbol.
+
+Steps 3 to 5 run only at decisions where entries act (all of them, unless the chain has `at(...)`).
 
 `split` is the number of symbols in the universe when the sizer divides by it, else 1. A symbol closed in steps 1 or 2
 can open again on a signal of the same decision.
@@ -62,8 +65,8 @@ class MarketRules(structref.StructRefProxy):
     FIELDS = (
         "signal",  # - side at each bar's decision (+1 long, -1 short, 0 none), shape (bars, symbols)
         "vol",  # - volatility stops and takes are measured in, shape (bars, symbols), empty when not used
-        "sizing",  # - sizer: 0 FixedRisk, 1 InverseVolatility
-        "risk",  # - FixedRisk share of equity lost at the stop, or InverseVolatility target risk
+        "sizing",  # - sizer: 0 FixedRisk, 1 InverseVolatility, 2 FixedLeverage
+        "risk",  # - FixedRisk share of equity lost at the stop, InverseVolatility target risk, or FixedLeverage leverage
         "divide",  # - 1 to divide the target by the number of symbols in the universe
         # - annualized volatility for InverseVolatility sizing, shape (bars, symbols), empty for FixedRisk
         "volatility",
@@ -228,10 +231,12 @@ def exits(ex, v, tr, r, k, t):
 
 
 @njit(cache=True)
-def decide(ex, v, tr, r, k, t):
+def decide(ex, v, tr, r, k, t, enter):
     set_quotes(ex, v)
     if r.exit_when.shape[0] > 0 or len(r.time_after) > 0:
         exits(ex, v, tr, r, k, t)
+    if not enter:
+        return
     # - read after the exits, as Qubx's sizer reads the capital once the strategy's trades are booked
     capital = equity(ex)
     n = len(ex.qty)
@@ -244,7 +249,17 @@ def decide(ex, v, tr, r, k, t):
     for c in range(n):
         tr.act[c] = 0
         s = r.signal[k, c]
-        if ex.member[c] == 0 or s == 0:
+        if ex.member[c] == 0 or np.isnan(s):
+            continue
+        if s == 0:
+            # - signal 0: target 0 on both sides, as Qubx's sizers turn an emitted 0 into target 0
+            for x in range(2):
+                tr.waiting[c, x] = 1
+                tr.target[c, x] = 0.0
+                tr.stop[c, x] = np.nan
+                tr.take[c, x] = np.nan
+            tr.act[c] = 1
+            tr.act_target[c] = 0.0
             continue
         side = 0 if s > 0 else 1
         m_stop, m_take = r.stop_mult[side], r.take_mult[side]
@@ -263,7 +278,10 @@ def decide(ex, v, tr, r, k, t):
         take = np.nan
         if m_take > 0:
             take = entry + m_take * a if side == 0 else entry - m_take * a
-        if r.sizing == 0:
+        if r.sizing == 2:
+            # - qubx.trackers.sizers FixedLeverageSizer, in its order of operations
+            size = s * r.risk * capital / (entry * 1.0) / split
+        elif r.sizing == 0:
             dist = abs(stop / entry - 1)
             if not (dist > 0 and np.isfinite(dist)):
                 continue

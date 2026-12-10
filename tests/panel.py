@@ -14,7 +14,7 @@ from qubx.core.basics import Instrument
 from qubx.core.lookups import lookup
 from qubx.data.storages.handy import HandyStorage
 
-from jet import MarketData, SimulationSettings, Simulator, Strategy
+from jet import Chain, MarketData, SimulationSettings, Simulator
 
 
 @dataclass
@@ -84,18 +84,18 @@ class Panel:
             min_size=np.array([i.min_size for i in ins]), min_notional=np.array([i.min_notional for i in ins]),
         )  # fmt: skip
 
-    def jet_result(self, strategy: Strategy):
+    def jet_result(self, strategy: Chain):
         settings = SimulationSettings(start=self.run_from, capital=self.capital, instruments=self.symbols, warmup=self.warmup)  # fmt: skip
         return Simulator(self.market_data(), settings).run(strategy)
 
-    def jet(self, strategy: Strategy) -> pd.DataFrame:
+    def jet(self, strategy: Chain) -> pd.DataFrame:
         """
         Jet's fills of `strategy`: time, symbol, signed quantity, price and fee.
         """
         fills = self.jet_result(strategy).fills.rename(columns={"symbol": "symbol"})
         return self._sorted(fills[["time", "symbol", "qty", "price", "fee"]])
 
-    def qubx_result(self, strategy):
+    def qubx_result(self, strategy, **options):
         """
         A Qubx simulation of `strategy` on the same bars, as its TradingSessionResult.
         """
@@ -104,15 +104,15 @@ class Panel:
         result = simulate(
             strategy, data=storage, capital=self.capital, instruments=[f"{self.exchange}:SWAP:{s}" for s in self.symbols],
             commissions=f"maker={self.maker * 100},taker={self.taker * 100}", start=self.run_from, stop=str(stop),
-            debug="WARNING", silent=True, enable_funding=False,
+            debug="WARNING", silent=True, enable_funding=False, **options,
         )  # fmt: skip
         return result[0] if isinstance(result, list) else result
 
-    def qubx(self, strategy) -> pd.DataFrame:
+    def qubx(self, strategy, **options) -> pd.DataFrame:
         """
         Fills of a Qubx simulation of `strategy` on the same bars: time, symbol, signed quantity, price and fee.
         """
-        e = self.qubx_result(strategy).executions_log
+        e = self.qubx_result(strategy, **options).executions_log
         out = pd.DataFrame(
             {
                 "time": e.index.values.astype("datetime64[ns]"),

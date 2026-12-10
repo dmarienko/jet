@@ -10,7 +10,7 @@ An expression evaluates to one of:
 """
 
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -23,12 +23,14 @@ class Expr:
     """
     Base of every expression.
 
-    Arithmetic (+ - * /), comparisons (< <= > >=) and logic (& | ~) build new expressions. `==` and `!=` keep their
-    Python meaning (identity), so expressions can be kept in sets and dicts.
+    Arithmetic (+ - * /), comparisons (< <= > >= == !=) and logic (& | ~) build new expressions. Expressions are kept in
+    sets and dicts by identity; to test whether two are the same object, use `is`.
     """
 
     # - numpy hands `array * expr` to Expr.__rmul__ instead of looping over the array
     __array_ufunc__ = None
+    # - == and != build comparisons, so an expression is hashed, and found in dicts and sets, by identity
+    __hash__ = object.__hash__
 
     def evaluate(self, data: Any) -> Any:
         """
@@ -92,6 +94,12 @@ class Expr:
     def __lt__(self, other):
         return self._binary("<", other)
 
+    def __eq__(self, other):  # type: ignore[override]
+        return self._binary("==", other)
+
+    def __ne__(self, other):  # type: ignore[override]
+        return self._binary("!=", other)
+
     def __le__(self, other):
         return self._binary("<=", other)
 
@@ -116,6 +124,12 @@ class Expr:
     def __neg__(self):
         return Unary("-", self)
 
+    def __abs__(self):
+        return Unary("abs", self)
+
+    def abs(self) -> "Expr":
+        return Unary("abs", self)
+
     def __invert__(self):
         return Unary("~", self)
 
@@ -125,19 +139,120 @@ class Expr:
         """
         return Lag(self, length)
 
+    def at(self, schedule: str, start: float = np.nan) -> "Expr":
+        """
+        The value taken at the decisions of `schedule` (Qubx's schedule format) and held between them, `start` before
+        the first (jet.runvalues.Held). Computed during the run, so it may read run values, e.g. portfolio.equity.
+        """
+        from jet.runvalues import Held
+
+        return Held(self, schedule, start)
+
     def ret(self, length: str) -> "Expr":
         """
         Return over `length`: the value over its value `length` earlier, minus 1, e.g. close.ret("24h").
         """
         return self / Lag(self, length) - 1
 
-    def median(self, across: str = "universe") -> "Expr":
+    def median(self, across: str) -> "Expr":
         """
-        Per bar, the median over the symbols in the universe at that bar that have a value.
+        Per bar, the median over the symbols that have a value, across="symbols": the rows of the set the value's fields
+        are read off at that bar (universe.close: the universe's), or the strategy's universe when it reads none.
         """
-        if across != "universe":
-            raise NotImplementedError("median(across=...): the universe is built so far")
+        if across != "symbols":
+            raise NotImplementedError(f"median(across={across!r}): only across='symbols' is built")
         return AcrossMedian(self)
+
+    def rank(self, *, across: str, desc: bool = False, method: str = "average", pct: bool = False) -> "Expr":
+        """
+        Per bar, the rank among the rows of the value's set, as pandas' rank: 1 the smallest, or the largest with
+        `desc`; ties by `method` ("average", "min", "max", "first", "dense"); `pct` as fractions.
+        """
+        from jet.methods import Across, Rank
+
+        Across.check(across, "rank")
+        return Rank(self, desc, method, pct)
+
+    def quantile(self, q: Any, over: str | None = None, across: str | None = None, min_count: int = 1, min_period: str | None = None) -> Any:  # fmt: skip
+        """
+        Quantile at level `q` (np.quantile's linear method) across the rows of the value's set at each bar
+        (across="symbols"), along time over the last `over` per row, or both pooled (jet.methods.Quantile). A tuple of
+        levels gives a tuple of quantiles computed together: lo, hi = x.quantile((1/3, 2/3), over="30d", ...).
+        """
+        from jet.methods import Quantile, Several
+
+        levels = tuple(float(x) for x in q) if isinstance(q, (tuple, list)) else (float(q),)
+        shared: dict = {}
+        out = Several(Quantile(self, levels, j, over, across, min_count, min_period, shared) for j in range(len(levels)))  # fmt: skip
+        return out if isinstance(q, (tuple, list)) else out[0]
+
+    def sum(self, over: str | None = None, across: str | None = None) -> "Expr":
+        """
+        Sum of the values there are: along time per row over the last `over` (sum("1d")), or per bar across the rows of
+        the value's set (sum(across="symbols")).
+        """
+        from jet.methods import Sum
+
+        return Sum(self, over, across)
+
+    def corr(self, other: Any, across: str) -> "Expr":
+        """
+        Per bar, Pearson's correlation with `other` across the rows of this value's set.
+        """
+        from jet.methods import Across, Corr
+
+        Across.check(across, "corr")
+        return Corr(self, Expr.wrap(other))
+
+    def clip(self, lower: Any = None, upper: Any = None) -> "Expr":
+        """
+        The value kept within `lower` and `upper` (numbers or expressions), as pandas' clip.
+        """
+        from jet.methods import Clip
+
+        return Clip(self, None if lower is None else Expr.wrap(lower), None if upper is None else Expr.wrap(upper))
+
+    def ffill(self) -> "Expr":
+        """
+        Per row, a NaN replaced by the last value before it.
+        """
+        from jet.methods import FFill
+
+        return FFill(self)
+
+    def between_time(self, start: str, end: str, tz: str | None = None) -> "Expr":
+        """
+        The value on the bars opening from `start` to `end` (times of day in `tz`, None: UTC), NaN on the others.
+        """
+        from jet.methods import BetweenTime
+
+        return BetweenTime(self, start, end, tz)
+
+    def groupby(self, key: str) -> Any:
+        """
+        The value grouped by an Instrument field (across rows) or a part of the bar's time (along time), as pandas'
+        groupby (jet.methods.GroupBy): U.groupby("base").count(), target.groupby("hour").ewm(alpha=0.8).
+        """
+        from jet.methods import GroupBy
+
+        return GroupBy(self, key)
+
+    def days_until(self, frame: Any, on: str, by: str = "symbol") -> "Expr":
+        """
+        Per row of this set, the days to the row's next date in `frame[on]`, the frame's rows matched by `by`.
+        """
+        from jet.methods import DaysUntil
+
+        return DaysUntil(self, frame, on, by)
+
+    def values_at(self, data: Any, bars: np.ndarray) -> np.ndarray:
+        """
+        The value at the bars `bars` only, as (rows, len(bars)). Values that can be computed at a few bars for less
+        than at all (jet.methods.Quantile) do so.
+        """
+        v = np.asarray(data.value(self))
+        v = np.broadcast_to(v, (v.shape[0] if v.ndim == 2 else 1, data.bars))
+        return v[:, bars]
 
     def true_within(self, length: str) -> "Expr":
         """
@@ -150,6 +265,76 @@ class Expr:
             "an expression has no truth value until a run evaluates it; "
             "use & | ~ instead of and / or / not, and brackets around every comparison"
         )
+
+    def __getattr__(self, name: str) -> Any:
+        # - a field of jet.marketdata.catalog read off this value as a set of rows, e.g. universe.close
+        from jet.marketdata import catalog
+
+        if name.startswith("_") or not catalog.has(name):
+            raise AttributeError(f"{type(self).__name__} has no attribute {name!r}")
+        return Expr.field(name, self)
+
+    @staticmethod
+    def field(name: str, rows: "Expr") -> "Expr":
+        """
+        Field `name` of the catalog (jet.marketdata.catalog) read off the set `rows`.
+        """
+        from jet.marketdata import catalog
+
+        if name in catalog.instrument:
+            return InstrumentField(name, rows)
+        if name == "age":
+            return Age(rows)
+        return Column(name, rows)
+
+    def ohlc(self, timeframe: str | None = None) -> "Ohlc":
+        """
+        The rows' whole bars, read by indicators over bars (ta.atr(U.ohlc(), 14)), with their fields:
+        U.ohlc("1d").close. `timeframe` None or the data's: the data's bars.
+        """
+        return Ohlc(self, timeframe)
+
+    def isin(self, values: Any) -> "Expr":
+        """
+        True where the value is one of `values`, e.g. U.base.isin(["USDC", "FDUSD"]).
+        """
+        return IsIn(self, tuple(values))
+
+    def if_has_position_then(self, policy: str) -> "Expr":
+        """
+        What happens to a position whose symbol leaves this universe, by Qubx's RemovalPolicy names: "close",
+        "wait_for_close" or "wait_for_change".
+        """
+        return IfHasPosition(self, policy)
+
+    def __rshift__(self, step: Any) -> Any:
+        # - a value as a chain's universe: universe >> entry_by(...)
+        from jet.chain import Chain, Universe
+        from jet.steps import Step
+
+        first = self if isinstance(self, Step) else Universe(self)
+        return Chain((first,)) >> step
+
+    @staticmethod
+    def rows_of(x: "Expr") -> "Expr | None":
+        """
+        The set an expression's fields are read off (None when it reads none). Fields read off two sets raise an error.
+        Fields inside the set itself are not counted: universe.close reads universe, not the set it was ranked in.
+        """
+        found: list[Expr] = []
+
+        def walk(node: Expr) -> None:
+            if isinstance(node, (Column, Ohlc, Age, InstrumentField)):
+                if node.rows is not None and not any(node.rows is r for r in found):
+                    found.append(node.rows)
+                return
+            for child in node.children():
+                walk(child)
+
+        walk(x)
+        if len(found) > 1:
+            raise ValueError(f"{x!r} reads fields off {len(found)} sets ({', '.join(map(repr, found))}): across which?")
+        return found[0] if found else None
 
 
 @dataclass(eq=False)
@@ -199,7 +384,7 @@ class Binary(Expr):
     Example: close > ta.ema(close, 48)
     """
 
-    op: str  # - operator, one of + - * / < <= > >= & |
+    op: str  # - operator, one of + - * / < <= > >= == != & |
     left: Expr  # - left operand
     right: Expr  # - right operand
 
@@ -209,6 +394,8 @@ class Binary(Expr):
         "*": operator.mul,
         "/": operator.truediv,
         "<": operator.lt,
+        "==": operator.eq,
+        "!=": operator.ne,
         "<=": operator.le,
         ">": operator.gt,
         ">=": operator.ge,
@@ -229,29 +416,36 @@ class Binary(Expr):
 @dataclass(eq=False)
 class Unary(Expr):
     """
-    A value negated (-x) or, for true / false values, inverted (~x).
+    A value negated (-x), its absolute value (abs(x)) or, for true / false values, inverted (~x).
     """
 
-    op: str  # - "-" for negation or "~" for logical not
+    op: str  # - "-" for negation, "~" for logical not, "abs" for the absolute value
     operand: Expr  # - value to negate or invert
 
     def evaluate(self, data: Any) -> Any:
         value = data.value(self.operand)
-        return -value if self.op == "-" else ~value
+        match self.op:
+            case "-":
+                return -value
+            case "abs":
+                return np.abs(value)
+            case _:
+                return ~value
 
     def children(self) -> tuple[Expr, ...]:
         return (self.operand,)
 
     def __repr__(self) -> str:
-        return f"{self.op}{self.operand!r}"
+        return f"abs({self.operand!r})" if self.op == "abs" else f"{self.op}{self.operand!r}"
 
 
 @dataclass(eq=False)
-class Where(Expr):
+class Iff(Expr):
     """
-    One of two values per time and symbol, chosen by a condition.
+    One of two values per time and symbol, chosen by a condition: written iff(cond, a, b), and iff(cond, a) for NaN
+    (no signal) where the condition is false. A condition that is NaN is false.
 
-    Example: Where(cross_up, 1, 0)
+    Example: iff(cross_up, 1, 0)
     """
 
     condition: Expr  # - condition choosing between the two values
@@ -264,10 +458,26 @@ class Where(Expr):
         self.b = Expr.wrap(b)
 
     def evaluate(self, data: Any) -> Any:
-        return np.where(data.value(self.condition), data.value(self.a), data.value(self.b))
+        cond = np.asarray(data.value(self.condition))
+        if cond.dtype != np.bool_:
+            cond = np.nan_to_num(cond.astype(np.float64), nan=0.0) != 0
+        return np.where(cond, data.value(self.a), data.value(self.b))
 
     def children(self) -> tuple[Expr, ...]:
         return (self.condition, self.a, self.b)
+
+    def __repr__(self) -> str:
+        return f"iff({self.condition!r}, {self.a!r}, {self.b!r})"
+
+    @staticmethod
+    def of(cond: Any, a: Any, b: Any = np.nan) -> "Iff":
+        """
+        iff(cond, a, b): `a` where `cond` holds, else `b` (NaN when not given).
+        """
+        return Iff(cond, a, b)
+
+
+iff = Iff.of  # - iff(cond, a, b=nan), the spelling a strategy writes
 
 
 @dataclass(eq=False)
@@ -286,39 +496,90 @@ class PositionValue(Expr):
     def __repr__(self) -> str:
         return f"position.{self.name}"
 
+    @staticmethod
+    def refuse(value: Any, where: str) -> None:
+        """
+        Raises an error when `value` reads a position value, written in `where`: outside risk no position exists yet.
+        """
+        if isinstance(value, Expr):
+            for node in value.nodes():
+                if isinstance(node, PositionValue):
+                    raise ValueError(f"{node!r} is used in {where}. Position values are allowed only in risk")
+
 
 @dataclass(eq=False)
 class Column(Expr):
     """
-    A column of the bars as a strategy reads it at its decisions.
+    A column of the bars as a strategy reads it at its decisions, read off a set: U.close, universe.high.
 
-    The value is the symbol's last value, carried over bars with no data.
+    The value is the symbol's last value, carried over bars with no data. The set says which rows operations across
+    symbols (median(across=...)) work over.
     """
 
-    name: str  # - name of the column: "open", "high", "low", "close" or "volume"
+    name: str  # - name of the column: "open", "high", "low", "close", "volume" or "bought_volume"
+    rows: Any = None  # - set the column is read off (None: the strategy's universe)
+    timeframe: Any = None  # - timeframe of the bars (None: the data's)
 
     def evaluate(self, data: Any) -> np.ndarray:
+        from jet.marketdata import catalog
+
+        if not catalog.market[self.name].read:
+            raise catalog.unread(self.name)
+        Ohlc.check(self.timeframe, data, repr(self))
         return data.column(self.name)
 
+    def children(self) -> tuple[Expr, ...]:
+        return () if self.rows is None else (self.rows,)
+
     def __repr__(self) -> str:
-        return self.name
+        return self.name if self.rows is None else f"{self.rows!r}.{self.name}"
 
 
 @dataclass(eq=False)
 class Ohlc(Expr):
     """
-    A symbol's whole bars (open, high, low, close, volumes), read by indicators over bars.
+    Whole bars (open, high, low, close, volumes) of a set's rows, read by indicators over bars, and the bars' fields.
 
     Ohlc has no value of its own.
 
-    Example: Qubx(ta.atr, ohlc, 14)
+    Example: bars = universe.ohlc("1d"); ta.atr(bars, 5); bars.close
     """
 
+    rows: Any = None  # - set the bars are read off (None: the strategy's universe)
+    timeframe: Any = None  # - timeframe of the bars (None: the data's)
+
+    FIELDS = ("open", "high", "low", "close", "volume", "bought_volume", "quote_volume")  # - fields read off the bars
+
+    def __post_init__(self) -> None:
+        if self.timeframe is not None:
+            self.timeframe = Length.of(self.timeframe)
+
     def evaluate(self, data: Any) -> Any:
-        raise TypeError("ohlc is read by indicators over whole bars, e.g. Qubx(ta.atr, ohlc, 14). It has no value of its own")  # fmt: skip
+        raise TypeError("ohlc is read by indicators over whole bars, e.g. ta.atr(U.ohlc(), 14). It has no value of its own")  # fmt: skip
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self.FIELDS:
+            raise AttributeError(f"bars have no field {name!r}. Their fields: {', '.join(self.FIELDS)}")
+        return Column(name, self.rows, self.timeframe)
+
+    def __dir__(self) -> list[str]:
+        return sorted({*super().__dir__(), *self.FIELDS})
+
+    def children(self) -> tuple[Expr, ...]:
+        return () if self.rows is None else (self.rows,)
+
+    @staticmethod
+    def check(timeframe: Any, data: Any, what: str) -> None:
+        """
+        Raises an error when bars of `timeframe` are not the data's: only one row's bars of another timeframe are read
+        (U["BTCUSDT"].ohlc("1d")).
+        """
+        if timeframe is not None and Length.of(timeframe).ns != data.bar_ns:
+            raise NotImplementedError(f"{what}: bars of {timeframe} over a set on {Length.of(data.bar_ns).text} data. Only one row's bars of another timeframe are read, e.g. U['BTCUSDT'].ohlc('1d')")  # fmt: skip
 
     def __repr__(self) -> str:
-        return "ohlc"
+        rows = "" if self.rows is None else f"{self.rows!r}."
+        return f"{rows}ohlc({'' if self.timeframe is None else repr(self.timeframe.text)})"
 
 
 @dataclass(eq=False)
@@ -328,14 +589,95 @@ class Age(Expr):
 
     Measured from the series' oldest bar open to the decision, as a Qubx strategy reads it.
 
-    Example: age >= "24h"
+    Example: universe.age >= "24h"
     """
+
+    rows: Any = None  # - set the field is read off (None: the strategy's universe)
 
     def evaluate(self, data: Any) -> np.ndarray:
         return data.age()
 
+    def children(self) -> tuple[Expr, ...]:
+        return () if self.rows is None else (self.rows,)
+
     def __repr__(self) -> str:
-        return "age"
+        return "age" if self.rows is None else f"{self.rows!r}.age"
+
+
+@dataclass(eq=False)
+class InstrumentField(Expr):
+    """
+    A field of each row's Qubx Instrument, the same at every bar: U.base, U.listed_at.
+
+    Rows of the data with no Instrument read None.
+    """
+
+    name: str  # - field of Qubx's Instrument, e.g. "base"
+    rows: Any = None  # - set the field is read off
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        values = []
+        for i in data.instruments():
+            v = None if i is None else getattr(i, self.name)
+            values.append(v.name if self.name == "market_type" and v is not None else v)
+        out = np.empty(len(values), dtype=object)
+        out[:] = values
+        return np.broadcast_to(out[:, None], (data.n_symbols, data.bars))
+
+    def children(self) -> tuple[Expr, ...]:
+        return () if self.rows is None else (self.rows,)
+
+    def __repr__(self) -> str:
+        return f"{self.rows!r}.{self.name}"
+
+
+@dataclass(eq=False)
+class IsIn(Expr):
+    """
+    True where a value is one of a list: U.base.isin(["USDC", "FDUSD"]).
+    """
+
+    x: Expr  # - value looked up
+    values: tuple  # - values it may be one of
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        v = np.asarray(data.value(self.x))
+        return np.isin(v, np.array(self.values, dtype=v.dtype if v.dtype != object else object))
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x,)
+
+    def __repr__(self) -> str:
+        return f"{self.x!r}.isin({list(self.values)!r})"
+
+
+@dataclass(eq=False)
+class IfHasPosition(Expr):
+    """
+    A universe with what happens to a position whose symbol leaves it, by Qubx's RemovalPolicy names.
+
+      1. "wait_for_change": the symbol leaves once its position is closed. The engine's way: the reference Qubx runs
+         with wait_for_change are matched fill for fill.
+      2. "close" and "wait_for_close": not built in the engine yet.
+    """
+
+    x: Expr  # - the universe
+    policy: str  # - "close", "wait_for_close" or "wait_for_change"
+
+    POLICIES = ("close", "wait_for_close", "wait_for_change")  # - Qubx's RemovalPolicy names
+
+    def __post_init__(self) -> None:
+        if self.policy not in self.POLICIES:
+            raise ValueError(f"if_has_position_then({self.policy!r}): one of {', '.join(map(repr, self.POLICIES))}")
+
+    def evaluate(self, data: Any) -> Any:
+        return data.value(self.x)
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x,)
+
+    def __repr__(self) -> str:
+        return f"{self.x!r}.if_has_position_then({self.policy!r})"
 
 
 @dataclass(eq=False)
@@ -369,42 +711,25 @@ class Lag(Expr):
 @dataclass(eq=False)
 class AcrossMedian(Expr):
     """
-    Per bar, the median of a value over the symbols in the universe at that bar that have one.
+    Per bar, the median of a value over the rows of its set at that bar that have one (Expr.rows_of; the strategy's
+    universe when the value reads no set).
     """
 
     x: Expr  # - value whose median is taken across symbols
 
     def evaluate(self, data: Any) -> np.ndarray:
+        from jet.sets import Instruments
 
         v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
-        return median_by_bar(np.ascontiguousarray(v.T), np.ascontiguousarray(data.universe.T))[None, :]
+        rows = Expr.rows_of(self.x)
+        member = data.universe if rows is None else Instruments.mask_of(data, rows)
+        return median_by_bar(np.ascontiguousarray(v.T), np.ascontiguousarray(member.T))[None, :]
 
     def children(self) -> tuple[Expr, ...]:
         return (self.x,)
 
     def __repr__(self) -> str:
-        return f"{self.x!r}.median(across='universe')"
-
-
-@dataclass(eq=False)
-class Every(Expr):
-    """
-    A true / false value kept only on the bars whose close ends a whole period (UTC), false on the others.
-    """
-
-    x: Expr  # - condition, checked only on the last bar of each period
-    length: Length  # - length of the period, e.g. "1h"
-
-    def __post_init__(self) -> None:
-        self.length = Length.of(self.length)
-
-    def evaluate(self, data: Any) -> np.ndarray:
-        period = self.length.ns
-        ends = (data.grid + data.data.bar_ns) % period == 0
-        return np.asarray(data.value(self.x), dtype=np.bool_) & ends[None, :]
-
-    def children(self) -> tuple[Expr, ...]:
-        return (self.x,)
+        return f"{self.x!r}.median(across='symbols')"
 
 
 @dataclass(eq=False)
@@ -462,7 +787,8 @@ class Buckets(Expr):
     x: Expr  # - value to put in buckets
     among: Expr  # - condition marking the bars whose values are kept for the quantiles
     over: Length  # - period of kept values used for each day's quantiles, e.g. "30d"
-    at: tuple[float, ...]  # - quantile levels, e.g. (1/3, 2/3)
+    # - quantile levels, e.g. (1/3, 2/3); field() keeps Expr.at, a method, from being read as its default
+    at: tuple[float, ...] = field()
     values: tuple[float, ...]  # - bucket values, from the lowest bucket to the highest
     default: float = 1.0  # - value used before the first quantiles, or where the value is unknown
 
@@ -688,12 +1014,6 @@ class PositionValues:
 
 
 position = PositionValues()
-
-close = Column("close")
-high = Column("high")
-low = Column("low")
-ohlc = Ohlc()
-age = Age()
 
 
 @njit(cache=True)

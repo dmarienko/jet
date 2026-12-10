@@ -21,7 +21,9 @@ from panel import Panel
 from qubx.core.basics import DataType
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
-from jet import Array, Fees, Limit, Stagger, Strategy, TimeExit
+from jet import Array, Chain, Stagger, after, costs, entry_by, exit_by, limit, exchanges
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 
 
 class PlannedBooks(IStrategy):
@@ -105,19 +107,17 @@ class TestLimit:
                         out[(t, s)] = float(rng.uniform(-2.5, 2.5))
         return out
 
-    def jet_strategy(self) -> Strategy:
+    def jet_strategy(self) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
         leverage = np.full((len(p.symbols), len(grid)), np.nan)
         for (t, s), x in self.decisions().items():
             leverage[p.symbols.index(s), np.searchsorted(grid, t) - 1] = x
-        return Strategy(
-            target=Stagger(
-                books=3, leverage=Array(leverage, "leverage"), flat_within=0.05, of_lag="3h", max_leverage=2.0
-            ),  # fmt: skip
-            execution=Limit(),
-            costs=Fees(maker=p.maker, taker=p.taker),
-        )
+        return entry_by(
+            limit(
+                Stagger(books=3, leverage=Array(leverage, "leverage"), flat_within=0.05, of_lag="3h", max_leverage=2.0)
+            )
+        ) >> costs(U.fees(maker=p.maker, taker=p.taker))
 
     def test_fills_equal_to_qubx(self) -> None:
         qubx = self.panel.qubx(PlannedBooks(plan=self.decisions()))
@@ -126,5 +126,5 @@ class TestLimit:
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
 
     def test_risk_blocks_named_in_the_error(self) -> None:
-        with pytest.raises(NotImplementedError, match="Limit reads no risk blocks so far, not TimeExit"):
-            self.panel.jet_result(self.jet_strategy().replace(risk=TimeExit("5d")))
+        with pytest.raises(NotImplementedError, match="limit reads no exits so far, not after"):
+            self.panel.jet_result(entry_by(self.jet_strategy().limit) >> exit_by(after("5d")))

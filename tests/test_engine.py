@@ -7,7 +7,9 @@ The engine fills orders as Qubx's simulated exchange does.
 
 import numpy as np
 
-from jet import Array, Fees, Ladder, MarketData, SimulationSettings, Simulator, Strategy
+from jet import Array, MarketData, SimulationSettings, Simulator, costs, entry_by, ladder, exchanges
+
+U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 
 
 class TestFills:
@@ -20,12 +22,9 @@ class TestFills:
         data = MarketData(0, "1m", ["A"], o, h, lo, c, 0.01 * one, 0.001 * one, 0.001 * one, 1.0 * one)  # fmt: skip
         entry = np.zeros(n, dtype=bool)
         entry[:entry_bars] = True
-        strategy = Strategy(
-            entry=Array(entry),
-            size=0.01,
-            execution=Ladder(first_below=0.01, add_levels=levels, add_sizes=(1.0,) * len(levels)),
-            costs=Fees(maker=self.MAKER, taker=self.TAKER),
-        )
+        strategy = entry_by(
+            ladder(Array(entry), size=0.01, first_below=0.01, adds=[(level, 1.0) for level in levels])
+        ) >> costs(U.fees(maker=self.MAKER, taker=self.TAKER))
         return Simulator(data, SimulationSettings(capital=10_000.0)).run(strategy).fills
 
     def test_first_bid_fills_at_its_price_as_maker(self) -> None:

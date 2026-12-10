@@ -62,13 +62,21 @@ class MarketData:
     min_notional: np.ndarray  # - smallest order value per symbol, in the quote currency
     volume: np.ndarray | None = None  # - (symbols, bars) volume (None: not loaded)
     bought_volume: np.ndarray | None = None  # - (symbols, bars) taker buy volume (None: not loaded)
+    quote_volume: np.ndarray | None = None  # - (symbols, bars) value traded, in the quote currency (None: not loaded)
     funding: Funding | None = None  # - funding payments (None: not loaded)
     # - extra bars by (symbol, timeframe), each a frame indexed by bar open time
     series: dict[tuple[str, str], pd.DataFrame] = field(default_factory=dict)
     # - extra tables by name, e.g. "caps" and "daily_bars" for a universe
     aux: dict[str, pd.DataFrame] = field(default_factory=dict)
+    exchange: str | None = None  # - exchange of the rows as Qubx names it (None: not named)
+    # - Qubx MarketType name of the rows, e.g. "SWAP" or "STOCK"; with exchange, it names the rows of a set whose
+    # - exchange has no instruments in Qubx's lookup (exchanges.stocks("NASDAQ"))
+    market_type: str | None = None
+    quote: str | None = None  # - quote currency of the rows not in Qubx's lookup
+    calendar: str | None = None  # - trading calendar of the rows not in Qubx's lookup, e.g. "XNAS" (None: 24/7)
     grid: np.ndarray = field(init=False)  # - bar open times in ns, derived from start and timeframe
     bar_ns: int = field(init=False)  # - bar length in ns
+    _instruments: list | None = field(default=None, init=False)  # - each row's Instrument, kept once looked up
 
     DAY_NS = 86_400 * 1_000_000_000  # - one day in ns
 
@@ -78,7 +86,7 @@ class MarketData:
         self.symbols = list(self.symbols)
         self.grid = pd.Timestamp(self.start).value + np.arange(np.shape(self.open)[-1], dtype=np.int64) * self.bar_ns
         shape = (len(self.symbols), len(self.grid))
-        for name in ("open", "high", "low", "close", "volume", "bought_volume"):
+        for name in ("open", "high", "low", "close", "volume", "bought_volume", "quote_volume"):
             a = getattr(self, name)
             if a is None:
                 continue
@@ -107,6 +115,77 @@ class MarketData:
         Evaluates an expression on this data.
         """
         return expr.evaluate(self)
+
+    def instruments(self) -> list[Any]:
+        """
+        Each row's Qubx Instrument:
+
+          1. The one Qubx's lookup holds on `exchange`.
+          2. When the lookup holds none and `market_type` is named, one made from the data: the row's symbol as its
+             base, `quote`, `calendar`, and the row's tick, lot and minimum sizes.
+          3. Otherwise None.
+        """
+        if self._instruments is None:
+            from qubx.core.basics import Instrument, MarketType
+            from qubx.core.lookups import lookup
+
+            out = []
+            for c, s in enumerate(self.symbols):
+                i = None if self.exchange is None else lookup.find_symbol(self.exchange, s)
+                if i is None and self.exchange is not None and self.market_type is not None:
+                    q = self.quote or ""
+                    i = Instrument(
+                        s, MarketType[self.market_type], self.exchange, s, q, q, s, float(self.tick_size[c]),
+                        float(self.lot_size[c]), float(self.min_size[c]), float(self.min_notional[c]),
+                        calendar=self.calendar,
+                    )  # fmt: skip
+                out.append(i)
+            self._instruments = out
+        return self._instruments
+
+    def funding_rate(self) -> np.ndarray:
+        """
+        (symbols, bars) the last funding rate paid, held on every bar until the next payment, from the bar the payment
+        falls in; NaN before the first (Dmitry, 2026-12-10).
+        """
+        return pd.DataFrame(self.funding_payment().T).ffill().to_numpy().T
+
+    def funding_payment(self) -> np.ndarray:
+        """
+        (symbols, bars) the funding rate of each payment on the bar the payment falls in, NaN on the other bars.
+        """
+        if self.funding is None:
+            raise ValueError("funding_rate reads the funding payments: load(..., funding=True)")
+        f = self.funding
+        out = np.full((self.n_symbols, self.bars), np.nan)
+        k = np.searchsorted(self.grid, f.time, side="right") - 1
+        inside = (k >= 0) & (k < self.bars)
+        # - records are in time order, so a later payment in the same bar is written last
+        out[f.symbol[inside], k[inside]] = f.rate[inside]
+        return out
+
+    def capitalization(self) -> np.ndarray:
+        """
+        (symbols, bars) each row's asset's market cap: on every bar of a day, the last record before the day starts
+        (as Top ranks), the asset being the Instrument's underlying (PEPE for 1000PEPEUSDT). Read from aux "caps".
+        """
+        caps = self.aux.get("caps")
+        if caps is None:
+            raise ValueError("capitalization reads the market caps: load(..., caps=True, aux=<storage>)")
+        day_start = self.grid - self.grid % self.DAY_NS
+        out = np.full((self.n_symbols, self.bars), np.nan)
+        by_asset = {a: g for a, g in caps.groupby("asset")}
+        for c, i in enumerate(self.instruments()):
+            asset = None if i is None else (i.underlying.code if i.underlying is not None else i.base)
+            g = by_asset.get(asset)
+            if g is None:
+                continue
+            g = g.sort_values("timestamp", kind="stable").drop_duplicates("timestamp", keep="last")
+            times = g["timestamp"].values.astype("datetime64[ns]").astype(np.int64)
+            j = np.searchsorted(times, day_start, side="left") - 1
+            ok = j >= 0
+            out[c, ok] = g["value"].to_numpy(np.float64)[j[ok]]
+        return out
 
     def closes_of(self, period_ns: int) -> np.ndarray:
         """

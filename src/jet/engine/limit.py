@@ -104,8 +104,10 @@ def on_leave(ex, v, bk, r, c):
 
 
 @njit(cache=True)
-def decide(ex, v, bk, r, k, t):
+def decide(ex, v, bk, r, k, t, enter):
     set_quotes(ex, v)
+    if not enter:
+        return
     n_books = bk.held.shape[1]
     for c in range(len(ex.qty)):
         level = r.leverage[k, c]

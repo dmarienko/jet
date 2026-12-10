@@ -11,7 +11,7 @@ from numba import njit
 import pandas as pd
 
 from jet.data import MarketData
-from jet.expressions import AcrossMedian, Buckets, Every, Expr, Lag, TrueWithin
+from jet.expressions import AcrossMedian, Buckets, Expr, Lag, TrueWithin
 from jet.indicators import NumbaIndicator, Qubx, QubxOutput, SeriesReplay, TakerImbalance
 
 
@@ -97,9 +97,32 @@ class Evaluation:
     def symbols(self) -> list[str]:
         return self.data.symbols
 
+    @property
+    def aux(self) -> dict:
+        return self.data.aux
+
+    @property
+    def exchange(self) -> str | None:
+        return self.data.exchange
+
+    def instruments(self) -> list:
+        return self.data.instruments()
+
     def column(self, name: str) -> np.ndarray:
         if name not in self._columns:
-            self._columns[name] = forward_filled(np.ascontiguousarray(getattr(self.data, name)))
+            match name:
+                case "funding_payment":
+                    # - NaN between payments: a sum over time counts each payment once
+                    self._columns[name] = self.data.funding_payment()
+                    return self._columns[name]
+                case "funding_rate" | "capitalization":
+                    raw = getattr(self.data, name)()
+                case _:
+                    raw = getattr(self.data, name)
+                    if raw is None:
+                        reads = "quote_volume=True" if name == "quote_volume" else "volumes=True"
+                        raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
+            self._columns[name] = forward_filled(np.ascontiguousarray(raw))
         return self._columns[name]
 
     def series_frame(self, bars) -> pd.DataFrame:
@@ -122,7 +145,7 @@ class Evaluation:
         return out[None, :]
 
     # - expressions whose values are kept for the evaluation's life: costly ones a strategy and its variants share
-    KEPT = (Lag, AcrossMedian, Every, TrueWithin, Buckets)
+    KEPT = (Lag, AcrossMedian, TrueWithin, Buckets)
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
         """
@@ -309,3 +332,49 @@ def forward_filled(x):
                 last = v
             out[c, k] = last
     return out
+
+
+class OpenView:
+    """
+    Values as a decision just after a bar's first update reads them (at(..., after="open")): the bar holds only its
+    open, the bars before it are whole.
+
+      1. A price column (open, high, low, close) at a bar is the bar's open, or the last close before it where the bar
+         has no open.
+      2. x.lag(...) reads the whole bars before.
+      3. Arithmetic, comparisons, iff, numbers, arrays, sets, Instrument fields and schedule(...) are computed from
+         those.
+      4. Anything else (indicators, windows of time, across-symbol methods) raises: not built for these decisions yet.
+
+    Everything else (the universe, the bars, the offsets) is the whole-bar Evaluation's.
+    """
+
+    PRICES = ("open", "high", "low", "close")  # - columns a bar holding only its open has
+
+    def __init__(self, ev: Evaluation) -> None:
+        self.ev = ev
+        self._columns: dict[str, np.ndarray] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.ev, name)
+
+    def column(self, name: str) -> np.ndarray:
+        if name not in self.PRICES:
+            raise NotImplementedError(f"{name} in a decision at after='open': a bar holding only its open has prices only")  # fmt: skip
+        if "open" not in self._columns:
+            close = self.ev.column("close")
+            before = np.concatenate([np.full((close.shape[0], 1), np.nan), close[:, :-1]], axis=1)
+            self._columns["open"] = np.where(np.isnan(self.ev.data.open), before, self.ev.data.open)
+        return self._columns["open"]
+
+    def value(self, expr: Expr, keep: bool = False) -> Any:
+        from jet.expressions import Array, Binary, Column, Const, Iff, IfHasPosition, InstrumentField, InUniverse, IsIn, Unary  # fmt: skip
+        from jet.schedules import Schedule
+        from jet.sets import Instruments
+
+        match expr:
+            case Lag():
+                return Lag(expr.x, expr.length).evaluate(self.ev)
+            case Column() | Binary() | Unary() | Iff() | Const() | Array() | IsIn() | InstrumentField() | InUniverse() | Instruments() | Schedule() | IfHasPosition():  # fmt: skip
+                return expr.evaluate(self)
+        raise NotImplementedError(f"{expr!r} in a decision at after='open' is not built yet: prices, lag, arithmetic, comparisons and iff are")  # fmt: skip

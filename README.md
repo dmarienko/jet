@@ -1,14 +1,14 @@
 # Jet
 
-A strategy is written as a short scheme of expressions over (time, symbol) and named blocks, evaluated into plain
-arrays, and run bar by bar by one numba engine that repeats Qubx's simulator: the same strategy gives the same fills
-as a Qubx simulation, in seconds.
+A strategy is written as a chain of steps over expressions of (time, symbol), evaluated into plain arrays, and run bar
+by bar by one numba engine that repeats Qubx's simulator: the same strategy gives the same fills as a Qubx simulation,
+in seconds. `docs/chain.md` describes the chain.
 
 ## How a run works
 
-1. **In Python**, a strategy's slots (`universe`, `entry`, `size`, `target`, `risk`, ...) are evaluated on the market
+1. **In Python**, a chain's steps (`top`, `entry_by` with its tactic, `exit_by`, ...) are evaluated on the market
    data into arrays per bar and symbol (`jet.simulation.Simulator.inputs`). Values a Qubx strategy reads at its decisions
-   (any `ta` indicator, `age`, a symbol's taker imbalance) are computed on each symbol's series as Qubx's context builds
+   (any `ta` indicator, `universe.age`, a symbol's taker imbalance) are computed on each symbol's series as Qubx's context builds
    it: by Qubx's own indicator code, or by a numba plugin that gives the same values.
 2. **In numba**, one engine runs bar by bar over those arrays (`jet.engine.core`): Qubx's simulated exchange and
    account (`jet.engine.exchange`) with a tactic placing and cancelling orders on it (`jet.engine.ladder`,
@@ -25,43 +25,75 @@ The engine repeats Qubx's simulator:
   once the iterator has handed out the next update.
 
 ```python
-from jet import BySide, Fees, FixedRisk, Funding, Market, MarketCap, Stop, Strategy, Top, Where
-from jet import close, load, position, simulate, ta
+from jet import FixedRisk, MarketCap, by_side, costs, entry_by, exchanges, exit_by, funding, iff, load, market
+from jet import perps, position, simulate, stop, ta, top
 
 # - the symbols: every symbol on one of the universe's lists over the period; their 1m bars and funding, the caps
 # - and daily bars the universe ranks on, read from Qubx storages (URIs as StorageRegistry takes them) once and kept
 # - in ~/.jet/cache (load(..., folder=...) for another place)
-top20 = Top(20, by=MarketCap(stamps=7), every="1d at 00:00:30")
+U = exchanges.perps("BINANCE.UM")   # - the venue's USDT perpetuals; fees are declared on it
+top20 = perps("BINANCE.UM") >> top(20, by=MarketCap(stamps=7), every="1d at 00:00:30")
 data = load(universe=top20, timeframe="1m", funding=True, storage="<bars and funding>", aux="<caps and daily bars>",
             start="2023-01-01", stop="2024-01-01")
 
 # - moving averages crossing: +1 where the fast one crosses over the slow one, -1 where it crosses under, 0 elsewhere
 # - (no new target)
-# - periods in bars of the data, as Qubx takes them: 6h and 48h of 1m bars
+# - periods in bars of the data, as Qubx takes them: 6h and 48h of 1m bars; fields are read off the universe
+close = top20.close
 fast, slow = ta.ema(close, 360), ta.ema(close, 2880)
 above, was_above = fast > slow, fast.lag("1m") > slow.lag("1m")
-cross = Where(above & ~was_above, 1, Where(~above & was_above, -1, 0))
+cross = iff(above & ~was_above, 1, iff(~above & was_above, -1))   # - NaN elsewhere: no signal (0 would close)
 
-ma_cross = Strategy(
-    universe=top20,
-    target=cross * FixedRisk(0.01, per_symbol=True),  # - 1 % of equity lost at the stop, split over the symbols
-    execution=Market(),
-    risk=BySide(long=Stop(price=position.open_price - 0.03 * close), short=Stop(price=position.open_price + 0.03 * close)),
-    costs=Fees(maker=0.0002, taker=0.0005) + Funding(),
+ma_cross = (
+    top20
+    >> entry_by(market(cross * FixedRisk(0.01, per_symbol=True)))  # - 1 % of equity lost at the stop, split over the symbols
+    >> exit_by(by_side(long=stop(position.open_price - 0.03 * close), short=stop(position.open_price + 0.03 * close)))
+    >> costs(U.fees(maker=0.0002, taker=0.0005) + funding())
 )
 runs = simulate(data, fast_slow=ma_cross, start="2023-01-02", capital=100_000, warmup="1d")
-runs["fast_slow"].figures()              # - and .fills, .equity, .curve()
-runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its metrics, reports, tearsheet (Qubx[viz])
+runs["fast_slow"].figures()  # - and .fills, .equity, .curve()
+runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_returns_table(), .pnl_by_symbols(), .to_qubx()
 ```
 
 ## Built so far
 
-- Expressions (`jet.expressions`): `Array`, numbers, `+ - * /`, comparisons, `& | ~`, `Where`; `close`, `high`, `low`,
-  `ohlc`, `age`; `x.lag(...)`, `x.ret(...)`, `x.median(across="universe")`, `x.true_within(...)`, `InUniverse()`, `Buckets(...)`,
-  `strategy.entries`; `Bars(timeframe, symbol)` with `ret`, `lag` and `quantile` on their own grid.
+- Sets of instruments (`jet.sets`): `exchanges.perps(exchange, quoted="USDT")`, `exchanges.stocks(exchange)`,
+  `exchanges.cfd(exchange)` from Qubx's instrument lookup (delisted ones included); an exchange the lookup has no
+  instruments of takes the data's rows (`MarketData(exchange=, market_type=, quote=, calendar=)`). Narrowed with
+  `U["BTCUSDT"]`, `U[[...]]` (unknown names skipped with one warning), `U[condition]`, `U[dated]` (a frame of date and
+  symbol, a series of lists by date, or a true / false frame of dates by symbols: each list holds from its date to the
+  next); joined with `U + V`. A set, or any true / false value over one, is a universe: `universe >> entry_by(...)`,
+  held at times with `.at(schedule)` (Qubx's schedule format), `.if_has_position_then("wait_for_change")` (the
+  engine's way; "close" and "wait_for_close" raise until built).
+- Fields are read only off a set (`jet.marketdata.catalog`, listed by `dir(U)`; a typo raises naming the closest):
+  `U.close`, `universe.high`, `universe.age`, `U.base`, `U.listed_at` (the row's Qubx Instrument), `U.ohlc()` for
+  indicators over whole bars, `U["BTCUSDT"].ohlc("1d").close` for one row's bars of another timeframe. `quote_volume` (load(quote_volume=True)),
+  `funding_rate` (the last rate paid, held until the next payment; load(funding=True)), `funding_payment` (the rate on
+  the bar of each payment, NaN between) and `capitalization` (per asset,
+  the last record before the day; load(caps=True, aux=...)). `open_interest` raises when evaluated: not read yet.
+- Expressions (`jet.expressions`): `Array`, numbers, `+ - * /`, comparisons (`< <= > >= == !=`), `& | ~`,
+  `iff(cond, a, b=nan)`; `x.lag(...)`, `x.ret(...)`, `x.isin([...])`, `x.true_within(...)`, `x.at(schedule)`,
+  `InUniverse()`, `Buckets(...)`, `strategy.entries`; `Bars(timeframe, symbol)` with `ret`, `lag` and `quantile` on
+  their own grid. Expressions are kept in dicts and sets by identity.
+- Methods as pandas names them (`jet.methods`): across the rows of the value's set at each bar,
+  `x.median(across="symbols")`, `x.rank(across="symbols", desc=, method=, pct=)`, `x.quantile(q, across="symbols")`,
+  `x.corr(y, across="symbols")`, `x.sum(across="symbols")`; along time per row, `x.sum("1d")`, `x.quantile(q, over="30d")`, `x.ffill()`,
+  `x.between_time("09:30", "16:00", tz=...)`, `x.clip(lower, upper)`; both pooled,
+  `x.quantile((1/3, 2/3), over="30d", across="symbols", min_count=, min_period="30d")` (a tuple of levels gives a
+  tuple of quantiles computed together); `x.groupby("base").max()` (across rows with one Instrument field: all, any,
+  count, sum, mean, min, max, median) and `x.groupby("hour").ewm(alpha=, start=)`, `x.groupby("date").max()` (along
+  time over the bars with one part of their time, up to each bar); `U.days_until(frame, on=, by="symbol")`.
+- Times in Qubx's schedule format (`jet.schedules`): `schedule("1h -1s")`, true only on the bar whose decision is the
+  first at or after each time; the `at(...)` step with `after=None` (before the bar's first update, or its last
+  second), `after="open"` (after the first update, reading the bar's open) or `after="close"`.
+- Values known only during the run (`jet.runvalues`): `portfolio.equity`, `portfolio.equity.lag(...)` and `.at(...)`
+  over them in a `limit(...)` target, generated as numba code; `tranches(level, times, price, of_lag, flat_within)`
+  (`jet.helpers`) for books each holding its leverage from its own time.
+- Stop orders to enter: `stops(long=, short=, active=, per_side=, per=, oco=) * FixedLeverage(...)`, filling at the
+  level; `entry_by(..., max_entries=n, per="1d")` for n entries a day.
 - Indicators (`jet.indicators`), as a Qubx strategy reads them at its decisions, periods in bars as Qubx takes them:
-  - `ta.<name>(source, ...)`: any indicator of `qubx.ta.indicators` under its Qubx name, e.g. `ta.rsi(close, 14)`,
-    `ta.super_trend(ohlc, 22, 3.0).utl`, `ta.atr(ohlc, 40)[1]`, `ta.ema(ta.rsi(close, 14), 9)`. Qubx's own code, made
+  - `ta.<name>(source, ...)`: any indicator of `qubx.ta.indicators` under its Qubx name, e.g. `ta.rsi(U.close, 14)`,
+    `ta.super_trend(U.ohlc(), 22, 3.0).utl`, `ta.atr(U.ohlc(), 40)[1]`, `ta.ema(ta.rsi(U.close, 14), 9)`. Qubx's own code, made
     at a symbol's first decision; later bars are added whole. All the Qubx indicators a run reads are computed in one
     pass over each symbol's series, and equal ones once.
   - Numba plugins (`jet.indicators.plugins`) replace Qubx's code with the same values, faster: `ema`, `sma`, `highest`,
@@ -69,27 +101,34 @@ runs["fast_slow"].to_qubx().tearsheet()  # - a Qubx TradingSessionResult: its me
     `NumbaIndicator` subclass named after the Qubx function. Arguments a plugin is not written for run Qubx's code.
   - `TakerImbalance(period)`: the taker imbalance of the last bars, jet's own.
   - `Qubx(function, source, ...)`: the same for any other function that makes a Qubx indicator.
-- Universe: `Top(n, by=MarketCap(stamps=...), every=...)` from market caps and a venue's daily bars, rebuilt each day
+- Universe: `top(n, by=MarketCap(stamps=...), every=...)` from market caps and a venue's daily bars, rebuilt each day
   n days, weeks, months, quarters or years: `"1d at 00:00:30"`, `"2w on SUN at 00:00"`, `"1mo at 00:00:30"`, `"1q at
   00:00"`, `"1y at 00:00"`. Other spellings raise.
-- Decisions at each bar's close, its last second (Qubx's schedule "1Min -1s"); `Strategy(schedule=...)` defaults to the
-  data's timeframe. Runs: `simulate(data, strategy, **settings)` gives a Result, `simulate(data, name=strategy, ...)` a Result
-  each by name, on one simulator.
-- Data: `load(universe=Top(...) or symbols=..., timeframe=..., volumes=..., funding=..., series=[Bars(...)], storage=...,
-  aux=..., start=..., stop=..., folder=...)` (`jet.loading.Loader`): the symbols on any of the universe's lists over
-  the period (each list from what was known before its day), the bars of the timeframe, volumes and funding when asked,
+- Decisions at each bar's close, its last second (Qubx's schedule "1Min -1s"), on the data's timeframe. Runs:
+  `simulate(data, chain, **settings)` gives a Result, `simulate(data, name=chain, ...)` the Results by name, on one
+  simulator: a dict with Qubx's reports over all the runs (`tearsheet()`, `monthly_returns_table()`,
+  `pnl_by_symbols()`, `to_qubx()`). A Result has the same reports for its run.
+- Data: `load(universe=<set, true / false value over sets, top(...)> or a chain with one, or symbols=..., timeframe=..., volumes=..., funding=..., series=[Bars(...)], storage=...,
+  aux=..., start=..., stop=..., folder=...)` (`jet.loading.Loader`): the symbols on any of a top's lists over
+  the period (each list from what was known before its day), or every instrument the universe's sets may hold in the
+  period (one exchange per run), the bars of the timeframe, volumes and funding when asked,
   other bars from `series_history` before the start; read once and kept in `folder` (~/.jet/cache): one file per table
   with the range it covers, a later load reading from storage only what is not there. Symbols missing are read in
   batches, a year per query. Qubx's logger (at INFO) shows what comes from the cache and what is read. A strategy
   reading what the data lacks raises an error naming the argument.
-- Execution: `Ladder` (with `entry` and `size`), `Market` (with a target sized by `FixedRisk` or `InverseVolatility`,
-  Qubx's FixedRiskSizer and InverseVolatilitySizer; per symbol: divided by the universe's size at the decision), `Limit`
-  (with a `Stagger` target). Limits: `MaxPositions`. Costs: `Fees`, `Funding`.
-- Risk: `Take`, `Stop`, `TimeExit`, `Exit`, in `BySide(long=..., short=...)` or outside it (both sides).
-  - `Ladder`: `Take` (a price per number of adds), `TimeExit` (with `part=`), `Exit`.
-  - `Market`: per side one `Stop` and one `Take` in `BySide` (`position.open_price` -+ a number times one
-    volatility expression), `TimeExit`, `Exit`, all closing the whole position.
-  - `Limit`: none yet.
+- Tactics, in `entry_by(...)` with their own signal and sizing: `ladder(entry, size, ...)` (with `max_entries=n` and
+  `rank_by=...`; sized on the starting capital, or on the equity with `compound=True`),
+  `market(side * FixedRisk(...))` or `market(side * InverseVolatility(...))` (Qubx's FixedRiskSizer and
+  InverseVolatilitySizer; per symbol: divided by the universe's size at the decision), `market(side *
+  FixedLeverage(...))` (Qubx's FixedLeverageSizer), `limit(Stagger(...))`. `at(<schedule spec>, ..., after=)` before `entry_by`:
+  entry decisions at set times, just after a bar's open or at its last second. Costs: `costs(U.fees(...) + funding())`.
+- Exits, joined with `|` in `exit_by(...)`: `take`, `stop`, `after`, `when`, in `by_side(long=..., short=...)` or
+  outside it (both sides).
+  - `ladder`: `take` (a price per number of adds over `position.avg_price`, or a price of the market data placed again
+    at each decision), `after` (with `part=`), `when`.
+  - `market`: per side one `stop` and one `take` in `by_side` (`position.open_price` -+ a number times one
+    volatility expression), `after`, `when`, all closing the whole position.
+  - `limit`: none yet.
   - Anything else raises an error naming it.
 
 ## Install

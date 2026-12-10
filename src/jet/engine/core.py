@@ -9,10 +9,13 @@ the decision times. The exchange never calls them.
 Each bar, from `bars.first`:
 
   1. The funding records in the bar are charged to the symbols in the universe, before the bar's first update.
-  2. The bar's four updates come in. Each update sets the symbol's quote and matches its resting orders. The fills are
+  2. On a bar with an open decision (a chain's `at(...)` just after the bar's open), the decision runs after the bar's
+     funding records before its time and before the bar's first update, reading the bar before.
+  3. The bar's four updates come in. Each update sets the symbol's quote and matches its resting orders. The fills are
      booked and handed to the tactic one by one.
-  3. The decision runs one second before the bar's end (Qubx's schedule "-1s"), on every bar but the last.
-  4. The equity is recorded.
+  4. The decision runs one second before the bar's end (Qubx's schedule "-1s"), on every bar but the last. Entries act
+     at it where `enter_on` holds, and always at an open decision.
+  5. The equity is recorded.
 """
 
 from dataclasses import dataclass
@@ -54,6 +57,47 @@ def first_update(bars, c, k, u):
     if not np.isnan(bars.open[k, c]):
         return bars.time[k] + bars.offsets[u]
     return next_update(bars, c, k, 3)
+
+
+@njit(cache=True)
+def hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k, since):
+    """
+    Hands out the record a scheduled event waits for: the event runs once the iterator has handed out its next record.
+
+      1. A funding record of a symbol in the universe, of bar k at or after `since`: charged after the event.
+      2. Else the first symbol's next update, kept in `popped` and processed after the event.
+    """
+    j = fi
+    while j < len(f_bar) and f_bar[j] == k:
+        if f_time[j] >= since and ex.member[f_symbol[j]] == 1:
+            return
+        j += 1
+    x = pop_next(ex)
+    if x >= 0 and ex.next_time[x] < np.iinfo(np.int64).max:
+        b = (ex.next_time[x] - bars.offsets[0] - bars.time[0]) // (bars.time[1] - bars.time[0])
+        ex.popped[0] = x
+        ex.popped_time[0] = ex.next_time[x]
+        ex.next_time[x] = bars.time[b] + bars.offsets[1]
+
+
+@njit(cache=True)
+def hand_out_next(ex, bars, k):
+    """
+    Hands out the next update after bar k's first updates, for an after-open decision: kept in `popped` and processed
+    after the decision.
+    """
+    x = pop_next(ex)
+    if x < 0 or ex.next_time[x] == np.iinfo(np.int64).max:
+        return
+    t = ex.next_time[x]
+    ex.popped[0] = x
+    ex.popped_time[0] = t
+    if t == bars.time[k] + bars.offsets[1]:
+        ex.next_time[x] = bars.time[k] + bars.offsets[2]
+    else:
+        # - a later bar's first update, as hand_out takes it
+        b = (t - bars.offsets[0] - bars.time[0]) // (bars.time[1] - bars.time[0])
+        ex.next_time[x] = bars.time[b] + bars.offsets[1]
 
 
 @njit(cache=True)
@@ -157,7 +201,7 @@ def wants_change(ex, rules, k):
 # - not cached: numba's cache fails to store a function that takes jitted functions as arguments (KeyError and
 # - ReferenceError on saving its index, measured). The functions it calls are cached.
 @njit(nogil=True)
-def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, decide_at, decide_on, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
+def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, decide_at, decide_on, enter_on, open_at, open_on, after_at, after_on, open_rules, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
     """
     Runs the bars from `bars.first`.
 
@@ -190,6 +234,18 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
             prices[c, 1] = lo if rising else h
             prices[c, 2] = h if rising else lo
             prices[c, 3] = cl
+        if open_on[k] and k > 0:
+            # - an open decision: after the funding records before its time, before the bar's first update. An update
+            # - already handed out by the last decision is at or after its time, so it runs at once.
+            t_open = b_time[k] + open_at
+            while fi < len(f_bar) and (f_bar[fi] < k or (f_bar[fi] == k and f_time[fi] < t_open)):
+                c = f_symbol[fi]
+                if f_bar[fi] == k and member[c] == 1:
+                    charge_funding(ex, c, f_rate[fi], f_time[fi])
+                fi += 1
+            if ex.popped[0] < 0:
+                hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k, t_open)
+            decide(ex, v, state, rules, k - 1, t_open, True)
         # - the funding records in this bar, before its first update, each at its own time
         while fi < len(f_bar) and f_bar[fi] <= k:
             c = f_symbol[fi]
@@ -237,23 +293,16 @@ def run(ex, v, bars, funding, state, rules, universe_slot, changes, warmup, deci
                             mark[c] = 0.5 * (ask + bid)
                             next_time[c] = b_time[k] + offsets[u + 1] if u < 3 else next_update(bars, c, k, u)
                 i += 1
+            if u == 0 and after_on[k]:
+                # - an after-open decision: after the bar's first updates, before its second ones; it reads the
+                # - bar's open (open_rules). It runs once the next update is handed out, which runs right after it.
+                hand_out_next(ex, bars, k)
+                decide(ex, v, state, open_rules, k, b_time[k] + after_at, True)
         if k < n_bars - 1 and decide_on[k]:
             # - the decision runs once the next record is handed out: a funding record at the next bar's open, else
             # - the first symbol's next update
-            x = -1
-            j = fi
-            while j < len(f_bar) and f_bar[j] == k + 1:
-                if member[f_symbol[j]] == 1:
-                    x = -2
-                j += 1
-            if x == -1:
-                x = pop_next(ex)
-                if x >= 0 and ex.next_time[x] < np.iinfo(np.int64).max:
-                    j = (ex.next_time[x] - bars.offsets[0] - bars.time[0]) // (bars.time[1] - bars.time[0])
-                    ex.popped[0] = x
-                    ex.popped_time[0] = ex.next_time[x]
-                    ex.next_time[x] = bars.time[j] + bars.offsets[1]
-            decide(ex, v, state, rules, k, bars.time[k] + decide_at)
+            hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k + 1, np.iinfo(np.int64).min)
+            decide(ex, v, state, rules, k, bars.time[k] + decide_at, enter_on[k])
         out_equity[k] = equity(ex)
 
 
@@ -275,6 +324,12 @@ class RunInputs:
     warmup: int  # - history (ns) loaded for a symbol joining the universe
     decide_at: int  # - time (ns) after the bar open when the decision runs
     decide_on: np.ndarray  # - 1 for bars where the tactic decides
+    enter_on: np.ndarray  # - 1 for bars whose decision places entries (all, unless the chain has `at(...)`)
+    open_at: int  # - time (ns) after the bar open of the open decisions (-1: none)
+    open_on: np.ndarray  # - 1 for bars with an open decision, which reads the bar before
+    after_at: int  # - time (ns) after the bar open of the after-open decisions (-1: none)
+    after_on: np.ndarray  # - 1 for bars with an after-open decision, which reads the bar's open
+    open_rules: Any  # - the tactic's rules on values as an after-open decision reads them (the run's rules if none)
 
 
 @dataclass
@@ -307,7 +362,8 @@ class Engine:
         reorder(ex)
         out_equity = np.full(x.bars.close.shape[0], np.nan)
         run(
-            ex, x.venue, x.bars, x.funding, state, x.rules, x.universe_slot, x.universe_changes, x.warmup, x.decide_at, x.decide_on, out_equity,
+            ex, x.venue, x.bars, x.funding, state, x.rules, x.universe_slot, x.universe_changes, x.warmup, x.decide_at, x.decide_on,
+            x.enter_on, x.open_at, x.open_on, x.after_at, x.after_on, x.open_rules, out_equity,
             tactic.on_join, tactic.on_leave, tactic.on_fill, tactic.decide,
         )  # fmt: skip
         tags = {t.value: t.name.lower() for t in tactic.Tag}

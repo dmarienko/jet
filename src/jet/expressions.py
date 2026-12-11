@@ -361,6 +361,17 @@ class Expr:
         Across.check(across, "corr")
         return Corr(self, Expr.wrap(other))
 
+    def winsorize(self, q: float = 0.01, *, across: str) -> "Expr":
+        """
+        Per bar, values clipped at their q and 1 - q quantiles across the rows of the value's set (np.quantile's
+        linear method, as pandas' quantile): x.clip(x.quantile(q, across=...), x.quantile(1 - q, across=...)).
+        """
+        from jet.methods import Across
+
+        Across.check(across, "winsorize")
+        lo, hi = self.quantile((q, 1.0 - q), across=across)
+        return self.clip(lo, hi)
+
     def clip(self, lower: Any = None, upper: Any = None) -> "Expr":
         """
         The value kept within `lower` and `upper` (numbers or expressions), as pandas' clip.
@@ -700,8 +711,8 @@ class Column(Expr):
     """
     A column of the bars as a strategy reads it at its decisions, read off a set: U.close, universe.high.
 
-    The value is the symbol's last value, carried over bars with no data. The set says which rows operations across
-    symbols (median(across=...)) work over.
+    The value is NaN on a bar where the symbol has no data (x.ffill() carries the last one). The set says which rows
+    operations across symbols (median(across=...)) work over.
     """
 
     name: str  # - name of the column: "open", "high", "low", "close", "volume" or "bought_volume"

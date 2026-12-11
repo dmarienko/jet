@@ -76,6 +76,17 @@ class TestAcrossSymbols:
         got = ev.value(U.close.corr(Array(b, "b"), across="symbols"))[0]
         np.testing.assert_allclose(got, [np.corrcoef(a[:, k], b[:, k])[0, 1] for k in range(20)])
 
+    def test_corr_of_equal_values_is_nan_as_pandas(self):
+        # - ranks of equal values are all the same (0.5 as fractions): no spread, so no correlation
+        a, b = walk(4, 6, seed=1), walk(4, 6, seed=2)
+        a[:, 2] = 0.3
+        ev = evaluated(a)
+        x = U.close.rank(across="symbols", pct=True)
+        got = ev.value(x.corr(Array(b, "b"), across="symbols"))[0]
+        want = pd.DataFrame(a.T).rank(axis=1, pct=True).corrwith(pd.DataFrame(b.T), axis=1).to_numpy()
+        assert np.isnan(got[2]) and np.isnan(want[2])
+        np.testing.assert_allclose(got, want, rtol=1e-12)
+
 
 class TestAlongTime:
     def test_clip_ffill_between_time(self):
@@ -262,3 +273,17 @@ class TestNodes:
             x = x + x
         nodes = list(x.nodes())
         assert len(nodes) == 41 and len({id(n) for n in nodes}) == 41 and nodes[0] is x
+
+
+class TestWinsorize:
+    def test_clipped_at_the_bars_quantiles_across_symbols_as_pandas(self):
+        rng = np.random.default_rng(7)
+        symbols = [f"S{i}USDT" for i in range(30)]
+        x = rng.standard_t(2, size=(30, 5))
+        x[4:9, 2] = np.nan                            # - rows with no value are left out of the quantiles
+        ev = evaluated(x, symbols)
+        got = ev.value(Array(x, "x").winsorize(0.05, across="symbols"))
+        frame = pd.DataFrame(x.T)
+        want = frame.clip(lower=frame.quantile(0.05, axis=1), upper=frame.quantile(0.95, axis=1), axis=0).to_numpy().T
+        np.testing.assert_allclose(got, want, rtol=1e-12)
+        assert (got != x)[~np.isnan(x)].any()         # - some values were clipped

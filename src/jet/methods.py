@@ -353,17 +353,16 @@ class Corr(Expr):
     y: Expr  # - second value
 
     def evaluate(self, data: Any) -> np.ndarray:
+        # - from the deviations from the means, as pandas: equal values have no spread and give NaN, where
+        # - mean(ab) - mean(a) mean(b) leaves float noise
         a = Across.values(data, self.x)
         b = np.broadcast_to(np.asarray(data.value(self.y), dtype=np.float64), a.shape)
         both = ~np.isnan(a) & ~np.isnan(b)
-        a, b = np.where(both, a, 0.0), np.where(both, b, 0.0)
         n = both.sum(axis=0)
         with np.errstate(all="ignore"):
-            ma, mb = a.sum(axis=0) / n, b.sum(axis=0) / n
-            cov = (a * b).sum(axis=0) / n - ma * mb
-            va = (a * a).sum(axis=0) / n - ma * ma
-            vb = (b * b).sum(axis=0) / n - mb * mb
-            r = cov / np.sqrt(va * vb)
+            da = np.where(both, a - np.where(both, a, 0.0).sum(axis=0) / n, 0.0)
+            db = np.where(both, b - np.where(both, b, 0.0).sum(axis=0) / n, 0.0)
+            r = (da * db).sum(axis=0) / np.sqrt((da * da).sum(axis=0) * (db * db).sum(axis=0))
         return np.where(n >= 2, r, np.nan)[None, :]
 
     def children(self) -> tuple[Expr, ...]:

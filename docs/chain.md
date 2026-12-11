@@ -286,6 +286,13 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
      its next payment, at the bar's end; `funding_rate` stays the last rate paid), `imbalance_bps_200_avg` and
      `imbalance_ratio_bps_200_avg` (table `l2_imbalance_bps`). A catalog field can name its table column
      (`Field.column`) when the two differ.
+   - `x.winsorize(q, across="symbols")`: per bar, values clipped at their q and 1 - q quantiles across the set's rows
+     (Dmitry, 2026-12-11).
+6. A bar's value (open, high, low, close, volumes) is NaN on a bar where the symbol has no data, as in a pandas panel;
+   `x.ffill()` carries the last one. The funding rate and the market cap hold their last record. Until 2026-12-11 jet
+   carried every field's last value over such bars (Dmitry, 2026-12-11). Without the carry
+   no reference run moves (the parity runs and cases 1, 2, 3, 6), and case 9's weights equal its reference's
+   (tests/test_no_bar.py).
 
 ## Operators
 

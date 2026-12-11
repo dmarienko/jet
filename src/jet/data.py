@@ -234,9 +234,10 @@ class MarketData:
 
     def column(self, name: str) -> np.ndarray:
         """
-        (symbols, bars) a field as expressions read it: each row's last value carried over bars with no value, except
-        funding_payment (NaN between payments) and the fields of the store's feature tables (NaN on a bar with no
-        record). Kept once made.
+        (symbols, bars) a field as expressions read it: a bar's value (open, high, low, close, volumes) is NaN where the
+        row has no bar, as in a pandas panel; funding_rate and capitalization hold their last record; funding_payment
+        is NaN between payments; the fields of the store's feature tables are NaN on a bar with no record. Kept once
+        made.
         """
         if name not in self._columns:
             from jet.evaluation import forward_filled
@@ -255,7 +256,9 @@ class MarketData:
                     if raw is None:
                         reads = "quote_volume=True" if name == "quote_volume" else "volumes=True"
                         raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
-            self._columns[name] = forward_filled(np.ascontiguousarray(raw))
+            # - a record is held until the next one; a bar's own value is NaN where the row has no bar, as in a pandas panel
+            held = name in ("funding_rate", "capitalization")
+            self._columns[name] = forward_filled(np.ascontiguousarray(raw)) if held else np.ascontiguousarray(raw, dtype=np.float64)  # fmt: skip
         return self._columns[name]
 
     def closed_column(self, name: str) -> np.ndarray:

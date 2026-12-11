@@ -139,7 +139,7 @@ class Loader:
         if self.caps and not isinstance(self.universe, Top):
             if self.aux is None:
                 raise ValueError("load(..., caps=True) reads the market caps from aux: give aux=<storage>")
-            aux["caps"] = self._caps(start - pd.Timedelta(days=40))
+            aux["caps"] = self._caps(start - pd.to_timedelta(40, "D"))
         if self.universe is not None and not isinstance(self.universe, Top):
             # - every instrument the universe's sets may hold, listed before the period's end and not delisted before it
             listed = [

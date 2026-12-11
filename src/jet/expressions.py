@@ -593,7 +593,10 @@ class Binary(Expr):
     }
 
     def evaluate(self, data: Any) -> Any:
-        return self.FUNCTIONS[self.op](data.value(self.left), data.value(self.right))
+        left, right = data.value(self.left), data.value(self.right)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # - x / 0 is inf and 0 / 0 NaN, without numpy's warning, as pandas
+            return self.FUNCTIONS[self.op](left, right)
 
     def children(self) -> tuple[Expr, ...]:
         return (self.left, self.right)

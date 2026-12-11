@@ -152,7 +152,8 @@ class Quantile(Expr):
         if self.across and self.over is None:
             part = v[:, bars]
             count = known[:, bars].sum(axis=0)
-            with np.errstate(all="ignore"):
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # - a bar with no value is NaN, as pandas, unannounced
                 out = [np.nanquantile(part, q, axis=0)[None, :] if part.shape[0] else np.full((1, len(bars)), np.nan) for q in self.levels]  # fmt: skip
             ok = (count >= self.min_count) & self._after_first(data, known.any(axis=0), bars)
             return [np.where(ok[None, :], o, np.nan) for o in out]

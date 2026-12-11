@@ -543,6 +543,27 @@ class Simulator:
         shape = (self.data.n_symbols, self.data.bars)
         return np.ascontiguousarray(np.broadcast_to(value, shape))
 
+    def full_history(self, expr: Expr, dtype: Any) -> np.ndarray:
+        """
+        As `full`, on each symbol's whole history in the data, not its series from when it joins the universe: a
+        Qubx tracker's ctx.ohlc(..., length=n) fetches the bars a series lacks. Read at the decisions the current
+        evaluation reads (just after the open, after the first update, or the whole bar).
+        """
+        key = ("history", id(self.data))
+        if key not in self._cache:
+            self._cache[key] = ((), Simulator(self.data, SimulationSettings()).evaluation(Slots()))
+        whole: Evaluation = self._cache[key][1]
+        whole.need(tuple({id(n): n for n in expr.nodes() if isinstance(n, (Qubx, QubxOutput, TakerImbalance))}.values()))  # fmt: skip
+        match self._ev:
+            case BeforeOpenView():
+                view = BeforeOpenView(whole, self._ev.at)
+            case OpenView():
+                view = OpenView(whole)
+            case _:
+                view = whole
+        value = np.asarray(view.value(expr), dtype=dtype)
+        return np.ascontiguousarray(np.broadcast_to(value, (self.data.n_symbols, self.data.bars)))
+
     def _time(self, when: str) -> int:
         # - on sessions laid end to end, the first session opening at or after `when`
         t = int(pd.Timestamp(when).value)

@@ -313,14 +313,15 @@ class Market(Tactic):
     def band_rules(self, sim: "Simulator") -> dict[str, Any]:
         """
         The band's fields of Market's rules: its width, whether to trade to its edge, and the annual volatility its
-        average size reads (quantkit's BufferedPositionsTracker: ATR(10, sma) in % of the daily bars, the bar before).
+        average size reads (quantkit's BufferedPositionsTracker: ATR(10, sma) in % of the daily bars, the bar before),
+        on each symbol's whole history: the tracker fetches 12 daily bars whenever the symbol joined.
         """
         if self.band == 0:
             return {}
         if sim.data.bar_ns != Length.of("1d").ns:
             raise NotImplementedError(f"market(band=...) reads a daily ATR, as quantkit's BufferedPositionsTracker: built on daily bars so far, not {sim.data.timeframe}")  # fmt: skip
         vol = InverseVolatility(1.0, period=10, smoother="sma").volatility(sim.data.timeframe)
-        return dict(band=self.band, band_edge=int(self.to_edge), band_vol=np.ascontiguousarray(sim.full(vol, np.float64).T))  # fmt: skip
+        return dict(band=self.band, band_edge=int(self.to_edge), band_vol=np.ascontiguousarray(sim.full_history(vol, np.float64).T))  # fmt: skip
 
     @staticmethod
     def hedge_rules(sim: "Simulator", strategy: "Slots") -> dict[str, Any]:

@@ -120,3 +120,28 @@ class TestBand:
         banded = self.panel.jet(self.jet_strategy(0.2, False))
         plain = self.panel.jet(self.jet_strategy(0.0, False))
         assert len(banded) < len(plain)
+
+
+class ShortWarmup(UpOrDown):
+    """
+    The same with two days of warmup: the band's tracker still reads 12 daily bars, which Qubx's ctx.ohlc fetches
+    from the data when its series holds fewer.
+    """
+
+    def on_init(self, initializer: IStrategyInitializer) -> None:
+        super().on_init(initializer)
+        initializer.set_subscription_warmup({DataType.OHLC["1d"]: "2d"})
+
+
+class TestBandHistory:
+    panel = Panel(
+        symbols=("BTCUSDT", "ETHUSDT"), prices=(30_000.0, 2_000.0), bar="1d", hours=24 * 90, step=0.03, seed=97,
+        start="2024-01-01", run_from="2024-01-25", warmup="2d",
+    )  # fmt: skip
+
+    def test_the_band_reads_the_symbols_history_not_the_warmup(self) -> None:
+        # - the band's ATR(10) is there from the first decision, as Qubx's tracker fetches its bars
+        qubx = self.panel.qubx(ShortWarmup())
+        jet = self.panel.jet(TestBand.jet_strategy(self, 0.2, False))
+        assert len(qubx) > 20
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)

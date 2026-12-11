@@ -5,13 +5,19 @@ resting while a condition holds, and the exits of the position one of them opens
 At each entry decision, per symbol of the universe:
 
   1. The entry stops placed at the last decision are cancelled.
-  2. On a flat symbol where `active` holds, a stop is placed on each side with a level and fills left in the period:
-     size = leverage x equity / level (/ the universe's size with `divide`), as Qubx's FixedLeverageSizer. A stop the
-     quote has already reached is not placed: Qubx's simulated exchange refuses it.
+  2. On a flat symbol where `active` holds, a stop is placed on each side with a level and fills left in the period,
+     sized (/ the universe's size with `divide`):
+       - FixedLeverage: leverage x equity / level, as Qubx's FixedLeverageSizer.
+       - FixedRisk: min(equity x risk / distance, max_leverage x equity) / level, the distance being |exit stop /
+         level - 1| with the exit stop's level at this decision, as Qubx's FixedRiskSizer with max_allowed_position at
+         max_leverage x equity; no exit stop, no entry.
+     A stop the quote has already reached is not placed: Qubx's simulated exchange refuses it.
   3. A stop fills at its level (Qubx's accurate_stop_orders_execution). The fill counts for its side's period; with
-     `oco` it cancels the other side's stop.
+     `oco` it cancels the other side's stop. With an exit stop (`stop(level)`), a stop closing the position is placed
+     at the fill, at the level taken at the entry's decision, unless the quote has already reached it.
 
-The exits (`after`, `when`) close the whole position at the market, at each bar's decision.
+The other exits (`after`, `when`) close the whole position at the market, at each bar's decision, and cancel the exit
+stop.
 """
 
 from enum import IntEnum
@@ -29,6 +35,7 @@ class Tag(IntEnum):
     LONG = 0  # - buy stop entering long
     SHORT = 1  # - sell stop entering short
     EXIT = 2  # - market order closing the position
+    STOP = 3  # - stop order closing the position at the exit stop's level
 
 
 @structref.register
@@ -49,7 +56,11 @@ class StopsRules(structref.StructRefProxy):
     FIELDS = (
         "levels",  # - (2, bars, symbols): the long stop's level and the short stop's, NaN for none
         "active",  # - (bars, symbols): 1 where the stops may rest
+        "sizing",  # - 0: FixedLeverage, 1: FixedRisk
         "leverage",  # - FixedLeverage's leverage
+        "risk",  # - FixedRisk's risk
+        "max_leverage",  # - FixedRisk's cap on leverage (0: none)
+        "stop_levels",  # - (2, bars, symbols): the exit stop's level of a long position and of a short one, NaN for none
         "divide",  # - 1 to divide the size by the universe's size
         "per_side",  # - fills of one side allowed in a period (-1: no limit)
         "period",  # - length of the period (ns) the fills are counted in (-1: the whole run)
@@ -66,10 +77,11 @@ class StopsRules(structref.StructRefProxy):
         "bar_ns",  # - bar length (ns)
     )
 
-    def __new__(cls, levels, active, leverage, divide, per_side, period, oco, max_entries, entries_period, time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
+    def __new__(cls, levels, active, sizing, leverage, risk, max_leverage, stop_levels, divide, per_side, period, oco, max_entries, entries_period, time_after, time_part, time_side, exit_when, exit_block, exit_side, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
-            cls, levels, active, leverage, divide, per_side, period, oco, max_entries, entries_period, time_after,
-            time_part, time_side, exit_when, exit_block, exit_side, universe, bar_ns,
+            cls, levels, active, int(sizing), float(leverage), float(risk), float(max_leverage), stop_levels, divide,
+            per_side, period, oco, max_entries, entries_period, time_after, time_part, time_side, exit_when, exit_block,
+            exit_side, universe, bar_ns,
         )  # fmt: skip
 
 
@@ -85,6 +97,8 @@ class StopsState(structref.StructRefProxy):
         "blocked_until",  # - (symbols, 2): Exit blocks
         "time_done",  # - (symbols, TimeExits): 1 for a TimeExit done on the position
         "entries",  # - (2,): entries of the whole strategy in the period entries[1]
+        "exit_level",  # - (symbols, 2): the exit stop's level taken at the decision placing each side's entry stop
+        "exit_id",  # - (symbols,): id of the resting exit stop, -1 for none
     )
 
     @classmethod
@@ -93,7 +107,8 @@ class StopsState(structref.StructRefProxy):
         return structref.StructRefProxy.__new__(
             cls, np.full((n, 2), -1, dtype=np.int64), np.zeros((n, 2), dtype=np.int64),
             np.full((n, 2), lowest, dtype=np.int64), np.full((n, 2), lowest, dtype=np.int64),
-            np.zeros((n, n_time), dtype=np.int64), np.array([0, lowest], dtype=np.int64),
+            np.zeros((n, n_time), dtype=np.int64), np.array([0, lowest], dtype=np.int64), np.full((n, 2), np.nan),
+            np.full(n, -1, dtype=np.int64),
         )  # fmt: skip
 
 
@@ -102,8 +117,17 @@ Struct.define(StopsState, StopsStateType)
 
 
 @njit(cache=True)
-def close(ex, v, c, t):
-    # - the whole position at the market, as Qubx's ctx.trade(instrument, -position)
+def cancel_exit(ex, st, c):
+    o = st.exit_id[c]
+    if o >= 0 and is_live(ex, c, o):
+        cancel(ex, c, o)
+    st.exit_id[c] = -1
+
+
+@njit(cache=True)
+def close(ex, v, st, c, t):
+    # - the whole position at the market, as Qubx's ctx.trade(instrument, -position); the exit stop is cancelled first
+    cancel_exit(ex, st, c)
     to_trade = on_grid(-ex.qty[c], v.lot_scale[c], False)
     if abs(to_trade) < least_size(ex, v, c, to_trade):
         ex.counts[Rare.UNDER_MINIMUM_BEFORE_TRADE.value] += 1
@@ -153,12 +177,12 @@ def decide(ex, v, st, r, k, t, enter):
             continue
         side = held_side(ex, v, c)
         if exit_hit(r.exit_when, r.exit_block, r.exit_side, st.blocked_until, k, c, t, side):
-            close(ex, v, c, t)
+            close(ex, v, st, c, t)
             side = held_side(ex, v, c)
         if side >= 0 and len(r.time_after) > 0:
             start = ex.episode_start[c]
             if time_exit(r.time_after, r.time_part, r.time_side, st.time_done, c, t - (start - start % r.bar_ns), side) > 0:  # fmt: skip
-                close(ex, v, c, t)
+                close(ex, v, st, c, t)
     if not enter:
         return
     capital = equity(ex)
@@ -185,7 +209,18 @@ def decide(ex, v, st, r, k, t, enter):
                 continue
             if (x == 0 and ex.ask[c] >= level) or (x == 1 and ex.bid[c] <= level):
                 continue
-            size = on_grid(r.leverage * capital / (level * 1.0) / split, v.lot_scale[c], False)
+            stop = r.stop_levels[x, k, c]
+            if r.sizing == 1:
+                # - qubx.trackers.sizers FixedRiskSizer, in its order of operations
+                dist = abs(stop / level - 1)
+                if not (dist > 0 and np.isfinite(dist)):
+                    continue
+                # - max_leverage as its max_allowed_position at that multiple of the equity
+                cap = r.max_leverage * max(capital, 0.0) if r.max_leverage > 0 else np.inf
+                size = on_grid(min((max(capital, 0.0) * r.risk) / dist, cap) / (level * 1.0) / split, v.lot_scale[c], False)  # fmt: skip
+            else:
+                size = on_grid(r.leverage * capital / (level * 1.0) / split, v.lot_scale[c], False)
+            st.exit_level[c, x] = stop
             qty = size if x == 0 else -size
             if size <= 0.0 or abs(qty) < least_size(ex, v, c, qty):
                 ex.counts[Rare.UNDER_MINIMUM_BEFORE_TRADE.value] += 1
@@ -195,6 +230,9 @@ def decide(ex, v, st, r, k, t, enter):
 
 @njit(cache=True)
 def on_fill(ex, v, st, r, c, qty, price, tag, level, t):
+    if tag == Tag.STOP.value:
+        st.exit_id[c] = -1
+        return
     if tag != Tag.LONG.value and tag != Tag.SHORT.value:
         return
     x = tag
@@ -215,6 +253,13 @@ def on_fill(ex, v, st, r, c, qty, price, tag, level, t):
         if o >= 0 and is_live(ex, c, o):
             cancel(ex, c, o)
         st.order_id[c, 1 - x] = -1
+    stop = st.exit_level[c, x]
+    if np.isfinite(stop) and stop > 0 and st.exit_id[c] < 0:
+        q = on_grid(-ex.qty[c], v.lot_scale[c], False)
+        # - a stop the quote has already reached is refused by Qubx's simulated exchange
+        reached = (q < 0 and ex.bid[c] <= stop) or (q > 0 and ex.ask[c] >= stop)
+        if q != 0.0 and not reached:
+            st.exit_id[c] = place(ex, v, c, OrderKind.STOP, q, stop, Tag.STOP.value, 0, True, t)
 
 
 @njit(cache=True)
@@ -224,6 +269,7 @@ def on_join(ex, v, st, r, c):
 
 @njit(cache=True)
 def on_leave(ex, v, st, r, c):
+    cancel_exit(ex, st, c)
     for x in range(2):
         o = st.order_id[c, x]
         if o >= 0 and is_live(ex, c, o):

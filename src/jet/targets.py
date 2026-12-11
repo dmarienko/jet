@@ -29,6 +29,7 @@ class FixedRisk:
     risk: float  # - share of equity lost if the stop is hit
     # - divide the size by the number of symbols in the universe at each decision (Qubx's divide_by_symbols)
     per_symbol: bool = False
+    max_leverage: float = 0.0  # - the position's value at most this many times the equity (0: no cap)
 
     def market_rules(self, sim: "Simulator", vols: set[Expr]) -> dict[str, Any]:
         """
@@ -40,7 +41,14 @@ class FixedRisk:
         if len(vols) > 1:
             raise NotImplementedError("FixedRisk sizes by the stop's distance: market reads stops and takes measured in one volatility expression")  # fmt: skip
         none = np.zeros((0, 0))
-        return dict(sizing=0, risk=self.risk, divide=self.per_symbol, volatility=none, price=none)
+        return dict(
+            sizing=0,
+            risk=self.risk,
+            divide=self.per_symbol,
+            volatility=none,
+            price=none,
+            max_leverage=self.max_leverage,
+        )
 
     def __rmul__(self, side: Any) -> "SizedTarget":
         return SizedTarget(Expr.wrap(side), self)
@@ -103,20 +111,42 @@ class FixedLeverage:
     """
     A size of `leverage` times the equity per unit of side, as Qubx's FixedLeverageSizer computes it.
 
-    Example: market(side * FixedLeverage(0.1)), 10 % of the equity per symbol
+    Example: market(side * FixedLeverage(0.1)), 10 % of the equity per symbol;
+    market(side * FixedLeverage(0.05, hold_qty=True)) holds each position's quantity to its exit
     """
 
     leverage: float  # - position value per unit of side, as a multiple of the equity
     # - divide the size by the number of symbols in the universe at each decision (Qubx's split_by_symbols)
     per_symbol: bool = False
+    # - hold a sized position to its exit: a signal on the side already held sets no new target, except at a decision
+    # - where an Exit holds (there the signal's target replaces the Exit)
+    hold_qty: bool = False
+    # - the price a size is computed at: "quote", the ask for a long and the bid for a short (Qubx's FixedLeverageSizer),
+    # - or "close", the bar's close as the decision reads it (the quote's mid)
+    price: str = "quote"
+    # - the equity a size is computed from: "after_exits", once the decision's closes are booked (Qubx's sizer), or
+    # - "before_exits", read before the decision's orders
+    capital: str = "after_exits"
+
+    PRICES = ("quote", "close")
+    CAPITALS = ("after_exits", "before_exits")
+
+    def __post_init__(self) -> None:
+        if self.price not in self.PRICES:
+            raise ValueError(f"FixedLeverage(price={self.price!r}): one of {', '.join(self.PRICES)}")
+        if self.capital not in self.CAPITALS:
+            raise ValueError(f"FixedLeverage(capital={self.capital!r}): one of {', '.join(self.CAPITALS)}")
 
     def market_rules(self, sim: "Simulator", vols: set[Expr]) -> dict[str, Any]:
         """
-        The sizing fields of Market's rules (jet.engine.market.MarketRules): sizing 2, the leverage, and whether to
-        divide.
+        The sizing fields of Market's rules (jet.engine.market.MarketRules): sizing 2, the leverage, whether to divide,
+        whether to hold, and the price and equity a size is computed at.
         """
         none = np.zeros((0, 0))
-        return dict(sizing=2, risk=self.leverage, divide=self.per_symbol, volatility=none, price=none)
+        return dict(
+            sizing=2, risk=self.leverage, divide=self.per_symbol, volatility=none, price=none, hold=self.hold_qty,
+            size_price=self.PRICES.index(self.price), size_capital=self.CAPITALS.index(self.capital),
+        )  # fmt: skip
 
     def __rmul__(self, side: Any) -> "SizedTarget":
         return SizedTarget(Expr.wrap(side), self)

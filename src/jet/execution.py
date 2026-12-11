@@ -22,7 +22,7 @@ from jet.expressions import Binary, Const, Expr, PositionValue
 from jet.risk import Exit, Stop, Take, TimeExit
 from jet.runvalues import TargetCode
 from jet.lengths import Length
-from jet.targets import FixedLeverage, FixedRisk, SizedTarget, Stagger
+from jet.targets import FixedLeverage, FixedRisk, InverseVolatility, SizedTarget, Stagger
 
 if TYPE_CHECKING:
     from jet.simulation import Simulator
@@ -39,10 +39,12 @@ class Tactic(ABC):
       4. `acts_on(rules)` gives the bars the tactic's decision can change something on (True: every bar).
       5. `module` is the tactic's numba module (jet.engine.ladder, ...) and `state(rules, n)` its empty state for n
          symbols.
+      6. `hedges`: whether the tactic trades a chain's hedge(...).
     """
 
     module: ModuleType  # - numba module with on_join, on_leave, on_fill, decide and the Tag of the tactic's orders
     called: ClassVar[str]
+    hedges: ClassVar[bool] = False
 
     @abstractmethod
     def expressions(self) -> list[Expr]: ...
@@ -235,14 +237,22 @@ class Market(Tactic):
 
       1. Per side, at most one Stop and one Take, written in BySide as position.open_price -+ a number times one
          volatility expression. FixedRisk needs the Stop.
-      2. TimeExit and Exit blocks, in BySide or outside it. Outside BySide, a block applies to both sides.
+      2. TimeExit and Exit blocks, in BySide or outside it. Outside BySide, a block applies to both sides. An Exit
+         may compare an expression with the open price: `when(close >= 1.3 * position.open_price)`.
       3. Every block closes the whole position.
+
+    With a chain's hedge(row, ratio), each leg's target holds -ratio times its dollars on the row, and the row is traded
+    to the sum over the legs held at each decision.
     """
 
     target: SizedTarget  # - side times its sizing, e.g. cross * FixedRisk(0.04, per_symbol=True)
+    # - no-trade band in average sizes, quantkit's BufferedPositionsTracker (0: none), e.g. band=1.0
+    band: float = 0.0
+    to_edge: bool = False  # - outside the band, trade only to its edge (else to the target)
 
     module = market
     called = "market"
+    hedges = True
 
     def __post_init__(self) -> None:
         match self.target:
@@ -250,6 +260,8 @@ class Market(Tactic):
                 PositionValue.refuse(side, "market(...)")
             case _:
                 raise TypeError(f"market reads a side times its sizing, e.g. market(side * FixedRisk(0.01)), not {type(self.target).__name__}")  # fmt: skip
+        if self.band < 0 or (self.to_edge and self.band == 0):
+            raise ValueError(f"market(band={self.band}, to_edge={self.to_edge}): a band of 0 or more, to_edge with a band")  # fmt: skip
 
     def expressions(self) -> list[Expr]:
         return [self.target.side]
@@ -290,14 +302,36 @@ class Market(Tactic):
             take_mult=mults["take"],
             stop_factor=factors["stop"],
             take_factor=factors["take"],
-            **sim.exit_arrays(strategy.risk.sides()),
+            **sim.exit_arrays(strategy.risk.sides(), positions=True),
+            **sim.position_exits(strategy.risk.sides()),
+            **self.hedge_rules(sim, strategy),
+            **self.band_rules(sim),
             universe=sim.universe_rows(strategy),
             bar_ns=data.bar_ns,
         )
 
+    def band_rules(self, sim: "Simulator") -> dict[str, Any]:
+        """
+        The band's fields of Market's rules: its width, whether to trade to its edge, and the annual volatility its
+        average size reads (quantkit's BufferedPositionsTracker: ATR(10, sma) in % of the daily bars, the bar before).
+        """
+        if self.band == 0:
+            return {}
+        if sim.data.bar_ns != Length.of("1d").ns:
+            raise NotImplementedError(f"market(band=...) reads a daily ATR, as quantkit's BufferedPositionsTracker: built on daily bars so far, not {sim.data.timeframe}")  # fmt: skip
+        vol = InverseVolatility(1.0, period=10, smoother="sma").volatility(sim.data.timeframe)
+        return dict(band=self.band, band_edge=int(self.to_edge), band_vol=np.ascontiguousarray(sim.full(vol, np.float64).T))  # fmt: skip
+
+    @staticmethod
+    def hedge_rules(sim: "Simulator", strategy: "Slots") -> dict[str, Any]:
+        # - the hedge's row and ratio (none: row -1)
+        if strategy.hedge is None:
+            return {}
+        return dict(hedge_row=sim.data.symbols.index(strategy.hedge.symbol()), hedge_ratio=strategy.hedge.ratio)
+
     def acts_on(self, rules: MarketRules) -> np.ndarray | bool:
         # - bars with a signal, or every bar when a TimeExit or an Exit can act
-        if len(rules.time_after) or rules.exit_when.shape[0]:
+        if len(rules.time_after) or rules.exit_when.shape[0] or rules.pos_x.shape[0]:
             return True
         # - a signal is any number, 0 included (it closes); NaN is none
         return (~np.isnan(rules.signal)).any(axis=1)
@@ -372,9 +406,11 @@ class Stops(Tactic):
       2. A stop fills at its level, as Qubx's accurate_stop_orders_execution; one the quote has reached when placed is
          not placed, as Qubx's simulated exchange refuses it.
       3. With `oco`, a fill cancels the other side's stop.
-      4. Sized by FixedLeverage at the level: leverage x equity / level.
+      4. Sized at the level by FixedLeverage (leverage x equity / level), or by FixedRisk from the distance to the exit
+         stop (Qubx's FixedRiskSizer; `max_leverage` caps it).
 
-    Exits: `after` and `when`, closing the whole position at the market.
+    Exits: `stop(level)` (or by side), a stop order placed at the entry's fill at the level taken at its decision;
+    `after` and `when`, closing the whole position at the market.
     """
 
     long: Any = None  # - level of the buy stop (None: no long side)
@@ -383,7 +419,7 @@ class Stops(Tactic):
     per_side: int | None = None  # - fills of one side per period (None: no limit)
     per: Any = None  # - the period the fills are counted in, e.g. "1d" (None: the whole run)
     oco: bool = False  # - True: a fill cancels the other side's stop
-    sizing: Any = None  # - FixedLeverage(...), given with `*`
+    sizing: Any = None  # - FixedLeverage(...) or FixedRisk(...), given with `*`
 
     module = stops
     called = "stops"
@@ -399,8 +435,8 @@ class Stops(Tactic):
     def __mul__(self, sizing: Any) -> "Stops":
         import dataclasses
 
-        if not isinstance(sizing, FixedLeverage):
-            raise NotImplementedError(f"stops(...) * {type(sizing).__name__}: FixedLeverage is built so far")
+        if not isinstance(sizing, (FixedLeverage, FixedRisk)):
+            raise NotImplementedError(f"stops(...) * {type(sizing).__name__}: FixedLeverage and FixedRisk are built so far")  # fmt: skip
         return dataclasses.replace(self, sizing=sizing)
 
     def expressions(self) -> list[Expr]:
@@ -414,15 +450,32 @@ class Stops(Tactic):
             raise NotImplementedError("entry_by(stops(...), rank_by=...) is not built yet")
         if strategy.max_entries is not None and strategy.per is None:
             raise NotImplementedError("entry_by(stops(...), max_entries=n) counts entries per period: give per=, e.g. per='1d'")  # fmt: skip
-        for block, _ in strategy.risk.sides():
-            if not isinstance(block, (TimeExit, Exit)) or block.part != 1.0:
-                raise NotImplementedError(f"stops(...) reads after and when closing the whole position so far, not {block.label()}")  # fmt: skip
         none = np.full((data.bars, data.n_symbols), np.nan)
+        stop_levels = np.stack([none, none])
+        for block, sides in strategy.risk.sides():
+            match block:
+                case Stop(price=price, part=1.0) if not any(isinstance(n, PositionValue) for n in price.nodes()):
+                    level = sim.full(price, np.float64).T
+                    for x in (0, 1):
+                        if sides[x]:
+                            stop_levels[x] = level
+                case TimeExit(part=1.0) | Exit(part=1.0):
+                    pass
+                case _:
+                    raise NotImplementedError(f"stops(...) reads stop(level), after and when closing the whole position so far, not {block.label()}")  # fmt: skip
+        match self.sizing:
+            case FixedRisk(risk=risk, max_leverage=cap):
+                if np.isnan(stop_levels).all():
+                    raise ValueError("stops(...) * FixedRisk sizes by the distance to the exit stop: give exit_by(stop(level))")  # fmt: skip
+                sizing, leverage = 1, 0.0
+            case FixedLeverage(leverage=leverage):
+                sizing, risk, cap = 0, 0.0, 0.0
         levels = np.stack([none if x is None else sim.full(x, np.float64).T for x in (self.long, self.short)])
         active = sim.full(self.active, np.bool_).T.astype(np.int8)
         return StopsRules(
             levels=np.ascontiguousarray(levels), active=np.ascontiguousarray(active),
-            leverage=float(self.sizing.leverage), divide=int(self.sizing.per_symbol),
+            sizing=sizing, leverage=leverage, risk=risk, max_leverage=cap,
+            stop_levels=np.ascontiguousarray(stop_levels), divide=int(self.sizing.per_symbol),
             per_side=-1 if self.per_side is None else int(self.per_side),
             period=-1 if self.per is None else self.per.ns, oco=int(self.oco),
             max_entries=-1 if strategy.max_entries is None else int(strategy.max_entries),

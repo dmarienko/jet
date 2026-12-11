@@ -112,7 +112,12 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
   Results, on one simulator: a dict read by name or by position (`runs["name"]`, `runs[0]`), with Qubx's reports over
   all the runs (`tearsheet()`, `monthly_returns_table()`, `pnl_by_symbols()`, `to_qubx()`, `summary()`). A Result has
   the same reports for its run, and shows its period, Qubx's figures of the run (return, CAGR, Sharpe, max drawdown,
-  as tearsheet() has them), fills, fees and funding in colour (as text, and as a table in notebooks).
+  as tearsheet() has them), fills, fees and funding in colour (as text, and as a table in notebooks). Positions are
+  valued at each of the four prices Qubx makes per bar, at Qubx's times (on daily bars 00:05:00.1, 11:00, 13:00,
+  23:54:59.9).
+- An expression on loaded data, as a run reads it: `expr(data)`, a table of the data's bars by symbol, e.g.
+  `ta.ema(portfolio.close, 13)(data)` or `portfolio.ohlc(timeframe="1d").close(data)` (each day's close from the
+  decision after the day's bar closes). The last bar has no decision, so values read at decisions are NaN there.
 - Data: `load(universe=<set, true / false value over sets, top(...)> or a chain with one, or symbols=..., timeframe=..., volumes=..., funding=..., series=[Bars(...)], storage=...,
   aux=..., start=..., stop=..., folder=...)` (`jet.loading.Loader`): the symbols on any of a top's lists over
   the period (each list from what was known before its day), or every instrument the universe's sets may hold in the

@@ -24,6 +24,12 @@ class Field:
     units: str  # - units of the values
     doc: str  # - what the field measures
     read: bool = True  # - False: in the catalog, not read by jet yet (reading it raises an error)
+    column: str | None = None  # - the table's column, when it is not named as the field
+
+
+# - the store's tables of 1-minute features, read at the data's timeframe as the store aggregates them, e.g.
+# - "liquidation(1d)": a field from one of them is read with load(..., fields=(...))
+TABLES = ("liquidation", "open_interest", "l1_liquidity", "trade_flow", "funding", "l2_imbalance_bps")
 
 
 class Catalog:
@@ -83,7 +89,17 @@ catalog = Catalog(
             "fraction",
             "rate of each payment on its bar, NaN between",
         ),
-        Field("open_interest", "open_interest", "instrument", "base units", "open contracts", read=False),
+        Field("open_interest", "open_interest", "instrument", "base units", "open contracts at the bar's end"),
+        Field("liquidation_buy_volume", "liquidation", "instrument", "base units", "volume of liquidations that bought, over the bar"),  # fmt: skip
+        Field("liquidation_sell_volume", "liquidation", "instrument", "base units", "volume of liquidations that sold, over the bar"),  # fmt: skip
+        Field("taker_buy_volume", "trade_flow", "instrument", "base units", "volume bought by takers, over the bar"),
+        Field("taker_sell_volume", "trade_flow", "instrument", "base units", "volume sold by takers, over the bar"),
+        Field("flow_toxicity_score", "trade_flow", "instrument", "score", "the trade flow's toxicity score of the bar"),
+        Field("total_depth_avg", "l1_liquidity", "instrument", "base units", "bid and ask sizes at the top of the book, averaged over the bar"),  # fmt: skip
+        Field("total_dollar_depth_avg", "l1_liquidity", "instrument", "quote currency", "bid and ask value at the top of the book, averaged over the bar"),  # fmt: skip
+        Field("next_funding_rate", "funding", "instrument", "fraction", "funding rate the exchange shows for its next payment, at the bar's end", column="funding_rate"),  # fmt: skip
+        Field("imbalance_bps_200_avg", "l2_imbalance_bps", "instrument", "base units", "bid size less ask size (or the reverse) within 200 bps of the mid, averaged over the bar"),  # fmt: skip
+        Field("imbalance_ratio_bps_200_avg", "l2_imbalance_bps", "instrument", "fraction", "that difference over the sum of the two sizes, averaged over the bar"),  # fmt: skip
         Field(
             "capitalization", "fundamental", "asset", "USD", "market cap of the base, the last record before the day"
         ),

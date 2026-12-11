@@ -10,7 +10,7 @@ Jet: strategies written as chains of steps over expressions of (time, symbol), s
 Market data is read off a set: universe.close, U["BTCUSDT"].ohlc("1d").close (jet.marketdata.catalog).
 """
 
-from jet.chain import Chain, after, at, by_side, costs, entry_by, exit_by, funding, ladder, limit, market, stops
+from jet.chain import Chain, after, at, by_side, costs, entry_by, exit_by, funding, hedge, ladder, limit, market, stops
 from jet.chain import perps, stop, take, top, when
 from jet.data import MarketData
 from jet.expressions import Array, Bars, Buckets, InUniverse, iff
@@ -40,6 +40,7 @@ __all__ = [
     "top",
     "at",
     "entry_by",
+    "hedge",
     "exit_by",
     "costs",
     # - inside them: the tactics, the exits, the costs

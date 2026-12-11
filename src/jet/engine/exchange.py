@@ -95,8 +95,15 @@ class Bars(structref.StructRefProxy):
 
         `indent_secs` is the time from the bar's open to its first update and from its last update to its end (5 on
         1m bars). It is shortened when the bar is too short for it.
+
+        Bars of a day or longer: the first and last updates are the day's session (00:00:00.100 to 23:59:59.900,
+        qubx.backtester.utils DEFAULT_DAILY_SESSION) moved in by the indent, at least 5 minutes there
+        (_adjust_open_close_time_indent_secs); the middle two an hour either side of the bar's middle.
         """
         second = 1_000_000_000
+        if bar_ns >= 86_400 * second:
+            indent = max(indent_secs, 300) * second
+            return 100_000_000 + indent, bar_ns // 2 - 3600 * second, bar_ns // 2 + 3600 * second, 86_399_900_000_000 - indent  # fmt: skip
         dt10 = bar_ns // 10
         indent = indent_secs
         if indent * second >= bar_ns // 2 - dt10:

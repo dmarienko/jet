@@ -14,7 +14,7 @@ from panel import Panel
 from qubx.core.basics import DataType, Deal, Instrument
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
-from jet import Array, Chain, FixedLeverage, after, costs, entry_by, exchanges, exit_by, stops
+from jet import Array, Chain, FixedLeverage, FixedRisk, after, costs, entry_by, exchanges, exit_by, stop, stops
 
 U = exchanges.perps("BINANCE.UM")
 DAY = 86_400_000_000_000
@@ -146,4 +146,87 @@ class TestOneEntryADay:
         qubx = self.panel.qubx(OneEntryADay(), accurate_stop_orders_execution=True)
         jet = self.panel.jet(chain)
         assert len(qubx) >= 4
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+
+class RiskStops(StopBreakouts):
+    """
+    StopBreakouts sized by risk: each entry stop loses `risk` of the equity at a stop closing the position in the middle
+    of the decision's bar, as Qubx's FixedRiskSizer computes it, at most `cap` times the equity. The closing stop is
+    placed at the entry's fill, at the middle taken at the entry's decision; a time exit cancels it.
+    """
+
+    risk: float = 0.001
+    cap: float = 2.5
+
+    def on_start(self, ctx: IStrategyContext) -> None:
+        super().on_start(ctx)
+        self._levels: dict = {}  # - (instrument, side) -> the closing stop's level taken at the entry's decision
+        self._exits: dict = {}  # - instrument -> resting closing stop
+
+    def on_event(self, ctx: IStrategyContext, event) -> None:
+        now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
+        for i in ctx.instruments:
+            t = self._opened.get(i)
+            if t is not None and now - t >= pd.Timedelta(self.hold).value:
+                o = self._exits.pop(i, None)
+                if o is not None:
+                    ctx.cancel_order(client_order_id=o.client_order_id)
+                ctx.trade(i, -ctx.get_position(i).quantity)
+        equity = ctx.get_total_capital()
+        for i in ctx.instruments:
+            bar = ctx.ohlc(i, "1Min")[0]
+            q = ctx.quote(i)
+            flat = abs(ctx.get_position(i).quantity) < i.min_size
+            middle = (bar.high + bar.low) / 2
+            for side in (0, 1):
+                o = self._orders.pop((i, side), None)
+                if o is not None:
+                    ctx.cancel_order(client_order_id=o.client_order_id)
+                if not flat or not active_minute(pd.Timestamp(now)) or self._fills.get((i, side, now // DAY), 0) >= 3:
+                    continue
+                level = bar.high + 3 * i.tick_size if side == 0 else bar.low - 3 * i.tick_size
+                if (side == 0 and q.ask >= level) or (side == 1 and q.bid <= level):
+                    continue
+                dist = abs(middle / level - 1)
+                size = i.round_size_down(min((max(equity, 0.0) * self.risk) / dist / level, self.cap * equity / level))
+                if size < i.min_size:
+                    continue
+                self._levels[(i, side)] = middle
+                self._orders[(i, side)] = ctx.trade(i, size if side == 0 else -size, level, stop_type="market")
+
+    def on_execution(self, ctx: IStrategyContext, instrument: Instrument, deal: Deal) -> None:
+        q = ctx.get_position(instrument).quantity
+        opened = abs(q - deal.amount) < instrument.min_size and abs(q) >= instrument.min_size
+        super().on_execution(ctx, instrument, deal)
+        if opened:
+            level = self._levels[(instrument, 0 if q > 0 else 1)]
+            quote = ctx.quote(instrument)
+            if not ((q > 0 and quote.bid <= level) or (q < 0 and quote.ask >= level)):
+                self._exits[instrument] = ctx.trade(instrument, -q, level, stop_type="market")
+        elif abs(q) < instrument.min_size:
+            self._exits.pop(instrument, None)
+
+
+class TestRiskStops:
+    panel = TestStops.panel
+
+    def jet_strategy(self) -> Chain:
+        p = self.panel
+        data = p.market_data()
+        tick = np.array([i.tick_size for i in p.instruments])[:, None]
+        active = Array(np.array([active_minute(t) for t in p.grid]), "active minutes")
+        buy = stops(long=Array(data.high + 3 * tick, "high + 3 ticks"), short=Array(data.low - 3 * tick, "low - 3 ticks"), active=active, per_side=3, per="1d", oco=True)  # fmt: skip
+        middle = Array((data.high + data.low) / 2, "the bar's middle")
+        return (
+            U[list(p.symbols)]
+            >> entry_by(buy * FixedRisk(0.001, max_leverage=2.5))
+            >> exit_by(stop(middle) | after("20min"))
+            >> costs(U.fees(maker=p.maker, taker=p.taker))
+        )
+
+    def test_fills_equal_to_qubx(self) -> None:
+        qubx = self.panel.qubx(RiskStops(), accurate_stop_orders_execution=True)
+        jet = self.panel.jet(self.jet_strategy())
+        assert len(qubx) > 20
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)

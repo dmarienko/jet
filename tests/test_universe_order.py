@@ -2,9 +2,10 @@
 A universe change just before an open decision, and a symbol leaving with a position, against Qubx.
 
   1. TestUniverseOrder: the universe changes on the hour (a dated list): ETHUSDT leaves at 03:00 and is back at 05:00.
-     A leaving symbol with a position stays until it is flat (Qubx's "wait_for_change"). At 1 second after each hour
-     and half hour, every symbol of the universe gets a target of 0.3 times the equity (Qubx's FixedLeverageSizer) at
-     the entry minute, and 0 at the other, traded at the market.
+     A leaving symbol with a position stays until it is flat, or until it is sent a signal, which closes it (Qubx's
+     "wait_for_change"). At 1 second after each hour and half hour, every symbol of the universe gets a target of 0.3
+     times the equity (Qubx's FixedLeverageSizer) at the entry minute, and `other` (0, or 0.3 to stay held) at the
+     other, traded at the market.
   2. TestAcrossTheNewUniverse: on the hour the universe becomes the symbols whose last close is above the close an
      hour before. 1 second later, each symbol of that universe whose last minute rose gets 0.3 / (the number of them)
      times the equity, and at half past every position is closed.
@@ -35,6 +36,7 @@ class HalfHours(IStrategy):
     """
 
     enter_at: int = 0  # - minute of the entries: 0 or 30
+    other: float = 0.0  # - the target at the other half hour
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         initializer.set_base_subscription(DataType.OHLC["1Min"])
@@ -42,7 +44,7 @@ class HalfHours(IStrategy):
         initializer.schedule("0 * * * *", self._universe)
 
     def on_event(self, ctx: IStrategyContext, event) -> list:
-        target = 0.3 if pd.Timestamp(ctx.time()).minute == self.enter_at else 0.0
+        target = 0.3 if pd.Timestamp(ctx.time()).minute == self.enter_at else self.other
         return [i.signal(ctx, target) for i in ctx.instruments]
 
     def tracker(self, ctx: IStrategyContext) -> PositionsTracker:
@@ -60,13 +62,13 @@ class HalfHours(IStrategy):
 class TestUniverseOrder:
     panel = Panel(symbols=SYMBOLS, prices=(30_000.0, 2_000.0, 100.0), hours=7, seed=37, run_from="2024-03-01 01:00")
 
-    def jet_strategy(self, enter_at: int) -> Chain:
+    def jet_strategy(self, enter_at: int, other: float) -> Chain:
         p = self.panel
         lists = pd.Series(list(LISTS.values()), index=pd.to_datetime(list(LISTS)))
         # - an open decision reads the bar before it: minute 59 for the hour's decision, 29 for the half hour's
         minute = np.array([t.minute for t in p.grid])
         enter = (minute + 1) % 60 == enter_at
-        side = np.where(enter, 0.3, np.where(minute % 30 == 29, 0.0, np.nan))
+        side = np.where(enter, 0.3, np.where(minute % 30 == 29, other, np.nan))
         return (
             U[lists]
             >> at("0,30 * * * * 1")
@@ -74,10 +76,10 @@ class TestUniverseOrder:
             >> costs(U.fees(maker=p.maker, taker=p.taker))
         )
 
-    @pytest.mark.parametrize("enter_at", [0, 30])
-    def test_fills_equal_to_qubx(self, enter_at: int) -> None:
-        qubx = self.panel.qubx(HalfHours(enter_at=enter_at))
-        jet = self.panel.jet(self.jet_strategy(enter_at))
+    @pytest.mark.parametrize("enter_at, other", [(0, 0.0), (30, 0.0), (30, 0.3)])
+    def test_fills_equal_to_qubx(self, enter_at: int, other: float) -> None:
+        qubx = self.panel.qubx(HalfHours(enter_at=enter_at, other=other))
+        jet = self.panel.jet(self.jet_strategy(enter_at, other))
         assert len(qubx) > 20
         eth = qubx[qubx["symbol"] == "ETHUSDT"]["time"]
         # - the run reaches the cases: no ETHUSDT fill between its leaving and its return but the close

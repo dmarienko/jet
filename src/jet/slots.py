@@ -32,6 +32,7 @@ class Slots:
     max_entries: int | None = None  # - most symbols held at once (None for no limit)
     rank_by: Any = None  # - order in which symbols take the free places, highest first (None: the symbols' order)
     costs: Any = None  # - fees and funding: Fees, Funding or both added
+    hedge: Any = None  # - the chain's hedge(...) step (None: no hedge)
 
     def __post_init__(self) -> None:
         self.schedule = Length.of(self.schedule)

@@ -115,6 +115,10 @@ class Evaluation:
         return self.data.instruments()
 
     def column(self, name: str) -> np.ndarray:
+        # - a row of the store's feature tables covers its whole bar and is known at the bar's close: a decision in the
+        # - bar's last second reads the bar before
+        if name in self.data.tables:
+            return self.data.closed_column(name)
         return self.data.column(name)
 
     def series_frame(self, bars) -> pd.DataFrame:
@@ -138,6 +142,14 @@ class Evaluation:
 
     # - expressions whose values are kept for the evaluation's life: costly ones a strategy and its variants share
     KEPT = (Lag, AcrossMedian, TrueWithin, Buckets)
+
+    def hold(self, expr: Expr, value: Any) -> None:
+        """
+        Keeps `value` as the expression's value: the strategy's universe as the run applies it (rows delisted within a
+        day of a change left out), so that methods across its rows work over the rows the run trades, as a Qubx
+        strategy's ctx.instruments.
+        """
+        self._kept[id(expr)] = (expr, value)
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
         """
@@ -421,7 +433,7 @@ class BeforeOpenView:
     bar before's values, except what changes at its own times, read as of the decision's time, `at` into the bar:
 
       1. Fields from records (funding, market caps). A funding payment at 00:00:00.05 is seen by a decision at
-         00:00:01, as in Qubx.
+         00:00:01, as in Qubx. Fields of the store's feature tables: the bar before's row, known at its close.
       2. Values held from a schedule's times (x.at(...)), dated sets and a top's rows, when they change at or before
          the decision's time into the bar. A universe set at 06:00:00 is the one a decision at 06:00:01 sums across,
          as the engine applies it first (Qubx runs both in time order).
@@ -441,6 +453,9 @@ class BeforeOpenView:
         return getattr(self.ev, name)
 
     def column(self, name: str) -> np.ndarray:
+        if name in self.ev.data.tables:
+            # - the decision reads the bar before, whose row is known at its close
+            return self.ev.data.column(name)
         if name not in self.RECORDS:
             return self.ev.column(name)
         if name not in self._columns:
@@ -473,8 +488,10 @@ class BeforeOpenView:
         """
         from jet.expressions import Column
 
+        tables = self.ev.data.tables
         return any(
-            (isinstance(n, Column) and n.name in self.RECORDS) or self.changes_seen(n) is not None for n in expr.nodes()
+            (isinstance(n, Column) and (n.name in self.RECORDS or n.name in tables)) or self.changes_seen(n) is not None
+            for n in expr.nodes()
         )
 
     def changes_seen(self, node: Expr) -> np.ndarray | None:
@@ -491,7 +508,8 @@ class BeforeOpenView:
         data = self.ev.data
         out = None
         match node:
-            case Held():
+            # - one taken after its bar's first update is not known to a decision before that update
+            case Held() if node.after != "open":
                 since = node.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1) - data.grid[0]
                 k = since[since % data.bar_ns <= self.at] // data.bar_ns
                 out = np.zeros(data.bars, dtype=np.bool_)
@@ -547,9 +565,14 @@ class OpenView:
         from jet.schedules import Schedule
         from jet.sets import Instruments
 
+        from jet.runvalues import Held
+
         match expr:
             case Lag():
                 return Lag(expr.x, expr.length).evaluate(self.ev)
+            case Held(after="open"):
+                # - taken after its bar's first update: the whole-bar values are already the ones known then
+                return self.ev.value(expr)
             case Column() | Binary() | Unary() | Iff() | Const() | Array() | IsIn() | InstrumentField() | InUniverse() | Instruments() | Schedule() | IfHasPosition() | Time():  # fmt: skip
                 return expr.evaluate(self)
         raise NotImplementedError(f"{expr!r} in a decision at after='open' is not built yet: prices, lag, arithmetic, comparisons and iff are")  # fmt: skip

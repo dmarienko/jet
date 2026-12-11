@@ -7,11 +7,14 @@ them, and where they fall on a run's bars.
     at("8h +1s", after=None)  # - the times of the entry decisions (jet.chain.At)
 """
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
+import pandas as pd
 from croniter import croniter
 
 from jet.expressions import Expr
@@ -40,17 +43,47 @@ class Times:
         return cron
 
     @staticmethod
-    def between(spec: str, first: int, last: int) -> np.ndarray:
+    def zone(tz: str) -> tuple[str, int]:
         """
-        Times of `spec` from `first` to `last` (ns, both included), in ns.
+        A clock as `tz=` reads it: a time zone name ("America/New_York"), with an optional shift in whole hours
+        ("America/New_York+7h": New York's time plus 7 hours, a strategy's own clock). Returns the zone and the shift.
+        """
+        name, shift = tz, 0
+        if (m := re.fullmatch(r"(.+?)([+-]\d+)h", tz)) is not None:
+            name, shift = m.group(1), int(m.group(2))
+        try:
+            ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError) as e:
+            raise ValueError(f"tz={tz!r}: a time zone name, e.g. 'America/New_York', with an optional shift, e.g. '+7h'") from e  # fmt: skip
+        return name, shift
+
+    @staticmethod
+    def between(spec: str, first: int, last: int, tz: str | None = None) -> np.ndarray:
+        """
+        Times of `spec` from `first` to `last` (ns, both included), in ns. With `tz`, the spec's times are read on that
+        clock (Times.zone); a time the clock skips (a daylight-saving jump) moves to the first time after it, and a time
+        it passes twice is taken the first time.
         """
         cron = Times.cron(spec)
         # - whole seconds inside [first, last]: first rounded up, last down
         a, b = (datetime.fromtimestamp(s, tz=timezone.utc) for s in (-(-int(first) // SECOND), int(last) // SECOND))
-        out, it = [], croniter(cron, a - timedelta(seconds=1))
-        while (at := it.get_next(datetime)) <= b:
-            out.append(int(at.timestamp()) * SECOND)
-        return np.array(out, dtype=np.int64)
+        if tz is None:
+            out, it = [], croniter(cron, a - timedelta(seconds=1))
+            while (at := it.get_next(datetime)) <= b:
+                out.append(int(at.timestamp()) * SECOND)
+            return np.array(out, dtype=np.int64)
+        name, shift = Times.zone(tz)
+        zone, step = ZoneInfo(name), timedelta(hours=shift)
+        # - the clock's own times, without a zone; one day either side covers a daylight-saving jump
+        a_local, b_local = ((x.astimezone(zone) + step).replace(tzinfo=None) for x in (a, b))
+        local, it = [], croniter(cron, a_local - timedelta(days=1))
+        while (at := it.get_next(datetime)) <= b_local + timedelta(days=1):
+            local.append(at - step)
+        if not local:
+            return np.zeros(0, dtype=np.int64)
+        utc = pd.DatetimeIndex(local).tz_localize(name, ambiguous=np.ones(len(local), dtype=bool), nonexistent="shift_forward")  # fmt: skip
+        out = np.unique(utc.tz_convert("UTC").tz_localize(None).asi8)
+        return out[(out >= -(-int(first) // SECOND) * SECOND) & (out <= int(last) // SECOND * SECOND)]
 
 
 @dataclass(eq=False)

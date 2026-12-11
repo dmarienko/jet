@@ -21,6 +21,7 @@ from jet.execution import Ladder, Limit, Market, Stops, Tactic
 from jet.expressions import Expr, PositionValue
 from jet.portfolio import Costs, Funding
 from jet.risk import BySide, Exit, Risk, Stop, Take, TimeExit
+from jet.sets import Instruments
 from jet.slots import Slots
 from jet.steps import Step
 from jet.universe import Top
@@ -69,10 +70,14 @@ class At(Step):
       3. "close": at the bar's last second, reading the whole bar.
 
     Without `at`, entries act at every bar's decision. The exits keep deciding at every bar's last second.
+
+    With `tz`, the times are read on that clock: `at("@07:00:00", tz="America/New_York")`, or a zone shifted by whole
+    hours, `tz="America/New_York+7h"` (jet.schedules.Times.zone).
     """
 
-    times: tuple[str, ...]  # - schedule specs, e.g. "8h +1s", "@09:30", "00:00:01" (UTC)
+    times: tuple[str, ...]  # - schedule specs, e.g. "8h +1s", "@09:30", "00:00:01" (UTC unless tz is given)
     after: str | None = None  # - None, "open" or "close": where in its bar a time is decided
+    tz: str | None = None  # - the clock the times are read on, e.g. "America/New_York" (None: UTC)
 
     called = "at"
     stage = Step.AT
@@ -87,10 +92,12 @@ class At(Step):
             Times.cron(t)
         if self.after not in self.AFTER:
             raise ValueError(f"at(..., after={self.after!r}): None, 'open' or 'close'")
+        if self.tz is not None:
+            Times.zone(self.tz)
 
     @classmethod
-    def of(cls, *times: str, after: str | None = None) -> "At":
-        return cls(times, after)
+    def of(cls, *times: str, after: str | None = None, tz: str | None = None) -> "At":
+        return cls(times, after, tz)
 
 
 @dataclass(eq=False)
@@ -120,6 +127,34 @@ class EntryBy(Step):
         if self.rank_by is not None:
             self.rank_by = Expr.wrap(self.rank_by)
             PositionValue.refuse(self.rank_by, "entry_by(rank_by=...)")
+
+
+@dataclass(eq=False)
+class Hedge(Step):
+    """
+    A hedge of every leg the entries open: the same dollars times `ratio` the other way on one row, opened with the leg
+    and closed with it. Written `hedge(U["BTCUSDT"], ratio=1.0)` after entry_by.
+
+      1. When an entry sets a leg's target, the leg's hedge is -ratio x the target's dollars at the entry's quote / the
+         row's quote mid, kept until the leg closes or gets a new target.
+      2. At each decision the row is traded to the sum of the legs' hedges, in one market order after the legs', as
+         Qubx's set_target_position sends it.
+      3. The row itself is left out of the entries and the exits.
+
+    Built with market(...).
+    """
+
+    rows: Any  # - the row hedging the legs, a set of one symbol, e.g. U["BTCUSDT"]
+    ratio: float = 1.0  # - the hedge's dollars per dollar of a leg
+
+    called = "hedge"
+    stage = Step.HEDGE
+
+    def symbol(self) -> str:
+        names = self.rows.known() if isinstance(self.rows, Instruments) else None
+        if not names or len(names) != 1:
+            raise ValueError(f"hedge({self.rows!r}): one row, e.g. U[\"BTCUSDT\"]")
+        return next(iter(names))
 
 
 @dataclass(eq=False)
@@ -255,6 +290,7 @@ class Chain:
             rank_by=steps["entry_by"].rank_by,
             per=steps["entry_by"].per,
             costs=steps["costs"].costs if "costs" in steps else None,
+            hedge=steps.get("hedge"),
         )
 
     def _part(self, name: str) -> Step | Tactic:
@@ -278,7 +314,7 @@ class Chain:
 
 
 # - the names a chain is written with
-perps, top, at, entry_by, exit_by, costs = Perps, Top, At.of, EntryBy, ExitBy, CostsStep
+perps, top, at, entry_by, hedge, exit_by, costs = Perps, Top, At.of, EntryBy, Hedge, ExitBy, CostsStep
 ladder, market, limit, stops = Ladder, Market, Limit, Stops
 take, stop, after, when, by_side = Take, Stop, TimeExit, Exit, BySide
 funding = Funding

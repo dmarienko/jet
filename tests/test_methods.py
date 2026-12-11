@@ -174,3 +174,91 @@ class TestLongerBars:
         ev = evaluated(x)
         want = pd.DataFrame(x.T).ewm(span=10, adjust=False).mean().to_numpy().T
         np.testing.assert_allclose(ev.value(Array(x, "x").ewm(span=10)), want, rtol=1e-12)
+
+    def test_corr_along_time_as_pandas_rolling(self):
+        # - "10h" on 1h bars is 10 bars; a NaN leaves a window short of min_count
+        x, y = walk(4, 60, seed=5), walk(4, 60, seed=6)
+        x[2, 30] = np.nan
+        ev = evaluated(x)
+        got = ev.value(Array(x, "x").corr(Array(y, "y"), over="10h", min_count=8))
+        want = pd.DataFrame(x.T).rolling(10, min_periods=8).corr(pd.DataFrame(y.T)).to_numpy().T
+        np.testing.assert_allclose(got, want, rtol=1e-12)
+        assert np.isnan(got[0, :7]).all() and not np.isnan(got[2, 39])
+
+    def test_ewm_halflife_as_pandas_in_bars(self):
+        # - "10h" on 1h bars is pandas' halflife=10; a NaN still ages the weights (pandas' ignore_na=False)
+        x = walk(4, 60)
+        x[1, 20:25] = np.nan
+        ev = evaluated(x)
+        a = Array(x, "x")
+        rolled = pd.DataFrame(x.T).ewm(halflife=10)
+        np.testing.assert_allclose(ev.value(a.ewm(halflife="10h")), rolled.mean().to_numpy().T, rtol=1e-12)
+        np.testing.assert_allclose(ev.value(a.ewm(halflife="10h").std()), rolled.std().to_numpy().T, rtol=1e-12)
+        # - std over a window is the rolling std of the smoothed value, not the weighted one
+        smooth = rolled.mean()
+        np.testing.assert_allclose(ev.value(a.ewm(halflife="10h").std(over="5h")), smooth.rolling(5, min_periods=1).std().to_numpy().T, rtol=1e-9)  # fmt: skip
+
+
+class TestWindowsWithLeastValues:
+    def test_min_count_and_median_along_time_as_pandas_min_periods(self):
+        x = walk(4, 60)
+        x[1, 10:30] = np.nan                          # - a gap: windows inside it have too few values
+        ev = evaluated(x)
+        a = Array(x, "x")
+        frame = pd.DataFrame(x.T)
+        for how in ("mean", "std", "sum", "median"):
+            got = ev.value(getattr(a, how)("10h", min_count=5))
+            want = getattr(frame.rolling(10, min_periods=5), how)().to_numpy().T
+            np.testing.assert_allclose(got, want, rtol=1e-12, err_msg=how)
+        assert np.isnan(ev.value(a.mean("10h", min_count=5))[1, 30:34]).all()
+        with pytest.raises(ValueError, match="along time"):
+            a.mean(across="symbols", min_count=3)
+
+    def test_ewm_halflife_with_min_count_as_pandas_min_periods(self):
+        x = walk(3, 80)
+        ev = evaluated(x[:3], SYMBOLS[:3])
+        a = Array(x, "x")
+        rolled = pd.DataFrame(x.T).ewm(halflife=20, min_periods=22)
+        np.testing.assert_allclose(ev.value(a.ewm(halflife="20h", min_count=22)), rolled.mean().to_numpy().T, rtol=1e-12)  # fmt: skip
+        np.testing.assert_allclose(ev.value(a.ewm(halflife="20h", min_count=22).std()), rolled.std().to_numpy().T, rtol=1e-12)  # fmt: skip
+        assert np.isnan(ev.value(a.ewm(halflife="20h", min_count=22))[:, :21]).all()
+
+
+class TestQCut:
+    def test_bins_as_pandas_qcut_per_bar_with_repeated_edges_dropped(self):
+        rng = np.random.default_rng(5)
+        symbols = [f"S{i}USDT" for i in range(30)]
+        x = rng.normal(size=(30, 6))
+        x[:12, 1] = 0.0                               # - bar 1: edges repeat, fewer bins
+        x[:, 2] = 1.0                                 # - bar 2: all equal, no bin
+        x[3:9, 3] = np.nan                            # - bar 3: rows with no value keep none
+        ev = evaluated(x, symbols)
+        got = ev.value(Array(x, "x").qcut(20, across="symbols"))
+        for k in (0, 1, 3, 4, 5):
+            row = pd.Series(x[:, k])
+            np.testing.assert_array_equal(got[:, k], pd.qcut(row, 20, labels=False, duplicates="drop").to_numpy(float))
+        assert np.nanmax(got[:, 1]) < 19 and np.isnan(got[:, 2]).all()
+
+
+class TestFillNa:
+    def test_fillna_with_a_number_or_an_expression_as_pandas(self):
+        x = walk(4, 30)
+        x[1, 5:9] = np.nan
+        x[3, :4] = np.nan
+        ev = evaluated(x)
+        a, other = Array(x, "x"), Array(x * 2 + 1, "other")
+        np.testing.assert_array_equal(ev.value(a.fillna(0.0)), pd.DataFrame(x).fillna(0.0).to_numpy())
+        want = np.where(np.isnan(x), np.nan_to_num(x * 2 + 1, nan=-1.0), x)
+        got = ev.value(a.fillna(other.fillna(-1.0)))
+        np.testing.assert_array_equal(got, want)
+
+
+class TestNodes:
+    def test_a_value_used_in_many_places_is_walked_once(self):
+        # - 40 doublings: 2**40 paths through the expression, 41 distinct values
+        a = Array(np.ones(3), "a")
+        x = a
+        for _ in range(40):
+            x = x + x
+        nodes = list(x.nodes())
+        assert len(nodes) == 41 and len({id(n) for n in nodes}) == 41 and nodes[0] is x

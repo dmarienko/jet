@@ -66,6 +66,7 @@ class PlannedSignals(IStrategy):
     risk_pct: float = 4.0  # - percent of equity risked at the stop
     stops: tuple = (3.0, 2.0)  # - stop distance in volatilities, for longs and shorts
     takes: tuple = (5.0, 4.0)  # - take distance in volatilities, for longs and shorts
+    cap: float = 0.0  # - the position's value at most this times the equity (0: no cap)
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         initializer.set_base_subscription(DataType.OHLC["1Min"])
@@ -78,11 +79,25 @@ class PlannedSignals(IStrategy):
         ]
 
     def tracker(self, ctx: IStrategyContext):
-        sizer = FixedRiskSizer(self.risk_pct, divide_by_symbols=True)
+        sizer = FixedRiskSizer(self.risk_pct, divide_by_symbols=True) if self.cap <= 0 else LeverageCappedRisk(self.cap, self.risk_pct, divide_by_symbols=True)  # fmt: skip
         side = lambda x, purpose: FixedVolatility(  # noqa: E731
             self.volatility, take_target=self.takes[x], stop_risk=self.stops[x], sizer=sizer, purpose=purpose
         )
         return CompositeTrackerPerSide(long_trackers=[side(0, "-LONG")], short_trackers=[side(1, "-SHORT")])
+
+
+class LeverageCappedRisk(FixedRiskSizer):
+    """
+    Qubx's FixedRiskSizer with its max_allowed_position set to `leverage` times the capital at each call.
+    """
+
+    def __init__(self, leverage: float, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.leverage = leverage
+
+    def calculate_target_positions(self, ctx: IStrategyContext, signals: list) -> list:
+        self.max_allowed_position_quoted = self.leverage * max(ctx.get_total_capital(), 0)
+        return super().calculate_target_positions(ctx, signals)
 
 
 class TestMarket:
@@ -103,7 +118,7 @@ class TestMarket:
         day = pd.Timestamp(self.panel.start)
         return {(int((day + pd.Timedelta(hours=h, minutes=m, seconds=59)).value), s): x for h, m, s, x in self.plan}
 
-    def jet_strategy(self) -> Chain:
+    def jet_strategy(self, cap: float = 0.0) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
         signal = np.full((len(p.symbols), len(grid)), np.nan)  # - NaN: no signal
@@ -112,7 +127,7 @@ class TestMarket:
             signal[p.symbols.index(s), np.searchsorted(grid, t) - 1] = x
         vol = Array(np.array([[self.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
         return (
-            entry_by(market(Array(signal, "signal") * FixedRisk(0.04, per_symbol=True)))
+            entry_by(market(Array(signal, "signal") * FixedRisk(0.04, per_symbol=True, max_leverage=cap)))
             >> exit_by(by_side(
                 long=stop(position.open_price - 3.0 * vol) | take(position.open_price + 5.0 * vol),
                 short=stop(position.open_price + 2.0 * vol) | take(position.open_price - 4.0 * vol),
@@ -134,6 +149,16 @@ class TestMarket:
         assert len(qubx) > 20
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
 
+    def test_leverage_cap_equal_to_qubx(self) -> None:
+        # - at 4x the equity the cap binds on BTCUSDT longs (4.4x uncapped) and on shorts (6.7x, 5.7x), not on ETHUSDT
+        # - longs (3.8x)
+        qubx = self.panel.qubx(PlannedSignals(plan=self.decisions(), volatility=self.volatility, cap=4.0))
+        jet = self.panel.jet(self.jet_strategy(4.0))
+        assert len(qubx) > 20
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+        uncapped = self.panel.jet(self.jet_strategy())
+        assert not uncapped["qty"].equals(jet["qty"])
+
 
 class PlannedWithExits(PlannedSignals):
     """
@@ -145,6 +170,9 @@ class PlannedWithExits(PlannedSignals):
       2. A position on those sides is closed at the market.
       3. A position held for its side's time in `hold`, counted from the bar of its opening fill, is closed at the
          market.
+
+    A signal of the symbol at the same decision that no block stops replaces the close in 2 and 3: its target alone is
+    sent, and the position's age restarts at it.
     """
 
     hold: dict = {}  # - maximum holding time in ns by side (0 long, 1 short), from the bar of the opening fill
@@ -154,6 +182,7 @@ class PlannedWithExits(PlannedSignals):
 
     def on_start(self, ctx: IStrategyContext) -> None:
         self._blocked = {}
+        self._restart: dict[str, int] = {}
 
     def on_event(self, ctx: IStrategyContext, event):
         now = int(ctx.time().astype("datetime64[ns]").astype(np.int64))
@@ -163,13 +192,21 @@ class PlannedWithExits(PlannedSignals):
             for x, on in enumerate(self.exits.get((now, i.symbol), (0, 0))):
                 if on:
                     self._blocked[(i.symbol, x)] = now + self.block
+            s = self.plan.get((now, i.symbol))
+            enters = bool(s) and self._blocked.get((i.symbol, 0 if s > 0 else 1), -1) < now
             if side is not None and self.exits.get((now, i.symbol), (0, 0))[side]:
-                ctx.trade(i, -p.quantity)
-                side = None
-            if side is not None and side in self.hold:
-                start = int(p.episode_start_time.astype("datetime64[ns]").astype(np.int64))
-                if now - (start - start % 60_000_000_000) >= self.hold[side]:
+                if enters:
+                    self._restart[i.symbol] = now
+                else:
                     ctx.trade(i, -p.quantity)
+                continue
+            if side is not None and side in self.hold:
+                start = max(int(p.episode_start_time.astype("datetime64[ns]").astype(np.int64)), self._restart.get(i.symbol, 0))  # fmt: skip
+                if now - (start - start % 60_000_000_000) >= self.hold[side]:
+                    if enters:
+                        self._restart[i.symbol] = now
+                    else:
+                        ctx.trade(i, -p.quantity)
         out = []
         for i in ctx.instruments:
             s = self.plan.get((now, i.symbol))

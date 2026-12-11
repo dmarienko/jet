@@ -1,5 +1,5 @@
 """
-Made-up 1m bars for the parity tests.
+Made-up bars (1m unless asked) for the parity tests.
 
 Each symbol is a random walk on its venue's tick grid. The same bars run through Jet and through a Qubx simulation,
 and the fills of the two runs are compared one by one.
@@ -30,9 +30,9 @@ class Panel:
     prices: tuple[float, ...] = (30_000.0, 2_000.0)  # - first open price of each symbol
     exchange: str = "BINANCE.UM"  # - exchange the symbols are looked up on
     start: str = "2024-03-01"  # - time of the first bar
-    hours: int = 36  # - number of hours of 1-minute bars to generate
+    hours: int = 36  # - number of hours of bars to generate
     run_from: str = "2024-03-01 02:00"  # - time both runs start trading from
-    step: float = 0.0012  # - standard deviation of the 1-minute log returns
+    step: float = 0.0012  # - standard deviation of the log returns from one bar to the next
     flat: float = 0.0  # - share of bars with no price move from the previous close
     seed: int = 7  # - random seed for the generated prices
     capital: float = 10_000.0  # - starting cash for both runs
@@ -40,6 +40,7 @@ class Panel:
     taker: float = 0.0005  # - taker fee as a fraction
     warmup: str | None = None  # - history Jet loads before a symbol joins (None for Qubx's default)
     funding_hours: int | None = None  # - hours between made-up funding payments (None: no funding)
+    bar: str = "1min"  # - bar length; `hours` of bars are made either way, e.g. 240 for ten daily bars
 
     @property
     def instruments(self) -> list[Instrument]:
@@ -47,11 +48,12 @@ class Panel:
 
     @property
     def grid(self) -> pd.DatetimeIndex:
-        return pd.date_range(self.start, periods=self.hours * 60, freq="1min")
+        step = pd.Timedelta(self.bar)
+        return pd.date_range(self.start, periods=int(pd.Timedelta(hours=self.hours) / step), freq=step)
 
     def frames(self) -> dict[str, pd.DataFrame]:
         """
-        1m bars per symbol: open, high, low, close and volume, indexed by open time.
+        Bars per symbol: open, high, low, close and volume, indexed by open time.
 
         Prices are on the symbol's tick grid.
         """
@@ -102,7 +104,7 @@ class Panel:
         rows = lambda name: np.array([frames[s][name].to_numpy(np.float64) for s in self.symbols])  # noqa: E731
         ins = self.instruments
         return MarketData(
-            self.start, "1m", list(self.symbols), rows("open"), rows("high"), rows("low"),
+            self.start, self.bar, list(self.symbols), rows("open"), rows("high"), rows("low"),
             rows("close"), tick_size=np.array([i.tick_size for i in ins]), lot_size=np.array([i.lot_size for i in ins]),
             min_size=np.array([i.min_size for i in ins]), min_notional=np.array([i.min_notional for i in ins]),
             funding=Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy()) for j, f in enumerate(self.funding().values())]) if self.funding_hours else None,
@@ -128,7 +130,7 @@ class Panel:
         for s, f in self.funding().items():
             # - funding payments as Qubx's funding_payment records (HandyStorage reads a funding_rate column as another type)
             storage._get_or_create_reader(self.exchange, "SWAP").add(s, "funding_payment", f.rename_axis("timestamp"))
-        stop = self.grid[-1] + pd.Timedelta("1min")
+        stop = self.grid[-1] + pd.Timedelta(self.bar)
         result = simulate(
             strategy, data=storage, capital=self.capital, instruments=[f"{self.exchange}:SWAP:{s}" for s in self.symbols],
             commissions=f"maker={self.maker * 100},taker={self.taker * 100}", start=self.run_from, stop=str(stop),

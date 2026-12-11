@@ -39,16 +39,38 @@ class Expr:
         """
         raise NotImplementedError
 
+    def __call__(self, data: Any) -> pd.DataFrame:
+        """
+        The value on loaded market data as a run evaluates it, every row of the data in the universe: Qubx indicators,
+        bars of other timeframes, values held from schedules. A table of the data's bars by symbol, e.g.
+        ta.ema(portfolio.close, 13)(data).
+        """
+        from jet.indicators import Qubx, QubxOutput, TakerImbalance
+        from jet.simulation import SimulationSettings, Simulator
+        from jet.slots import Slots
+
+        ev = Simulator(data, SimulationSettings()).evaluation(Slots())
+        ev.need(tuple({id(n): n for n in self.nodes() if isinstance(n, (Qubx, QubxOutput, TakerImbalance))}.values()))
+        v = np.broadcast_to(np.asarray(ev.value(self)), (data.n_symbols, data.bars))
+        return pd.DataFrame(v.T, index=pd.to_datetime(data.grid), columns=list(data.symbols))
+
     def children(self) -> tuple["Expr", ...]:
         return ()
 
     def nodes(self):
         """
-        This expression and every expression inside it.
+        This expression and every expression inside it, each once: a value used in several places (x in
+        x.clip(x.quantile(...), ...)) is one node, so the walk grows with the expression's size, not its paths.
         """
-        yield self
-        for child in self.children():
-            yield from child.nodes()
+        seen: set[int] = set()
+        stack: list[Expr] = [self]
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            yield node
+            stack.extend(reversed(node.children()))
 
     @staticmethod
     def wrap(value: Any) -> "Expr":
@@ -146,14 +168,17 @@ class Expr:
         """
         return Lag(self, length)
 
-    def at(self, schedule: str, start: float = np.nan) -> "Expr":
+    def at(self, schedule: str, start: float = np.nan, after: str | None = None) -> "Expr":
         """
         The value taken at the decisions of `schedule` (Qubx's schedule format) and held between them, `start` before
         the first (jet.runvalues.Held). Computed during the run, so it may read run values, e.g. portfolio.equity.
+        With after="open", taken after the bar's first update, reading that bar's open.
         """
         from jet.runvalues import Held
 
-        return Held(self, schedule, start)
+        if after not in (None, "open"):
+            raise ValueError(f".at(..., after={after!r}): None or 'open'")
+        return Held(self, schedule, start, after)
 
     def ret(self, length: str) -> "Expr":
         """
@@ -161,14 +186,30 @@ class Expr:
         """
         return self / Lag(self, length) - 1
 
-    def median(self, across: str) -> "Expr":
+    def median(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
-        Per bar, the median over the symbols that have a value, across="symbols": the rows of the set the value's fields
-        are read off at that bar (universe.close: the universe's), or the strategy's universe when it reads none.
+        Median of the values there are: along time per row over the last `over` (median("90d")), or per bar across
+        the rows of the set the value's fields are read off, across="symbols" (universe.close: the universe's), or the
+        strategy's universe when it reads none.
         """
-        if across != "symbols":
-            raise NotImplementedError(f"median(across={across!r}): only across='symbols' is built")
+        from jet.methods import Aggregate
+
+        if across is None:
+            return Aggregate(self, "median", over, None, min_count)
+        if across != "symbols" or over is not None or min_count is not None:
+            raise ValueError('median(...) is either along time, median("90d"), or across symbols, median(across="symbols")')  # fmt: skip
         return AcrossMedian(self)
+
+    def qcut(self, q: int, *, across: str) -> "Expr":
+        """
+        Per bar, the quantile bin of each value among the rows of the value's set that have one, as pandas'
+        qcut(row, q, labels=False, duplicates="drop"): 0 for the lowest bin. NaN where the row has no value, and on
+        a bar where all values are equal.
+        """
+        from jet.methods import Across, QCut
+
+        Across.check(across, "qcut")
+        return QCut(self, int(q))
 
     def rank(self, *, across: str, desc: bool = False, method: str = "average", pct: bool = False) -> "Expr":
         """
@@ -193,56 +234,73 @@ class Expr:
         out = Several(Quantile(self, levels, j, over, across, min_count, min_period, shared) for j in range(len(levels)))  # fmt: skip
         return out if isinstance(q, (tuple, list)) else out[0]
 
-    def sum(self, over: str | None = None, across: str | None = None) -> "Expr":
+    def sum(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
         Sum of the values there are: along time per row over the last `over` (sum("1d")), or per bar across the rows of
         the value's set (sum(across="symbols")).
+        Along time, NaN where the window holds fewer than `min_count` values (pandas' min_periods; default 1).
         """
         from jet.methods import Aggregate
 
-        return Aggregate(self, "sum", over, across)
+        return Aggregate(self, "sum", over, across, min_count)
 
-    def mean(self, over: str | None = None, across: str | None = None) -> "Expr":
+    def mean(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
         Mean of the values there are, along time (mean("90d")) or across symbols (mean(across="symbols")).
+        Along time, NaN where the window holds fewer than `min_count` values (pandas' min_periods; default 1).
         """
         from jet.methods import Aggregate
 
-        return Aggregate(self, "mean", over, across)
+        return Aggregate(self, "mean", over, across, min_count)
 
-    def max(self, over: str | None = None, across: str | None = None) -> "Expr":
+    def max(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
         Largest value there is, along time (max("24h")) or across symbols (max(across="symbols")).
+        Along time, NaN where the window holds fewer than `min_count` values (pandas' min_periods; default 1).
         """
         from jet.methods import Aggregate
 
-        return Aggregate(self, "max", over, across)
+        return Aggregate(self, "max", over, across, min_count)
 
-    def min(self, over: str | None = None, across: str | None = None) -> "Expr":
+    def min(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
         Smallest value there is, along time (min("24h")) or across symbols (min(across="symbols")).
+        Along time, NaN where the window holds fewer than `min_count` values (pandas' min_periods; default 1).
         """
         from jet.methods import Aggregate
 
-        return Aggregate(self, "min", over, across)
+        return Aggregate(self, "min", over, across, min_count)
 
-    def std(self, over: str | None = None, across: str | None = None) -> "Expr":
+    def std(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
         Standard deviation (pandas', ddof=1) of the values there are, along time (std("30d")) or across symbols.
+        Along time, NaN where the window holds fewer than `min_count` values (pandas' min_periods; default 1).
         """
         from jet.methods import Aggregate
 
-        return Aggregate(self, "std", over, across)
+        return Aggregate(self, "std", over, across, min_count)
 
-    def ewm(self, span: float | None = None, alpha: float | None = None, start: float = np.nan) -> "Expr":
+    def ewm(self, span: float | None = None, alpha: float | None = None, start: float = np.nan, halflife: Any = None, min_count: int = 0) -> "Expr":  # fmt: skip
         """
-        Exponentially weighted mean along time, as pandas' ewm(span= or alpha=, adjust=False).mean(), from the first
-        value (or `start`); NaN values are skipped.
-        """
-        from jet.methods import Ewm
+        Exponentially weighted mean along time.
 
+          1. span= or alpha=: as pandas' ewm(span= or alpha=, adjust=False).mean(), from the first value (or `start`);
+             NaN values are skipped.
+          2. halflife= (a length, e.g. "90d", counted in the data's bars): as pandas' ewm(halflife=...).mean() with
+             its defaults (adjust=True; a NaN value still ages the weights). `.std()` on it is pandas'
+             ewm(halflife=...).std(), e.g. ic.ewm(halflife="90d").std(). `min_count`: values seen before a result
+             (pandas' min_periods).
+        """
+        from jet.methods import Ewm, HalflifeEwm
+
+        if halflife is not None:
+            if span is not None or alpha is not None:
+                raise ValueError("ewm(...) takes one of span=, alpha= or halflife=")
+            return HalflifeEwm(self, Length.of(halflife), "mean", min_count)
         if (span is None) == (alpha is None):
-            raise ValueError("ewm(...) takes span= or alpha=")
+            raise ValueError("ewm(...) takes span=, alpha= or halflife=")
+        if min_count:
+            raise ValueError("ewm(..., min_count=...) is built with halflife= only")
         return Ewm(self, 2.0 / (span + 1.0) if span is not None else float(alpha), start)
 
     def taker_imbalance(self, period: int) -> "Expr":
@@ -286,12 +344,20 @@ class Expr:
 
         return Aggregate(self, "count", over, across)
 
-    def corr(self, other: Any, across: str) -> "Expr":
+    def corr(self, other: Any, across: str | None = None, over: Any = None, min_count: int | None = None) -> "Expr":
         """
-        Per bar, Pearson's correlation with `other` across the rows of this value's set.
-        """
-        from jet.methods import Across, Corr
+        Pearson's correlation with `other`:
 
+          1. across="symbols": per bar, across the rows of this value's set.
+          2. over= (a length, e.g. "90d"): per row along time over the bars of the last `over`, as pandas'
+             rolling(window, min_periods=min_count).corr (min_count None: the window's bars).
+        """
+        from jet.methods import Across, Corr, RollingCorr
+
+        if (across is None) == (over is None):
+            raise ValueError('corr(...) is either across symbols, corr(y, across="symbols"), or along time, corr(y, over="90d")')  # fmt: skip
+        if over is not None:
+            return RollingCorr(self, Expr.wrap(other), Length.of(over), min_count)
         Across.check(across, "corr")
         return Corr(self, Expr.wrap(other))
 
@@ -302,6 +368,12 @@ class Expr:
         from jet.methods import Clip
 
         return Clip(self, None if lower is None else Expr.wrap(lower), None if upper is None else Expr.wrap(upper))
+
+    def fillna(self, value: Any) -> "Expr":
+        """
+        A NaN replaced by `value` (a number or an expression), as pandas' fillna(value).
+        """
+        return Iff(Unary("isna", self), value, self)
 
     def ffill(self) -> "Expr":
         """

@@ -79,6 +79,32 @@ class Rank(Expr):
 
 
 @dataclass(eq=False)
+class QCut(Expr):
+    """
+    Per bar, pandas' qcut(row, q, labels=False, duplicates="drop") over the rows of the value's set: the bin of each
+    value, 0 the lowest. NaN where the row has no value, and on a bar whose values are all equal.
+    """
+
+    x: Expr  # - value binned
+    q: int  # - number of bins asked for (fewer when quantile edges repeat)
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        v = Across.values(data, self.x)
+        out = np.full(v.shape, np.nan)
+        for k in range(v.shape[1]):
+            known = ~np.isnan(v[:, k])
+            if known.any() and np.nanmin(v[:, k]) < np.nanmax(v[:, k]):
+                out[known, k] = pd.qcut(v[known, k], self.q, labels=False, duplicates="drop")
+        return out
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x,)
+
+    def __repr__(self) -> str:
+        return f"{self.x!r}.qcut({self.q}, across='symbols')"
+
+
+@dataclass(eq=False)
 class Quantile(Expr):
     """
     A quantile (np.quantile's linear method) of a value:
@@ -180,16 +206,18 @@ class Several(tuple):
 @dataclass(eq=False)
 class Aggregate(Expr):
     """
-    A sum, mean, count, max, min or std of the values there are (NaN skipped, as pandas): per row along time over the
-    bars of the last `over`, or per bar across the rows of the value's set (across="symbols"). With no value the result
-    is NaN, and a count is 0. std is pandas' (ddof=1): NaN with fewer than 2 values. A true / false value counts as
-    1 / 0 and every row of it is counted.
+    A sum, mean, count, max, min, std or median of the values there are (NaN skipped, as pandas): per row along time
+    over the bars of the last `over`, or per bar across the rows of the value's set (across="symbols"). With no value the
+    result is NaN, and a count is 0. std is pandas' (ddof=1): NaN with fewer than 2 values. A true / false value counts
+    as 1 / 0 and every row of it is counted. Along time, a window with fewer than `min_count` values gives NaN (pandas'
+    min_periods; None: 1, and 0 for a count).
     """
 
     x: Expr  # - value aggregated
-    how: str  # - "sum", "mean", "count", "max", "min" or "std"
+    how: str  # - "sum", "mean", "count", "max", "min", "std" or "median" (along time)
     over: Any = None  # - window of time, e.g. "1d" (None: across symbols)
     across: str | None = None  # - "symbols" to aggregate across rows
+    min_count: int | None = None  # - fewest values in a window for a result, along time
 
     def __post_init__(self) -> None:
         self.over = Length.of(self.over)
@@ -197,6 +225,8 @@ class Aggregate(Expr):
             Across.check(self.across, self.how)
         if (self.over is None) == (self.across is None):
             raise ValueError(f"{self.how}(...) is either along time, {self.how}(\"1d\"), or across symbols, {self.how}(across=\"symbols\")")  # fmt: skip
+        if self.min_count is not None and self.over is None:
+            raise ValueError(f"{self.how}(across=..., min_count=...): min_count is for a window along time")
 
     def evaluate(self, data: Any) -> np.ndarray:
         if self.across:
@@ -220,14 +250,17 @@ class Aggregate(Expr):
                         out = np.where(count > 1, np.nanstd(v, axis=0, ddof=1), np.nan)
             return out[None, :]
         v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
-        rolling = pd.DataFrame(v.T).rolling(self.over.bars(data.bar_ns), min_periods=0 if self.how == "count" else 1)
+        least = self.min_count if self.min_count is not None else 0 if self.how == "count" else 1
+        rolling = pd.DataFrame(v.T).rolling(self.over.bars(data.bar_ns), min_periods=least)
         return getattr(rolling, self.how)().to_numpy().T
 
     def children(self) -> tuple[Expr, ...]:
         return (self.x,)
 
     def __repr__(self) -> str:
-        return f"{self.x!r}.{self.how}({self.over!r})" if self.over is not None else f"{self.x!r}.{self.how}(across='symbols')"  # fmt: skip
+        if self.over is None:
+            return f"{self.x!r}.{self.how}(across='symbols')"
+        return f"{self.x!r}.{self.how}({self.over!r}{'' if self.min_count is None else f', min_count={self.min_count}'})"
 
 
 @dataclass(eq=False)
@@ -250,6 +283,64 @@ class Ewm(Expr):
 
     def __repr__(self) -> str:
         return f"{self.x!r}.ewm(alpha={self.alpha})"
+
+
+@dataclass(eq=False)
+class HalflifeEwm(Expr):
+    """
+    Per row along time, pandas' ewm(halflife=...) with its defaults (adjust=True, ignore_na=False): the mean, or with
+    `how` "std" the standard deviation (bias=False). The halflife is counted in the data's bars. Before `min_count`
+    values the result is NaN (pandas' min_periods).
+    """
+
+    x: Expr  # - value smoothed
+    halflife: Length  # - time for a weight to halve, e.g. "90d"
+    how: str = "mean"  # - "mean" or "std"
+    min_count: int = 0  # - values seen before a result
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        v = np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))
+        rolled = pd.DataFrame(v.T).ewm(halflife=self.halflife.ns / data.bar_ns, min_periods=self.min_count)
+        return (rolled.std() if self.how == "std" else rolled.mean()).to_numpy().T
+
+    def std(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> Expr:
+        # - x.ewm(halflife=...).std(): the weighted standard deviation; with over= or across=, the std of the mean
+        if self.how == "mean" and over is None and across is None:
+            return HalflifeEwm(self.x, self.halflife, "std", self.min_count)
+        return super().std(over, across, min_count)
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x,)
+
+    def __repr__(self) -> str:
+        least = f", min_count={self.min_count}" if self.min_count else ""
+        return f"{self.x!r}.ewm(halflife={self.halflife.text!r}{least}){'.std()' if self.how == 'std' else ''}"
+
+
+@dataclass(eq=False)
+class RollingCorr(Expr):
+    """
+    Per row along time, pandas' rolling correlation of two values over the bars of the last `over`, with at least
+    `min_count` bars where both have a value (None: the window's bars).
+    """
+
+    x: Expr  # - first value
+    y: Expr  # - second value
+    over: Length  # - window of time, e.g. "90d"
+    min_count: int | None = None  # - fewest bars with both values for a result (None: the window's bars)
+
+    def evaluate(self, data: Any) -> np.ndarray:
+        n = self.over.bars(data.bar_ns)
+        shape = (data.n_symbols, data.bars)
+        a = pd.DataFrame(np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), shape).T)
+        b = pd.DataFrame(np.broadcast_to(np.asarray(data.value(self.y), dtype=np.float64), shape).T)
+        return a.rolling(n, min_periods=self.min_count).corr(b).to_numpy().T
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x, self.y)
+
+    def __repr__(self) -> str:
+        return f"{self.x!r}.corr({self.y!r}, over={self.over.text!r}, min_count={self.min_count})"
 
 
 @dataclass(eq=False)

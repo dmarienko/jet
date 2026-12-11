@@ -8,14 +8,14 @@ the decision times. The exchange never calls them.
 
 Each bar, from `bars.first`:
 
-  1. The funding records in the bar are charged to the symbols in the universe, before the bar's first update.
-  2. On a bar with an open decision (a chain's `at(...)` just after the bar's open), the decision runs after the bar's
+  1. On a bar with an open decision (a chain's `at(...)` just after the bar's open), the decision runs after the bar's
      funding records before its time and before the bar's first update, reading the bar before.
-  3. The bar's four updates come in. Each update sets the symbol's quote and matches its resting orders. The fills are
-     booked and handed to the tactic one by one.
-  4. The decision runs one second before the bar's end (Qubx's schedule "-1s"), on every bar but the last. Entries act
+  2. The bar's four updates come in. Each update sets the symbol's quote and matches its resting orders. The fills are
+     booked and handed to the tactic one by one. The bar's funding records are charged to the symbols in the universe
+     in time order between the updates, each at the quote standing at its time, as Qubx's data iterator delivers them.
+  3. The decision runs one second before the bar's end (Qubx's schedule "-1s"), on every bar but the last. Entries act
      at it where `enter_on` holds, and always at an open decision.
-  5. The equity is recorded.
+  4. The equity is recorded.
 """
 
 from dataclasses import dataclass
@@ -104,6 +104,17 @@ def hand_out_next(ex, bars, k):
         # - a later bar's first update, as hand_out takes it
         b = (t - bars.offsets[0] - bars.time[0]) // (bars.time[1] - bars.time[0])
         ex.next_time[x] = bars.time[b] + bars.offsets[1]
+
+
+@njit(cache=True)
+def charge_until(ex, f_bar, f_time, f_symbol, f_rate, fi, k, t):
+    # - charges bar k's funding records before time t on the symbols in the universe; gives the next record's index
+    while fi < len(f_bar) and f_bar[fi] == k and f_time[fi] < t:
+        c = f_symbol[fi]
+        if ex.member[c] == 1:
+            charge_funding(ex, c, f_rate[fi], f_time[fi])
+        fi += 1
+    return fi
 
 
 @njit(cache=True)
@@ -298,14 +309,12 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
                 hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k, t_open)
             decide(ex, v, state, open_rules, k - 1, t_open, True)
             release_flat(ex, v, state, rules, on_leave)
-        # - the funding records in this bar, before its first update, each at its own time
-        while fi < len(f_bar) and f_bar[fi] <= k:
-            c = f_symbol[fi]
-            if f_bar[fi] == k and member[c] == 1:
-                charge_funding(ex, c, f_rate[fi], f_time[fi])
+        while fi < len(f_bar) and f_bar[fi] < k:
             fi += 1
         for u in range(4):
             t_slot = b_time[k] + offsets[u]
+            # - this bar's funding records before its update u, each at its own time and at the quote standing then
+            fi = charge_until(ex, f_bar, f_time, f_symbol, f_rate, fi, k, t_slot)
             # - the first universe applies at the first record (Qubx's fit at boot), later ones at `universe_slot`
             if (u == universe_slot or (k == bars.first and u == 0)) and (k == bars.first or changes[k]) and not change_first and wants_change(ex, rules, k):  # fmt: skip
                 x = pop_next(ex)
@@ -353,12 +362,15 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
                 hand_out_next(ex, bars, k)
                 decide(ex, v, state, open_rules, k, b_time[k] + after_at, True)
                 release_flat(ex, v, state, rules, on_leave)
-        if k < n_bars - 1 and decide_on[k]:
+        decides = k < n_bars - 1 and decide_on[k]
+        if decides:
+            fi = charge_until(ex, f_bar, f_time, f_symbol, f_rate, fi, k, bars.time[k] + decide_at)
             # - the decision runs once the next record is handed out: a funding record at the next bar's open, else
             # - the first symbol's next update
             hand_out(ex, bars, f_bar, f_time, f_symbol, fi, k + 1, np.iinfo(np.int64).min)
             decide(ex, v, state, rules, k, bars.time[k] + decide_at, enter_on[k])
             release_flat(ex, v, state, rules, on_leave)
+        fi = charge_until(ex, f_bar, f_time, f_symbol, f_rate, fi, k, np.iinfo(np.int64).max)
         out_equity[k] = equity(ex)
 
 

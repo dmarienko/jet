@@ -188,7 +188,8 @@ class QubxSession:
         episodes = np.zeros((0 if total else data.n_symbols, len(samples)), dtype=np.int64)
         portfolio_rows(
             Exchange.empty(data.n_symbols, 0.0, 1, 1024), venue, times[order], symbols, kinds[order], values[order],
-            data.grid, data.close, data.bar_ns - 5_000_000_000, samples.values.astype(np.int64), rows, episodes, total,
+            data.grid, data.open, data.high, data.low, data.close, result.offsets, samples.values.astype(np.int64), rows,
+            episodes, total,
         )  # fmt: skip
         return rows, episodes
 
@@ -213,36 +214,49 @@ class QubxSession:
 
 
 @njit(cache=True)
-def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_update, samples, rows, episodes, total):
+def portfolio_rows(ex, v, times, symbols, kinds, values, grid, open_, high, low, close, offsets, samples, rows, episodes, total):  # fmt: skip
     # - Per sample and symbol, the state before the sample:
     # -   1. The fills (kinds 0: qty, price, fee, taker in `values`) are booked by the engine's own `book` on `ex`.
     # -   2. The funding payments (kinds 1: amount) are added to the realized P&L.
-    # -   3. The mark is the symbol's last bar close (updated `last_update` after the bar's open) or its last fill price,
-    # -      whichever came later.
+    # -   3. The mark is the symbol's last update price or its last fill price, whichever came later. A bar's four
+    # -      updates come `offsets` after its open: the open, the low then the high (the high then the low on a falling
+    # -      bar), the close, as the engine and Qubx's simulated data emit them.
     # - rows holds cumulative P&L, Pos, Price, Value, cumulative commissions, the three at the episode's open, and
     # - cumulative funding. episodes holds the episode's start (ns), or the smallest int64 (NaT) for none.
     # - With `total`, rows[0] holds only the P&L and commissions summed over the symbols.
     n = close.shape[0]
     none = np.iinfo(np.int64).min
+    u = 0
     realized = np.zeros(n)
     fees = np.zeros(n)
     funding = np.zeros(n)
     at_open = np.zeros((n, 3))
-    last_close = np.full(n, np.nan)
-    close_at = np.full(n, none)
+    last_price = np.full(n, np.nan)
+    price_at = np.full(n, none)
     fill_price = np.full(n, np.nan)
     fill_at = np.full(n, none)
     e = 0
     k = 0
     for s in range(len(samples)):
         t = samples[s]
-        while k < len(grid) and grid[k] + last_update < t:
+        while k < len(grid) and grid[k] + offsets[u] < t:
             for c in range(n):
-                x = close[c, k]
+                o, cl = open_[c, k], close[c, k]
+                if u == 0:
+                    x = o
+                elif u == 3:
+                    x = cl
+                elif (u == 1) == (cl >= o):
+                    x = low[c, k]
+                else:
+                    x = high[c, k]
                 if not np.isnan(x):
-                    last_close[c] = x
-                    close_at[c] = grid[k] + last_update
-            k += 1
+                    last_price[c] = x
+                    price_at[c] = grid[k] + offsets[u]
+            u += 1
+            if u == 4:
+                u = 0
+                k += 1
         while e < len(times) and times[e] < t:
             c = symbols[e]
             if kinds[e] == 0:
@@ -264,7 +278,7 @@ def portfolio_rows(ex, v, times, symbols, kinds, values, grid, close, last_updat
             e += 1
         for c in range(n):
             q = ex.qty[c]
-            mark = fill_price[c] if fill_at[c] > close_at[c] else last_close[c]
+            mark = fill_price[c] if fill_at[c] > price_at[c] else last_price[c]
             held = q != 0.0
             pnl = realized[c] + (q * (mark - ex.avg_price[c]) if held else 0.0)
             if total:

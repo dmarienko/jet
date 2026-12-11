@@ -64,6 +64,8 @@ class MarketData:
     bought_volume: np.ndarray | None = None  # - (symbols, bars) taker buy volume (None: not loaded)
     quote_volume: np.ndarray | None = None  # - (symbols, bars) value traded, in the quote currency (None: not loaded)
     funding: Funding | None = None  # - funding payments (None: not loaded)
+    # - (symbols, bars) values of the fields read from the store's feature tables, by field name (jet.marketdata.TABLES)
+    tables: dict[str, np.ndarray] = field(default_factory=dict)
     # - extra bars by (symbol, timeframe), each a frame indexed by bar open time
     series: dict[tuple[str, str], pd.DataFrame] = field(default_factory=dict)
     # - extra tables by name, e.g. "caps" and "daily_bars" for a universe
@@ -233,7 +235,8 @@ class MarketData:
     def column(self, name: str) -> np.ndarray:
         """
         (symbols, bars) a field as expressions read it: each row's last value carried over bars with no value, except
-        funding_payment (NaN between payments). Kept once made.
+        funding_payment (NaN between payments) and the fields of the store's feature tables (NaN on a bar with no
+        record). Kept once made.
         """
         if name not in self._columns:
             from jet.evaluation import forward_filled
@@ -241,6 +244,9 @@ class MarketData:
             match name:
                 case "funding_payment":
                     self._columns[name] = self.funding_payment()
+                    return self._columns[name]
+                case _ if name in self.tables:
+                    self._columns[name] = np.ascontiguousarray(self.tables[name], dtype=np.float64)
                     return self._columns[name]
                 case "funding_rate" | "capitalization":
                     raw = getattr(self, name)()
@@ -251,6 +257,17 @@ class MarketData:
                         raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
             self._columns[name] = forward_filled(np.ascontiguousarray(raw))
         return self._columns[name]
+
+    def closed_column(self, name: str) -> np.ndarray:
+        """
+        A field of the store's feature tables as a decision in a bar's last second reads it: the bar before's row (NaN
+        at the first bar), each row being known at its bar's close. Kept once made.
+        """
+        key = (name, "closed")
+        if key not in self._columns:
+            raw = self.column(name)
+            self._columns[key] = np.concatenate([np.full((raw.shape[0], 1), np.nan), raw[:, :-1]], axis=1)
+        return self._columns[key]
 
     def instruments(self) -> list[Any]:
         """

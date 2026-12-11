@@ -149,3 +149,36 @@ class TestCaps:
 
         caps = Loader(storage=None, aux=FundamentalStorage(), start="2024-01-01", stop="2024-01-11", folder=None)._caps(pd.Timestamp("2024-01-01"))  # fmt: skip
         assert len(caps) == 20 and set(caps["metric"]) == {"market_cap"}
+
+
+class TableStorage:
+    """
+    A store with daily bars and a daily funding table, whose rate column is named funding_rate.
+    """
+
+    days = pd.date_range("2024-03-01", "2024-03-06", freq="1D", name="timestamp")
+
+    class Reader:
+        def __init__(self, store: "TableStorage") -> None:
+            self.store = store
+
+        def read(self, ids, dtype, start, stop, **kw):
+            d = self.store.days
+            match dtype:
+                case "funding(1d)":
+                    frame = pd.DataFrame({"funding_rate": np.arange(len(d)) * 1e-4, "funding_interval_hours": 8.0}, index=d)  # fmt: skip
+                case _:
+                    frame = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}, index=d)
+            frame = frame[(frame.index >= pd.Timestamp(start)) & (frame.index < pd.Timestamp(stop))]
+            frame = pd.concat({s: frame for s in ids}, names=["symbol"]).swaplevel(0, 1)
+            return type("Raw", (), {"to_pd": lambda self, symbol_in_index: frame if symbol_in_index else frame.droplevel(1)})()  # fmt: skip
+
+    def __getitem__(self, key):
+        return self.Reader(self)
+
+
+class TestTableFields:
+    def test_a_field_read_from_a_column_of_another_name(self) -> None:
+        # - next_funding_rate is the funding table's funding_rate column, at the data's timeframe
+        data = load(storage=TableStorage(), start="2024-03-01", stop="2024-03-06", timeframe="1d", symbols=("BTCUSDT",), exchange="BINANCE.UM", fields=("next_funding_rate",), folder=None)  # fmt: skip
+        np.testing.assert_allclose(data.tables["next_funding_rate"][0], np.arange(5) * 1e-4)

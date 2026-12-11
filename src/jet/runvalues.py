@@ -78,11 +78,14 @@ class Held(Expr):
       1. At a decision of `schedule` (Qubx's schedule format, e.g. "@05:44:59" or "1h +44min +59s"), the value is
          taken. A value that is not a number gives no value at that decision, and the last one is kept for later.
       2. Between those decisions it is the last value taken, `start` before the first.
+      3. With after="open", a time is taken after its bar's first update, reading that bar's open: the open of the
+         09:30 bar, `U.open.at("@09:30", after="open")`.
     """
 
     x: Expr  # - the value taken
     schedule: str  # - when it is taken, in Qubx's schedule format
     start: float = np.nan  # - the value before the first one taken
+    after: str | None = None  # - None: from the last bar closed; "open": after its own bar's first update
 
     SECOND = 1_000_000_000  # - one second in ns
 
@@ -91,7 +94,8 @@ class Held(Expr):
         The held value over market data alone, on the data's bars:
 
           1. At a time of the schedule inside bar k, the value is read from the last bar closed by then: bar k when
-             the time is the bar's last second (its decision), else bar k - 1.
+             the time is the bar's last second (its decision), else bar k - 1. With after="open", from bar k as a
+             decision after its first update reads it (jet.evaluation.OpenView: the bar's prices are its open).
           2. From bar k on, the value read is held. A value that is not a number keeps the one before.
           3. Before the first time: `start`, or false for a true / false value.
         """
@@ -112,7 +116,7 @@ class Held(Expr):
         fires = self.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1)
         since = fires - data.grid[0]
         k = since // data.bar_ns
-        read = np.where(since % data.bar_ns == data.bar_ns - self.SECOND, k, k - 1)
+        read = k if self.after == "open" else np.where(since % data.bar_ns == data.bar_ns - self.SECOND, k, k - 1)
         # - the last time of the schedule inside each bar is the one that counts
         k, read = k[::-1], read[::-1]
         k, first = np.unique(k, return_index=True)
@@ -120,11 +124,26 @@ class Held(Expr):
         inside = (read >= 0) & (k < data.bars)
         k, read = k[inside], read[inside]
         # - the value only at the bars read (a pooled quantile is costly at every bar)
-        v = np.asarray(self.x.values_at(data, read))
+        v = np.asarray(self.x.values_at(self.opened(data) if self.after == "open" else data, read))
         boolean = v.dtype == np.bool_
         taken = np.full((v.shape[0], data.bars), np.nan)
         taken[:, k] = v
         return taken, boolean
+
+    @staticmethod
+    def opened(data: Any) -> Any:
+        """
+        The data as a decision after a bar's first update reads it (jet.evaluation.OpenView).
+        """
+        from jet.evaluation import BeforeOpenView, OpenView
+
+        match data:
+            case OpenView():
+                return data
+            case BeforeOpenView():
+                return OpenView(data.ev)
+            case _:
+                return OpenView(data)
 
     def offsets(self, data: Any) -> set[int]:
         """
@@ -151,8 +170,49 @@ class Held(Expr):
         mask[since[since % step == 0] // step] = True
         return mask
 
+    def keep_while(self, keep: Any) -> "KeepWhile":
+        """
+        A true / false value that, once true at a decision of the schedule, stays true at the next ones while `keep`
+        holds there: e.g. (rank <= 40).at("@00:00:00").keep_while(rank <= 50), a member stays until its rank is over 50.
+        """
+        return KeepWhile(self.x, self.schedule, self.start, self.after, Expr.wrap(keep))
+
     def __repr__(self) -> str:
         return f"{self.x!r}.at({self.schedule!r})"
+
+
+@dataclass(eq=False)
+class KeepWhile(Held):
+    """
+    A held true / false value with a condition to stay: at each decision of the schedule, true where `x` is true, or
+    where it was true at the decision before and `keep` is true now (both read as Held reads its value). Between the
+    decisions it is held, false before the first.
+    """
+
+    keep: Expr = None  # - condition under which a true value stays true
+
+    def __post_init__(self) -> None:
+        for e in (self.x, self.keep):
+            if TargetCode._reads_run(e):
+                raise TypeError(f"{e!r} in keep_while reads a run value: keep_while is over market data")
+
+    def taken(self, data: Any) -> tuple[np.ndarray, bool]:
+        v, boolean = super().taken(data)
+        if not boolean:
+            raise TypeError(f"{self!r}: keep_while takes a true / false value")
+        w, _ = Held(self.keep, self.schedule, after=self.after).taken(data)
+        bars = np.flatnonzero(~np.isnan(v).all(axis=0))
+        prev = np.zeros(v.shape[0], dtype=np.bool_)
+        for k in bars:
+            prev = (v[:, k] == 1.0) | (prev & (w[:, k] == 1.0))
+            v[:, k] = prev
+        return v, True
+
+    def children(self) -> tuple[Expr, ...]:
+        return (self.x, self.keep)
+
+    def __repr__(self) -> str:
+        return f"{self.x!r}.at({self.schedule!r}).keep_while({self.keep!r})"
 
 
 class Portfolio:
@@ -248,6 +308,9 @@ class TargetCode:
                 return "eq"
             case RunLag(x=RunValue(name="equity")):
                 return f"lag{self._index(self.lags, node)}"
+            case KeepWhile():
+                # - over market data alone (refused otherwise when written): an input like any other
+                return f"r.inputs[{self._index(self.inputs, node)}][k, c]"
             case Held():
                 if not any(node is h for h in self.held):
                     code = self._code(node.x)

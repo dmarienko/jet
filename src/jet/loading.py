@@ -21,6 +21,7 @@ from jet.chain import Chain
 from jet.data import Funding, MarketData
 from jet.expressions import Bars
 from jet.lengths import Length
+from jet.marketdata import TABLES, catalog
 from jet.sets import Instruments
 from jet.universe import Top
 
@@ -88,6 +89,9 @@ class Loader:
     funding: bool = False  # - True to read funding payments too
     caps: bool = False  # - True to read the market caps from `aux` too (a Top's universe reads them anyway)
     quote_volume: bool = False  # - True to read the bars' quote volume too
+    # - fields of the store's feature tables to read at the bars' timeframe, e.g. ("open_interest",)
+    # - (jet.marketdata.catalog, the fields whose source is one of jet.marketdata.TABLES)
+    fields: tuple[str, ...] = ()
     series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
     series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
     aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
@@ -171,6 +175,16 @@ class Loader:
         if self.funding:
             records = self._each(exchange, "funding_payment", symbols, start, stop, ("funding_rate",))
             funding = Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy(np.float64)) for j, f in records])  # fmt: skip
+        tables = {}
+        for source, names in self._tables().items():
+            values = {n: np.full((len(symbols), len(grid)), np.nan) for n in names}
+            columns = tuple(dict.fromkeys(catalog.market[n].column or n for n in names))
+            for j, frame in self._each(exchange, f"{source}({self.timeframe.text})", symbols, start, stop, columns):
+                k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns
+                inside = (k >= 0) & (k < len(grid))
+                for n in names:
+                    values[n][j, k[inside]] = frame[catalog.market[n].column or n].to_numpy(np.float64)[inside]
+            tables |= values
         since = (start - pd.Timedelta(self.series_history.ns)).normalize()
         series = {(b.symbol, b.timeframe.text): next(self._each(exchange, self._ohlc(b.timeframe), [b.symbol], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
         venue = [lookup.find_symbol(exchange, c) for c in symbols]
@@ -181,9 +195,21 @@ class Loader:
             tick_size=np.array([v.tick_size for v in venue]), lot_size=np.array([v.lot_size for v in venue]),
             min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
             volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"), quote_volume=rows.get("quote_volume"),
-            funding=funding, series=series,
+            funding=funding, series=series, tables=tables,
             aux=aux, exchange=exchange,
         )  # fmt: skip
+
+    def _tables(self) -> dict[str, tuple[str, ...]]:
+        """
+        The fields to read by the feature table they come from.
+        """
+        out: dict[str, list[str]] = {}
+        for name in self.fields:
+            f = catalog.market.get(name)
+            if f is None or f.source not in TABLES:
+                raise ValueError(f"load(fields=...): {name!r} is not a field of the store's feature tables; they are {', '.join(n for n, x in catalog.market.items() if x.source in TABLES)}")  # fmt: skip
+            out.setdefault(f.source, []).append(name)
+        return {k: tuple(v) for k, v in out.items()}
 
     def _exchange(self) -> str:
         match self.universe:

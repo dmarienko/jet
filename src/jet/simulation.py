@@ -16,14 +16,14 @@ from jet.data import MarketData
 from jet.engine.core import Engine, EngineOutput, RunInputs
 from jet.engine.exchange import Bars, Fill, FundingRecords, Venue
 from jet.evaluation import BeforeOpenView, Evaluation, OpenView
-from jet.expressions import Age, Expr, IfHasPosition, PositionValue
+from jet.expressions import Age, Binary, Const, Expr, IfHasPosition, PositionValue
 from jet.indicators import Qubx, QubxOutput, TakerImbalance
 from jet.lengths import Length
 from jet.result import Result, Results
 from jet.risk import Exit, TimeExit
 from jet.runvalues import Held
 from jet.schedules import Times
-from jet.sets import Instruments
+from jet.sets import Dated, Instruments
 from jet.slots import Slots
 from jet.steps import Step
 from jet.universe import Top
@@ -98,7 +98,7 @@ class Simulator:
         out, first = self.engine.run(x), x.bars.first
         if self.at_sessions is not None:
             out, first = self._on_real_bars(out), int(self.at_sessions[first])
-        return Result(self.real, out, x.capital, first, x.venue.maker, x.venue.taker)
+        return Result(self.real, out, x.capital, first, x.venue.maker, x.venue.taker, x.bars.offsets)
 
     @classmethod
     def simulate(cls, data: MarketData, *strategies: Chain | Step, **named: Any) -> Result | Results:
@@ -144,6 +144,8 @@ class Simulator:
         tactic = strategy.execution
         if tactic is None:
             raise ValueError("the strategy has no `execution`: Ladder, Market or Limit")
+        if strategy.hedge is not None and not tactic.hedges:
+            raise NotImplementedError(f"hedge(...) is built with market(...) so far, not {tactic.called}(...)")
         rules = tactic.rules(self, strategy)
         stop = data.grid[-1] + 1 if s.stop is None else self._time(s.stop)
         open_at, open_on, enter_on, after_at, after_on = self._entry_decisions(strategy, stop)
@@ -268,7 +270,7 @@ class Simulator:
         if at is None:
             return -1, np.zeros(n, dtype=np.bool_), np.ones(n, dtype=np.bool_), after_at, after_on
         first, last = int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1
-        fires = np.unique(np.concatenate([Times.between(t, first, last) for t in at.times]))
+        fires = np.unique(np.concatenate([Times.between(t, first, last, at.tz) for t in at.times]))
         k = (fires - data.grid[0]) // data.bar_ns
         into = fires - data.grid[k]
         open_at, open_on, enter_on = -1, np.zeros(n, dtype=np.bool_), np.zeros(n, dtype=np.bool_)
@@ -298,17 +300,19 @@ class Simulator:
                     open_on[k[early & (fires < stop)]] = True
         return open_at, open_on, enter_on, after_at, after_on
 
-    def exit_arrays(self, blocks: list[tuple[Any, tuple[int, int]]]) -> dict[str, np.ndarray]:
+    def exit_arrays(self, blocks: list[tuple[Any, tuple[int, int]]], positions: bool = False) -> dict[str, np.ndarray]:
         """
         TimeExit and Exit blocks of `blocks` as the arrays the engine's risk checks read (jet.engine.risk).
 
           1. `blocks` are risk blocks with their sides, as `Risk.sides` gives them. Other kinds of block are left out.
           2. TimeExit blocks closing part of the position come first, then those closing all of it, each in the order
              written.
+          3. With `positions`, Exit blocks over position values are left out: the tactic reads them from
+             `position_exits`.
         """
         data = self.data
         times = sorted(((b, x) for b, x in blocks if isinstance(b, TimeExit)), key=lambda bx: bx[0].part >= 1.0)
-        exits = [(b, x) for b, x in blocks if isinstance(b, Exit)]
+        exits = [(b, x) for b, x in blocks if isinstance(b, Exit) and not (positions and self.reads_position(b.when))]
         return dict(
             time_after=np.array([b.after.ns for b, _ in times], dtype=np.int64),
             time_part=np.array([b.part for b, _ in times], dtype=np.float64),
@@ -320,6 +324,57 @@ class Simulator:
             exit_block=np.array([-1 if b.block is None else b.block.ns for b, _ in exits], dtype=np.int64),
             exit_side=np.array([x for _, x in exits], dtype=np.int64).reshape(len(exits), 2),
         )
+
+    # - comparisons as position_exits codes them, and each one's mirror (x op y is y mirror x)
+    COMPARISONS = {">=": 0, ">": 1, "<=": 2, "<": 3}
+    MIRRORED = {">=": "<=", ">": "<", "<=": ">=", "<": ">"}
+
+    def position_exits(self, blocks: list[tuple[Any, tuple[int, int]]]) -> dict[str, np.ndarray]:
+        """
+        The Exit blocks of `blocks` over position values, as the arrays of Market's rules (jet.engine.market).
+
+        Each is written `x op factor * position.open_price` (or the two sides the other way round), op one of >=, >, <=,
+        <, the factor a number, x an expression over market data. Gives x (blocks, bars, symbols), the comparison, the
+        factor, the block time and the sides.
+        """
+        data = self.data
+        parts = [(*self._position_condition(b), b, x) for b, x in blocks if isinstance(b, Exit) and self.reads_position(b.when)]  # fmt: skip
+        xs = [self.cached("position_x", (x,), lambda x=x: np.ascontiguousarray(self.full(x, np.float64).T)) for x, *_ in parts]  # fmt: skip
+        return dict(
+            pos_x=np.array(xs, dtype=np.float64).reshape(len(parts), data.bars, data.n_symbols),
+            pos_op=np.array([self.COMPARISONS[op] for _, op, *_ in parts], dtype=np.int64),
+            pos_factor=np.array([f for _, _, f, *_ in parts], dtype=np.float64),
+            pos_block=np.array([-1 if b.block is None else b.block.ns for *_, b, _ in parts], dtype=np.int64),
+            pos_side=np.array([x for *_, x in parts], dtype=np.int64).reshape(len(parts), 2),
+        )
+
+    def _position_condition(self, block: Exit) -> tuple[Expr, str, float]:
+        """
+        An Exit's `when` over the open price split into (x, op, factor), read as `x op factor * position.open_price`.
+        """
+        match block.when:
+            case Binary(op=op, left=left, right=right) if op in self.COMPARISONS:
+                if (f := self.open_price_factor(right)) is not None and not self.reads_position(left):
+                    return left, op, f
+                if (f := self.open_price_factor(left)) is not None and not self.reads_position(right):
+                    return right, self.MIRRORED[op], f
+        raise NotImplementedError(f"{block.label()}({block.when!r}): over position values, x >= factor * position.open_price (or >, <=, <) is built so far")  # fmt: skip
+
+    @staticmethod
+    def open_price_factor(e: Expr) -> float | None:
+        # - f for `f * position.open_price`, `position.open_price * f` or `position.open_price` (1.0)
+        match e:
+            case PositionValue(name="open_price"):
+                return 1.0
+            case Binary(op="*", left=PositionValue(name="open_price"), right=Const(value=f)):
+                return float(f)
+            case Binary(op="*", left=Const(value=f), right=PositionValue(name="open_price")):
+                return float(f)
+        return None
+
+    @staticmethod
+    def reads_position(e: Expr) -> bool:
+        return any(isinstance(n, PositionValue) for n in e.nodes())
 
     def universe_rows(self, strategy: Slots) -> np.ndarray:
         return self.cached("universe", (strategy.universe,), lambda: self._universe(strategy.universe).T.copy())
@@ -341,7 +396,8 @@ class Simulator:
         The universe without the rows delisted within a day of each universe change, as Qubx's set_universe leaves them
         out (DelistingDetector, delisting_check_days=1; Dmitry, 2026-12-10).
 
-          1. The changes: the times of the universe's .at(...) schedules and a Top's rebuilds, else the run's first bar.
+          1. The changes: the times of the universe's .at(...) schedules, a Top's rebuilds and a dated set's dates, else
+             the run's first bar.
           2. A change at time T applies from the bar T falls in until the next change. A row delisted at or before
              T + 1 day is out under it.
           3. Rows with no Instrument, or not delisted, are kept.
@@ -357,6 +413,8 @@ class Simulator:
                     times += n.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1).tolist()
                 case Top():
                     times += [t.value for t in n.lists]
+                case Dated():
+                    times += list(n.times)
         changes = np.unique(np.array(times or [int(data.grid[first])], dtype=np.int64))
         j = np.searchsorted(changes, data.grid + data.bar_ns, side="left") - 1
         when = changes[np.maximum(j, 0)]
@@ -403,8 +461,8 @@ class Simulator:
         """
         An Exit's `when`, as (bars, symbols).
         """
-        if any(isinstance(n, PositionValue) for n in block.when.nodes()):
-            raise NotImplementedError(f"{block.label()}(when=...) over position values is not built in the engine yet")
+        if self.reads_position(block.when):
+            raise NotImplementedError(f"{block.label()}(when=...) over position values is built with market(...) so far")  # fmt: skip
 
         def compute() -> np.ndarray:
             return np.ascontiguousarray(self.full(block.when, np.bool_).T)
@@ -460,6 +518,8 @@ class Simulator:
                 self.data, universe, first, tuple(self.data.symbols.index(c) for c in s.instruments), offsets,
                 self._universe_at(strategy), self._warmup_ns(), self.decide_at(), indicators,
             )  # fmt: skip
+            if strategy.universe is not None:
+                ev.hold(strategy.universe, universe)
             self._cache[key] = ((strategy.universe, *indicators), ev)
         return self._cache[key][1]
 

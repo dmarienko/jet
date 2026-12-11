@@ -49,8 +49,12 @@ universe >> entry_by(...)                              # - a universe starts a c
    at their last close (their warmup history's), and not those that just left. Such a decision reads the bar before's
    market data, and the sets and `.at(...)` values as they stand at its time: `x.sum(across="symbols")` over a
    universe set at 06:00:00 sums over that universe at 06:00:01 (tests/test_universe_order.py).
-   Not built: Qubx's "wait_for_change" also lets a leaving symbol go, closing its position, when the strategy sends
-   it a signal; jet's tactics still trade such a signal.
+   Methods across the universe's rows (`x.rank(across="symbols")`, `count`, `median`, ...) work over the universe as
+   the run applies it, the rows delisted within a day of a change left out, as a Qubx strategy's ctx.instruments
+   (jet.evaluation.Evaluation.hold; tests/test_universe_delisting_rows.py).
+   With `market(...)`, any signal to a symbol waiting to leave closes its position and the symbol leaves, as Qubx's
+   "wait_for_change" does (Dmitry, 2026-12-10; tests/test_universe_order.py). The other tactics are not checked for
+   it.
 4. `.at(schedule)` over market data: at a time inside bar k, the value of the last bar closed by then (bar k at its
    last second, else bar k - 1), held from bar k on; a non-number keeps the value before.
 5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (Dmitry: the last rate paid, held on every
@@ -127,6 +131,71 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    reading "1d" as 24 h. Daily rows: below.
 
 
+## Built from canvas E25-E28 (cases 4a / 4b), the parts the canvas states, 2026-12-10
+
+1. `stops(...) * FixedRisk(risk, max_leverage=)`: each entry stop is sized from the distance between its level and the
+   exit stop's level at its decision, as Qubx's FixedRiskSizer: min(equity x risk / |stop / level - 1|, max_leverage x
+   equity) / level, the cap as the sizer's max_allowed_position; no exit stop, no entry. `market(side *
+   FixedRisk(..., max_leverage=))` caps the same way (canvas E30; tests/test_market.py, test_leverage_cap_equal_to_qubx).
+2. `exit_by(stop(level))` with `stops(...)`, `level` an expression over market data (or by side): a stop order closing
+   the position, placed at the entry's fill at the level taken at the entry's decision, unless the quote has already
+   reached it; `after` / `when` closing first cancel it. Checked against Qubx (tests/test_stops.py, TestRiskStops: 24
+   entries, 21 closed by the stop, 3 by time; without the cap jet's fills differ).
+3. `at(..., tz=)`: the entry decisions' times read on a time zone's clock, or one shifted by whole hours
+   (`tz="America/New_York+7h"`, canvas E27's clock); a time a daylight-saving jump skips moves to the first time after
+   it. Checked against Qubx over the US change of 2024-03-10 (tests/test_at_tz.py).
+4. `x.at(schedule, after="open")`: taken after its bar's first update, reading that bar's open (an after-open
+   decision's view); a decision before the first update does not see it. Checked against Qubx (tests/test_held_after_open.py;
+   without `after="open"` the fills differ).
+
+Not built from those nodes (questions for Dmitry): `schedule(..., tz=)` and `between_time` on a shifted clock,
+`groupby("date")` on a clock, `stop(position.open_price * f)` with `stops(...)`, `U.fees(points=)`, 1-minute bars on a
+session calendar (4a's ATR on daily session bars and its "09:30" in the row's calendar).
+
+## Agreed (Dmitry, 2026-12-11) and built: a hedge row, holding a quantity, exits over the open price
+
+```python
+universe >> at("@23:59:59") >> entry_by(market(iff(short, -1) * FixedLeverage(0.05, hold_qty=True)))
+         >> hedge(U["BTCUSDT"], ratio=1.0)
+         >> exit_by(when(unlocked) | when(c >= 1.30 * position.open_price))
+```
+
+1. `hedge(row, ratio)`: when an entry sets a leg's target, the leg holds -ratio x the target's dollars (at the entry's
+   quote) / the row's quote mid on the row, until the leg closes or gets a new target. At each decision the row is
+   traded to the sum over the legs in one market order, after the legs' orders, as Qubx's `set_target_position` sends
+   it (the gap checked against the minimum size before the order rounds it). The row is left out of the entries and
+   exits. Checked against a Qubx strategy sending the same orders (tests/test_hold_and_hedge.py, TestHedge; with ratio
+   0.4 in jet the fills differ).
+2. `FixedLeverage(leverage, hold_qty=True)`: above. Checked against a Qubx strategy that emits no signal on a side
+   already held (TestHoldQty; without `hold_qty` jet's fills differ).
+3. `when(x op f * position.open_price)` with market: above. Checked against a Qubx strategy closing at 0.2 % from the
+   opening fill each minute (TestOpenPriceExit; at 0.15 %, 0.25 % or 0.3 % in jet the fills differ).
+
+## Agreed (Dmitry, 2026-12-11) and built: case 9's universe rule, halflife smoothing, the no-trade band
+
+```python
+universe = (r <= 40).at("@00:00:00").keep_while(r <= 50)       # - a member stays until its rank is over 50
+wts      = [1 / ic.ewm(halflife="90d").std() for ic in ics]
+universe >> entry_by(market(w * FixedLeverage(1.0), band=1.0, to_edge=True))
+```
+
+1. `x.at(schedule).keep_while(keep)`: at each time of the schedule, true where `x` is true, or where it was true at the
+   time before and `keep` is true now; held between (jet.runvalues.KeepWhile). Checked against a Qubx strategy
+   keeping the same members (tests/test_keep_while.py; with keep rank 1, i.e. no staying, the fills differ). Not the
+   case 9 reference's rule: its screened universe keeps incumbents within the
+   keep rank first, then fills with newcomers to exactly n; this one can hold more than n. Open question for Dmitry.
+2. `x.ewm(halflife="90d")`: pandas' ewm(halflife=..., adjust=True) mean, the halflife in the data's bars; `.std()` on
+   it is pandas' ewm std (bias=False), as the reference computes the IC volatility (
+   `s.ewm(halflife=..., min_periods=halflife // 4).std()`; its min_periods is not in the spelling).
+   `ewm(span=)` / `ewm(alpha=)` stay pandas' adjust=False. tests/test_methods.py.
+3. `market(target, band=b, to_edge=False)`: quantkit's BufferedPositionsTracker as the case 9 reference runs it. The average size is
+   the equity x (1 / annual volatility) / the universe's size / the close, the volatility ATR(10, sma) in % of the
+   daily bars at the bar before x sqrt(365); a target within b average sizes of the position is not traded (numpy's
+   isclose); outside, the position goes to the target, or with to_edge=True to the band's edge on its side
+   (the reference's edge mode). A target under one lot closes; a sign change does not skip the band.
+   Daily bars only so far. tests/test_band.py (to the target and to the edge; another width or the other mode in jet
+   gives other fills).
+
 ## Agreed (Dmitry, 2026-12-10) and built: "d" on daily bars of a session calendar
 
 Daily bars on real dates, rows with a session calendar (the Instrument's `calendar`, e.g. `MarketData(...,
@@ -201,6 +270,22 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
    - `perps` takes the venue as Qubx's lookup names it: `perps("BINANCE.UM")`.
    - `top` keeps its arguments: `blacklist=` (the sketch wrote `without=`).
    - `limit(Stagger(...))`, the staggered books, is a tactic the sketch did not have.
+4. `FixedLeverage(leverage, price="close", capital="before_exits")` (proposed by Kira 2026-12-11 for case 6; Dmitry
+   agreed to such a sizing, not yet to this spelling): the size at the bar's close (the quote's mid) instead of the
+   ask / bid, on the equity read before the decision's orders instead of after its closes. The defaults,
+   `price="quote"` and `capital="after_exits"`, are Qubx's FixedLeverageSizer. Checked against a Qubx strategy sizing
+   itself so (tests/test_sizing_at_close.py; with either default in jet the fills differ).
+5. For case 9's members (2026-12-11), as pandas names them:
+   - `min_count=` on `sum / mean / max / min / std / median(over=...)` and on `ewm(halflife=...)`: a window or a
+     smoothing with fewer values is NaN (pandas' min_periods). `median(over=...)` along time is new; `median(across=)`
+     is as before.
+   - `x.qcut(q, across="symbols")`: per bar, pandas' qcut(row, q, labels=False, duplicates="drop").
+   - `x.fillna(value)`: a NaN replaced by a number or an expression, as pandas' fillna (Dmitry asked for a shorter
+     `iff(x.isna(), 0.0, x)`, 2026-12-11; the name is pandas').
+   - Lake fields: `next_funding_rate` (the store's funding table's `funding_rate`: the rate the exchange shows for
+     its next payment, at the bar's end; `funding_rate` stays the last rate paid), `imbalance_bps_200_avg` and
+     `imbalance_ratio_bps_200_avg` (table `l2_imbalance_bps`). A catalog field can name its table column
+     (`Field.column`) when the two differ.
 
 ## Operators
 
@@ -223,6 +308,7 @@ A chain goes in this order, each step once. Steps in brackets are optional.
 | `[top(n, by=MarketCap(...), every=...)]` | the symbols traded at each time (no universe or top: every symbol of the data) |
 | `[at("HH:MM:SS", ...)]` | the times of day of the entry decisions (none: every bar's decision) |
 | `entry_by(tactic, max_entries=None, rank_by=None)` | the tactic, with its own signal and sizing; the most symbols held at once, and the order in which symbols take free places (ladder only so far) |
+| `[hedge(row, ratio=1.0)]` | one row held the other way against every leg the entries open, `ratio` times the leg's dollars (market only so far) |
 | `[exit_by(a \| b \| ...)]` | the exits that close open positions |
 | `[costs(U.fees(...) + funding())]` | the fees and funding charged |
 
@@ -241,7 +327,9 @@ The tactics, inside `entry_by(...)`:
   places, on the symbols of the highest rank first, and a resting first bid holds its place.
 - `market(side * FixedRisk(...))`, `market(side * InverseVolatility(...))` or `market(side * FixedLeverage(...))`: the
   side (+1 long, -1 short, 0 for no new target) times the sizing is the target. Trades the gap between the target and
-  the position at the market. FixedLeverage is Qubx's FixedLeverageSizer: side x leverage x equity / price.
+  the position at the market. FixedLeverage is Qubx's FixedLeverageSizer: side x leverage x equity / price. With
+  `FixedLeverage(leverage, hold_qty=True)` a position keeps its quantity to its exit: a signal on the side already held
+  sets no target, except at a decision where an exit's `when` holds (the signal's target replaces the exit there).
 - `limit(Stagger(books, leverage, ...))`: one limit order per decision towards the books' target.
 
 The exits, joined with `|` inside `exit_by(...)`:
@@ -250,13 +338,17 @@ The exits, joined with `|` inside `exit_by(...)`:
   take over `position.avg_price` rests until filled. A take at a price of the market data (e.g. `close + 0.5 * atr`)
   is placed again at each decision, at that decision's price.
 - `stop(price)`: a stop order, filled at its price.
-- `after("5d", part=1.0)`: sells at the close once the position is that old.
+- `after("5d", part=1.0)`: sells at the close once the position is that old. With market, an entry of the symbol at
+  that decision replaces the close (one order to its target) and the position's age restarts at it (Dmitry, 2026-12-11;
+  tests/test_market.py TestMarketExits).
 - `when(condition, block=None)`: sells at the close where the condition holds; checked only at some times with
   `& schedule(...)`, e.g. `when(cond & schedule("1h -1s"))` at each hour's last bar. New positions stay blocked for `block` after it held, the decision where it held included. With no `block`,
-  a new position may open at that decision.
+  a new position may open at that decision. With market, the condition may compare an expression with the open price:
+  `when(close >= 1.3 * position.open_price)` (also `>`, `<=`, `<`, the factor a number), the open price being the
+  price of the fill that opened the position, or of the entry that replaced an exit.
 - `by_side(long=..., short=...)`: exits for each side. Market reads one stop and one take per side here.
 
-The costs, added with `+` inside `costs(...)`: `U.fees(maker=..., taker=...)` (a set method; a set over more than one exchange, quote or market type raises), `funding()`.
+The costs, added with `+` inside `costs(...)`: `U.fees(maker=..., taker=...)` (a set method; a set over more than one exchange, quote or market type raises), `funding()`: each payment charged on the position at the quote standing at its time, also between a bar's updates on bars longer than the payments' spacing, as Qubx charges it at the position's last update price (tests/test_funding_between_updates.py).
 
 The entry decisions' times, `at(...)`:
 

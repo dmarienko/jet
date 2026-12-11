@@ -9,7 +9,7 @@ import pandas as pd
 
 from jet.data import MarketData
 from jet.engine.core import EngineOutput
-from jet.engine.exchange import Fill, Rare
+from jet.engine.exchange import Bars, Fill, Rare
 
 
 class Result:
@@ -25,6 +25,7 @@ class Result:
     maker: float  # - maker fee rate
     taker: float  # - taker fee rate
     output: EngineOutput  # - raw engine output the tables are built from
+    offsets: np.ndarray  # - times (ns) after a bar's open of the four price updates the run emulated per bar
     # - one row per fill: time, symbol, signed qty, price, fee, taker flag, tag (order type, e.g. "take") and level
     # - (ladder add level, or the side of a Market stop or take: 0 long, 1 short)
     fills: pd.DataFrame
@@ -35,8 +36,10 @@ class Result:
     _qubx: dict[tuple, Any]  # - Qubx TradingSessionResults made so far, by their settings
     _performance: dict[str, float] | None  # - Qubx's performance figures of the run, once computed
 
-    def __init__(self, data: MarketData, output: EngineOutput, capital: float, first: int = 0, maker: float = 0.0, taker: float = 0.0) -> None:  # fmt: skip
+    def __init__(self, data: MarketData, output: EngineOutput, capital: float, first: int = 0, maker: float = 0.0, taker: float = 0.0, offsets: np.ndarray | None = None) -> None:  # fmt: skip
         self.data = data
+        # - none given: Qubx's with its default 5 s indent
+        self.offsets = np.array(Bars.update_offsets(data.bar_ns, 5) if offsets is None else offsets, dtype=np.int64)
         self.capital = capital
         self.first = first
         self.maker = maker

@@ -76,6 +76,16 @@ class Instruments(Expr):
             raise TypeError(f"a set is added only to another set (the rows of both), not to {type(other).__name__}")
         return Union(other, self)
 
+    def select(self, n: int, by: Any, **options: Any) -> "Instruments":
+        """
+        The `n` rows chosen each day by `by`, largest first, with filters to join and to stay, held rows kept while
+        ranked within `stay_to`, and near-duplicates left out (jet.selection.Selection), e.g.
+        P.select(40, by=P.capitalization, join=newcomer, stay=incumbent, stay_to=50, distinct=0.5).
+        """
+        from jet.selection import Selection
+
+        return Selection(self, (), (), n=n, by=Expr.wrap(by), **options)
+
     def fees(self, maker: float, taker: float) -> Any:
         """
         Fee rates of this set's instruments: costs(U.fees(maker=0.0002, taker=0.0005) + funding()). A set over more

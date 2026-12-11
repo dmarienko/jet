@@ -39,20 +39,34 @@ class Expr:
         """
         raise NotImplementedError
 
-    def __call__(self, data: Any) -> pd.DataFrame:
+    def __call__(self, data: Any, at: str | None = None) -> pd.DataFrame:
         """
         The value on loaded market data as a run evaluates it, every row of the data in the universe: Qubx indicators,
         bars of other timeframes, values held from schedules. A table of the data's bars by symbol, e.g.
         ta.ema(portfolio.close, 13)(data).
+
+        With `at`, a time just after a bar's open (as at("@00:01") in a chain), as the decision at that time reads it:
+        the row of a bar holds what its decision reads, the bar before's values, records (market caps, funding) and sets
+        as of the decision's time. The rows run from the data's second bar to the bar after its last.
         """
+        from jet.evaluation import BeforeOpenView
         from jet.indicators import Qubx, QubxOutput, TakerImbalance
+        from jet.schedules import Times
         from jet.simulation import SimulationSettings, Simulator
         from jet.slots import Slots
 
         ev = Simulator(data, SimulationSettings()).evaluation(Slots())
         ev.need(tuple({id(n): n for n in self.nodes() if isinstance(n, (Qubx, QubxOutput, TakerImbalance))}.values()))
-        v = np.broadcast_to(np.asarray(ev.value(self)), (data.n_symbols, data.bars))
-        return pd.DataFrame(v.T, index=pd.to_datetime(data.grid), columns=list(data.symbols))
+        shape, index = (data.n_symbols, data.bars), pd.to_datetime(data.grid)
+        if at is None:
+            return pd.DataFrame(np.broadcast_to(np.asarray(ev.value(self)), shape).T, index=index, columns=list(data.symbols))  # fmt: skip
+        fires = Times.between(at, int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1)
+        into = set(((fires - data.grid[0]) % data.bar_ns).tolist())
+        if len(into) != 1 or next(iter(into)) >= ev.offsets[0]:
+            raise NotImplementedError(f"{self!r}(data, at={at!r}): one time into every bar, before the bar's first update, is built")  # fmt: skip
+        v = np.broadcast_to(np.asarray(BeforeOpenView(ev, into.pop()).value(self)), shape)
+        # - index k of the view is the decision of bar k + 1: the rows run from the second bar to the day after the last
+        return pd.DataFrame(v.T, index=pd.to_datetime(data.grid + data.bar_ns), columns=list(data.symbols))
 
     def children(self) -> tuple["Expr", ...]:
         return ()
@@ -503,11 +517,16 @@ class Expr:
     def rows_of(x: "Expr") -> "Expr | None":
         """
         The set an expression's fields are read off (None when it reads none). Fields read off two sets raise an error.
-        Fields inside the set itself are not counted: universe.close reads universe, not the set it was ranked in.
+        Fields inside a set are not counted: universe.close reads universe, not the set it was ranked in, and in
+        iff(universe, x) the set universe is a condition, its own fields not read by x.
         """
+        from jet.sets import Instruments
+
         found: list[Expr] = []
 
         def walk(node: Expr) -> None:
+            if isinstance(node, Instruments):
+                return
             if isinstance(node, (Column, Ohlc, Age, InstrumentField)):
                 if node.rows is not None and not any(node.rows is r for r in found):
                     found.append(node.rows)

@@ -290,11 +290,27 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
      (Dmitry, 2026-12-11).
    - `x.diff(length)`: as pandas' diff, the length a time as for `lag` (Dmitry, 2026-12-11); pandas' pct_change is
      `x.ret(length)`.
+   - `expr(data, at="@00:01")`: the value as the decision at that time just after each bar's open reads it (the bar
+     before's values, records and sets as of then), a row per decision's bar from the data's second bar to the bar
+     after its last. Without `at`, as before: the whole bar's values.
 6. A bar's value (open, high, low, close, volumes) is NaN on a bar where the symbol has no data, as in a pandas panel;
    `x.ffill()` carries the last one. The funding rate and the market cap hold their last record. Until 2026-12-11 jet
    carried every field's last value over such bars (Dmitry, 2026-12-11). Without the carry
    no reference run moves (the parity runs and cases 1, 2, 3, 6), and case 9's weights equal its reference's
    (tests/test_no_bar.py).
+7. `P.select(n, by, join=, stay=, stay_to=, distinct=, over="60d", residual=True, after="30d", returns=,
+   read_at="@00:01")` (Dmitry asked for a selector separate from `top`, with filters given by the user, 2026-12-11;
+   the argument names are mine): a dated set chosen day by day from P's rows, as case 9's reference
+   chooses its universe. Each decision ranks the rows by `by`, largest first, among those passing `join` (or `stay`
+   for a row held the day before); with `distinct`, a row among the first 3n whose correlation of returns over `over`
+   (less each row's beta to the equal-weight mean, when `residual`) with a larger row kept is over `distinct` is left
+   out, from `after` into the data; held rows keep their seat while ranked within `stay_to`, the rest go by rank.
+   Values are read as the decision at `read_at` reads them (the bar before's). `rule.on(data)` gives the members
+   chosen on `data` as a dated set, to trade on other data (case 9 chooses across every perp and loads the fields of
+   the ones ever chosen). Case 9: equal to its reference's choice on all 2,934 days (tests/test_select.py).
+8. A set inside an expression as a condition, `iff(S, x)`, is not a set the expression's values are read off or
+   ranked across: `iff(S, x).rank(across="symbols")` ranks across x's set (tests/test_methods.py
+   TestSetAsCondition).
 
 ## Operators
 

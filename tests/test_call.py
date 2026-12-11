@@ -33,3 +33,16 @@ class TestCall:
         got = ta.ema(U["BTCUSDT", "ETHUSDT"].close, 13)(four_hour_bars())
         # - known from the period's bars on; the last bar has no decision
         assert got.iloc[20:-1].notna().all().all() and got.iloc[-1].isna().all()
+
+
+class TestCallAt:
+    def test_a_decision_just_after_the_open_reads_the_bar_before(self) -> None:
+        c = np.vstack([np.arange(6) + 100.0, np.arange(6) + 50.0])
+        one = np.ones(2)
+        data = MarketData("2024-03-01", "1d", ["BTCUSDT", "ETHUSDT"], c, c, c, c, 0.1 * one, 0.001 * one, 0.001 * one, 5 * one, exchange="BINANCE.UM")  # fmt: skip
+        p = U["BTCUSDT", "ETHUSDT"]
+        whole, early = p.close(data), p.close(data, at="@00:01")
+        # - the row of day k: the whole bar's own close, or what the decision at its 00:01 reads (day k - 1's close)
+        np.testing.assert_array_equal(whole["BTCUSDT"].to_numpy(), c[0])
+        np.testing.assert_array_equal(early["BTCUSDT"].to_numpy(), c[0])
+        assert early.index[0] == whole.index[1] and early.index[-1] == whole.index[-1] + pd.Timedelta(1, "D")

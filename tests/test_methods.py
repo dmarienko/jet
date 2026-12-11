@@ -299,3 +299,15 @@ class TestDiffAndRet:
         np.testing.assert_allclose(ev.value(a.diff("1d")), frame.diff().to_numpy().T, rtol=1e-12)
         np.testing.assert_allclose(ev.value(a.diff("3d")), frame.diff(3).to_numpy().T, rtol=1e-12)
         np.testing.assert_allclose(ev.value(a.ret("1d")), frame.pct_change(fill_method=None).to_numpy().T, rtol=1e-12)
+
+
+class TestSetAsCondition:
+    def test_a_set_used_as_a_condition_is_not_a_set_its_fields_are_ranked_across(self):
+        # - V is narrowed by a field of another set, W; iff(V, x) ranks x across the rows x's fields are read off (U)
+        x = walk(4, 10)
+        ev = evaluated(x)
+        W = exchanges.perps("BINANCE.UM", quoted=None)
+        V = W[W.base.isin(["BTC", "ETH"])]
+        got = ev.value(iff(V, U.close).rank(across="symbols"))
+        frame = pd.DataFrame(np.where(np.isin(np.arange(4), [0, 1, 2])[:, None], x, np.nan).T)  # - BTCUSDT, BTCUSDC, ETHUSDT
+        np.testing.assert_allclose(got, frame.rank(axis=1).to_numpy().T)

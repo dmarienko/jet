@@ -186,6 +186,12 @@ class Expr:
         """
         return self / Lag(self, length) - 1
 
+    def diff(self, length: str) -> "Expr":
+        """
+        As pandas' diff: the value minus its value `length` earlier. NaN where either is NaN.
+        """
+        return self - Lag(self, length)
+
     def median(self, over: str | None = None, across: str | None = None, min_count: int | None = None) -> "Expr":
         """
         Median of the values there are: along time per row over the last `over` (median("90d")), or per bar across

@@ -287,3 +287,15 @@ class TestWinsorize:
         want = frame.clip(lower=frame.quantile(0.05, axis=1), upper=frame.quantile(0.95, axis=1), axis=0).to_numpy().T
         np.testing.assert_allclose(got, want, rtol=1e-12)
         assert (got != x)[~np.isnan(x)].any()         # - some values were clipped
+
+
+class TestDiffAndRet:
+    def test_as_pandas_on_daily_bars_with_a_gap(self):
+        x = walk(4, 12)
+        x[2, 5] = np.nan
+        ev = evaluated(x, start="2024-03-01", timeframe="1d")
+        frame = pd.DataFrame(x.T)
+        a = Array(x, "x")
+        np.testing.assert_allclose(ev.value(a.diff("1d")), frame.diff().to_numpy().T, rtol=1e-12)
+        np.testing.assert_allclose(ev.value(a.diff("3d")), frame.diff(3).to_numpy().T, rtol=1e-12)
+        np.testing.assert_allclose(ev.value(a.ret("1d")), frame.pct_change(fill_method=None).to_numpy().T, rtol=1e-12)

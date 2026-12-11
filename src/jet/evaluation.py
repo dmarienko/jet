@@ -74,6 +74,9 @@ class Evaluation:
         self._values = {}
         self._qubx = {}
         self._kept = {}
+        # - while one expression is evaluated: the values of the nodes inside it that more than one node uses
+        self._shared: dict[int, Any] | None = None
+        self._uses: dict[int, int] | None = None
         self._age = None
         self._coarse = {}
         # - (timeframe ns, symbol) of the bars this Evaluation is for, when it is one made by coarse(); None otherwise
@@ -159,6 +162,15 @@ class Evaluation:
         hit = self._kept.get(id(expr))
         if hit is not None:
             return hit[1]
+        if self._shared is None:
+            # - a top-level read: a node used by several others is computed once for it, then let go
+            self._shared, self._uses = {}, Evaluation._uses_of(expr)
+            try:
+                return self.value(expr, keep)
+            finally:
+                self._shared = self._uses = None
+        if id(expr) in self._shared:
+            return self._shared[id(expr)]
         key = self.timeframe_of(expr)
         own = key is not None and (key[0].ns, key[1]) == self.series_of
         if key is not None and not own and (key[0].ns != self.data.bar_ns or key[1] is not None):
@@ -170,7 +182,20 @@ class Evaluation:
             value = expr.evaluate(self)
         if keep or isinstance(expr, self.KEPT):
             self._kept[id(expr)] = (expr, value)
+        elif self._uses.get(id(expr), 0) > 1:
+            self._shared[id(expr)] = value
         return value
+
+    @staticmethod
+    def _uses_of(expr: Expr) -> dict[int, int]:
+        """
+        For each node inside `expr`, the number of nodes that have it as a child.
+        """
+        uses: dict[int, int] = {}
+        for node in expr.nodes():
+            for child in node.children():
+                uses[id(child)] = uses.get(id(child), 0) + 1
+        return uses
 
     @staticmethod
     def timeframe_of(expr: Expr) -> Any:

@@ -288,6 +288,8 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
      (`Field.column`) when the two differ.
    - `x.winsorize(q, across="symbols")`: per bar, values clipped at their q and 1 - q quantiles across the set's rows
      (Dmitry, 2026-12-11).
+   - `x.diff(length)`: as pandas' diff, the length a time as for `lag` (Dmitry, 2026-12-11); pandas' pct_change is
+     `x.ret(length)`.
 6. A bar's value (open, high, low, close, volumes) is NaN on a bar where the symbol has no data, as in a pandas panel;
    `x.ffill()` carries the last one. The funding rate and the market cap hold their last record. Until 2026-12-11 jet
    carried every field's last value over such bars (Dmitry, 2026-12-11). Without the carry

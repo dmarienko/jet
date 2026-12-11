@@ -57,6 +57,6 @@ class TestMarksBetweenUpdates:
         qlog = q.portfolio_log[cols]
         # - the open, the low, the high and the close of each day are all in Qubx's log
         assert qlog.index.strftime("%H:%M").isin(["00:05", "11:00", "13:00", "23:50"]).sum() >= 4 * 10
-        jlog = j.portfolio_log[cols].reindex(qlog.index + pd.Timedelta("5min")).set_axis(qlog.index)
+        jlog = j.portfolio_log[cols].reindex(qlog.index + pd.Timedelta(5, "min")).set_axis(qlog.index)
         pd.testing.assert_frame_equal(jlog, qlog, check_dtype=False, check_freq=False)
         assert j.performance()["mdd_usd"] == q.performance()["mdd_usd"]

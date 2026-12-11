@@ -15,6 +15,7 @@ from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializ
 from qubx.trackers.sizers import FixedLeverageSizer
 
 from jet import Chain, FixedLeverage, after, at, costs, entry_by, exchanges, exit_by, funding, iff, market
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")
 
@@ -58,7 +59,7 @@ class FundingJustPaid(IStrategy):
 
     def _exit(self, ctx: IStrategyContext) -> None:
         now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
-        due = [i for i, t in self._opened.items() if now - t >= pd.Timedelta(self.hold).value]
+        due = [i for i, t in self._opened.items() if now - t >= pd.Timedelta(Length.of(self.hold).ns, "ns").value]
         if due:
             ctx.emit_signal([i.signal(ctx, 0.0) for i in due])
 

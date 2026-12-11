@@ -22,6 +22,7 @@ from qubx.core.basics import DataType, Deal, Instrument, Order
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
 from jet import Array, Chain, after, costs, entry_by, exit_by, ladder, position, take, exchanges
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 
@@ -156,7 +157,7 @@ class PlannedLadder(IStrategy):
 
     def _run(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder, now: int) -> None:
         age = now - x.started
-        if not x.half_done and age >= pd.Timedelta(self.half_after).value:
+        if not x.half_done and age >= pd.Timedelta(Length.of(self.half_after).ns, "ns").value:
             x.half_done = True
             held = ctx.get_position(i).quantity
             for k in range(len(self.levels)):
@@ -168,7 +169,7 @@ class PlannedLadder(IStrategy):
             self._send(ctx, i, -held * 0.5, None, ("sell", 0))
             if not x.on:
                 return
-        if age >= pd.Timedelta(self.all_after).value:
+        if age >= pd.Timedelta(Length.of(self.all_after).ns, "ns").value:
             ctx.cancel_orders(i)
             self._send(ctx, i, -ctx.get_position(i).quantity, None, ("sell", 0))
             return
@@ -251,7 +252,7 @@ class TestLadder:
         Decision times (ns, one second before a bar's end) and symbols where the entry holds.
         """
         day = pd.Timestamp(self.panel.start)
-        at = lambda hm: day + pd.Timedelta(hours=int(hm.split(":")[0]), minutes=int(hm.split(":")[1]), seconds=59)  # noqa: E731
+        at = lambda hm: day + pd.Timedelta(3600 * int(hm.split(":")[0]) + 60 * int(hm.split(":")[1]) + 59, "s")  # noqa: E731
         out = set()
         for s, a, b in self.entries:
             for t in pd.date_range(at(a), at(b), freq="1min"):

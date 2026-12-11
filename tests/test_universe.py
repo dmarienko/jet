@@ -134,7 +134,7 @@ class TestRebuilds:
         for k, t in enumerate(pd.DatetimeIndex(grid)):
             # - the Sunday on or before the bar's day (Sunday is weekday 6), or the month's first day
             rebuilt = (
-                t.normalize() - pd.Timedelta(days=(t.weekday() + 1) % 7) if weekly else t.normalize().replace(day=1)
+                t.normalize() - pd.Timedelta((t.weekday() + 1) % 7, "D") if weekly else t.normalize().replace(day=1)
             )
             assert sorted(np.array(symbols)[got[:, k]]) == sorted(by_day[rebuilt]), (t, rebuilt)
             differs += set(by_day[t.normalize()]) != set(by_day[rebuilt])

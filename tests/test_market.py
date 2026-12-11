@@ -116,7 +116,7 @@ class TestMarket:
         Side per decision time (ns, the bar's last second) and symbol.
         """
         day = pd.Timestamp(self.panel.start)
-        return {(int((day + pd.Timedelta(hours=h, minutes=m, seconds=59)).value), s): x for h, m, s, x in self.plan}
+        return {(int((day + pd.Timedelta(3600 * h + 60 * m + 59, "s")).value), s): x for h, m, s, x in self.plan}
 
     def jet_strategy(self, cap: float = 0.0) -> Chain:
         p = self.panel
@@ -239,7 +239,7 @@ class TestMarketExits:
     exits = ((9, 15, "ETHUSDT", (1, 1)), (12, 30, "BTCUSDT", (1, 0)), (17, 0, "ETHUSDT", (1, 1)))
 
     def at(self, h: int, m: int) -> int:
-        return int((pd.Timestamp(self.panel.start) + pd.Timedelta(hours=h, minutes=m, seconds=59)).value)
+        return int((pd.Timestamp(self.panel.start) + pd.Timedelta(3600 * h + 60 * m + 59, "s")).value)
 
     def qubx_strategy(self) -> PlannedWithExits:
         return PlannedWithExits(

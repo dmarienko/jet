@@ -83,7 +83,7 @@ class MarketCap:
         """
         How far before a day the cap records are read.
         """
-        return pd.Timedelta(days=max(self.lookback_days, max(self.stamps, self.clean_stamps) + self.margin_days))
+        return pd.Timedelta(max(self.lookback_days, max(self.stamps, self.clean_stamps) + self.margin_days), "D")
 
     def table(self, caps: pd.DataFrame) -> pd.DataFrame:
         """
@@ -189,12 +189,12 @@ class RebuildTimes:
         """
         match self.unit:
             case "d":
-                return day - pd.Timedelta(days=(day - self.EPOCH).days % self.count)
+                return day - pd.Timedelta((day - self.EPOCH).days % self.count, "D")
             case "w":
                 # - week 0 starts on the first rebuild day on or after EPOCH
-                first = self.EPOCH + pd.Timedelta(days=(self.weekday - self.EPOCH.weekday()) % 7)
+                first = self.EPOCH + pd.Timedelta((self.weekday - self.EPOCH.weekday()) % 7, "D")
                 weeks = (day - first).days // 7
-                return first + pd.Timedelta(weeks=weeks - weeks % self.count)
+                return first + pd.Timedelta(weeks - weeks % self.count, "W")
             case _:
                 months = (day.year - self.EPOCH.year) * 12 + day.month - 1
                 months -= months % (self.count * self.MONTHS[self.unit])
@@ -209,9 +209,9 @@ class RebuildTimes:
         start = self.period_of(pd.Timestamp(first).normalize())
         match self.unit:
             case "d":
-                step = pd.Timedelta(days=self.count)
+                step = pd.Timedelta(self.count, "D")
             case "w":
-                step = pd.Timedelta(weeks=self.count)
+                step = pd.Timedelta(self.count, "W")
             case _:
                 step = pd.DateOffset(months=self.count * self.MONTHS[self.unit])
         out = []
@@ -327,7 +327,7 @@ class Top(Expr, Step):
         rebuild day of the period `first` falls in.
         """
         day = self.rebuilds.times(first, first)[0].normalize()
-        return day - max(self.by.span, pd.Timedelta(self.history.ns))
+        return day - max(self.by.span, pd.Timedelta(self.history.ns, "ns"))
 
     def pick(self, table: pd.DataFrame, daily: dict[str, tuple[np.ndarray, np.ndarray]], day: pd.Timestamp, now: pd.Timestamp) -> list[str] | None:  # fmt: skip
         """
@@ -353,7 +353,7 @@ class Top(Expr, Step):
             i = min(by_asset[asset], key=lambda x: (x.base != asset, x.symbol))
             if not self._has_history(daily.get(i.symbol), now):
                 continue
-            if i.listed_at is not None and pd.Timestamp(i.listed_at).tz_localize(None) > now - pd.Timedelta(self.min_age.ns):  # fmt: skip
+            if i.listed_at is not None and pd.Timestamp(i.listed_at).tz_localize(None) > now - pd.Timedelta(self.min_age.ns, "ns"):  # fmt: skip
                 continue
             if i.symbol.upper().count("USD") >= 2 or i.asset.upper() in self.blacklist:
                 continue

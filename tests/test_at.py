@@ -16,6 +16,7 @@ from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializ
 from qubx.trackers.sizers import FixedLeverageSizer
 
 from jet import Array, Chain, FixedLeverage, after, at, costs, entry_by, exit_by, market, exchanges
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 
@@ -57,7 +58,7 @@ class PlannedHours(IStrategy):
 
     def _exit(self, ctx: IStrategyContext) -> None:
         now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
-        due = [i for i, t in self._opened.items() if now - t >= pd.Timedelta(self.hold).value]
+        due = [i for i, t in self._opened.items() if now - t >= pd.Timedelta(Length.of(self.hold).ns, "ns").value]
         if due:
             ctx.emit_signal([i.signal(ctx, 0.0) for i in due])
 
@@ -72,7 +73,7 @@ class TestAt:
         """
         rng = np.random.default_rng(5)
         p = self.panel
-        times = [t for t in p.grid + pd.Timedelta("1s") if t.minute == 0 and t.hour in self.hours]
+        times = [t for t in p.grid + pd.Timedelta(1, "s") if t.minute == 0 and t.hour in self.hours]
         times = [t for t in times if t >= pd.Timestamp(p.run_from)]
         plan = {}
         for t in times:

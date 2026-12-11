@@ -2,6 +2,7 @@
 Lengths of time, written as strings ("1m", "24h", "5d") and parsed once, when the object that holds them is made.
 """
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,7 +62,10 @@ class Length:
 
     @staticmethod
     def _ns(text: str) -> int:
-        return int(convert_tf_str_td64(text) // np.timedelta64(1, "ns"))
+        with warnings.catch_warnings():
+            # - Qubx sums the parts from a bare 0, which numpy 2.5 deprecates; the sum is the same
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return int(convert_tf_str_td64(text) // np.timedelta64(1, "ns"))
 
     @classmethod
     def _readable(cls, text: str) -> bool:

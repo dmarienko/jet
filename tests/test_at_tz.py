@@ -17,6 +17,7 @@ from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializ
 from qubx.trackers.sizers import FixedLeverageSizer
 
 from jet import Chain, FixedLeverage, after, at, costs, entry_by, exchanges, exit_by, iff, market
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")
 
@@ -40,9 +41,7 @@ class NewYorkOpen(IStrategy):
         self._opened: dict = {}
 
     def on_event(self, ctx: IStrategyContext, event) -> list:
-        now = pd.Timestamp(ctx.time()).tz_localize("UTC").tz_convert("America/New_York") + pd.Timedelta(
-            hours=self.shift
-        )
+        now = pd.Timestamp(ctx.time()).tz_localize("UTC").tz_convert("America/New_York") + pd.Timedelta(self.shift, "h")
         if (now.hour, now.minute) != (self.hour, self.minute):
             return []
         # - at second 1 Qubx's series already holds the minute's new bar: the last whole one is [1]
@@ -62,7 +61,7 @@ class NewYorkOpen(IStrategy):
 
     def _exit(self, ctx: IStrategyContext) -> None:
         now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
-        due = [i for i, t in self._opened.items() if now - t >= pd.Timedelta(self.hold).value]
+        due = [i for i, t in self._opened.items() if now - t >= pd.Timedelta(Length.of(self.hold).ns, "ns").value]
         if due:
             ctx.emit_signal([i.signal(ctx, 0.0) for i in due])
 

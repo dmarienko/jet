@@ -20,6 +20,7 @@ from qubx.core.basics import DataType, Deal, Instrument, Order
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
 from jet import Array, Chain, after, costs, entry_by, exchanges, exit_by, ladder, take, when
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 close = U.close
@@ -68,7 +69,7 @@ class PlannedRanked(IStrategy):
         for i, x in self._symbols.items():
             if not x.on:
                 continue
-            if now - x.started >= pd.Timedelta(self.hold).value:
+            if now - x.started >= pd.Timedelta(Length.of(self.hold).ns, "ns").value:
                 ctx.cancel_orders(i)
                 ctx.trade(i, -ctx.get_position(i).quantity)
                 continue
@@ -133,7 +134,7 @@ class TestRankedLadder:
         """
         rng = np.random.default_rng(3)
         p = self.panel
-        decided = p.grid + pd.Timedelta("59s")
+        decided = p.grid + pd.Timedelta(59, "s")
         start = decided >= pd.Timestamp(p.run_from)
         plan, exits = {}, set()
         for s in p.symbols:

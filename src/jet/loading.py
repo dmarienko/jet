@@ -139,7 +139,7 @@ class Loader:
         if self.caps and not isinstance(self.universe, Top):
             if self.aux is None:
                 raise ValueError("load(..., caps=True) reads the market caps from aux: give aux=<storage>")
-            aux["caps"] = self._caps(start - pd.to_timedelta(40, "D"))
+            aux["caps"] = self._caps(start - pd.Timedelta(40, "D"))
         if self.universe is not None and not isinstance(self.universe, Top):
             # - every instrument the universe's sets may hold, listed before the period's end and not delisted before it
             listed = [
@@ -185,7 +185,7 @@ class Loader:
                 for n in names:
                     values[n][j, k[inside]] = frame[catalog.market[n].column or n].to_numpy(np.float64)[inside]
             tables |= values
-        since = (start - pd.Timedelta(self.series_history.ns)).normalize()
+        since = (start - pd.Timedelta(self.series_history.ns, "ns")).normalize()
         series = {(b.symbol, b.timeframe.text): next(self._each(exchange, self._ohlc(b.timeframe), [b.symbol], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
         venue = [lookup.find_symbol(exchange, c) for c in symbols]
         if any(v is None for v in venue):

@@ -22,6 +22,7 @@ from qubx.core.basics import DataType
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
 from jet import Array, Chain, Stagger, after, costs, entry_by, exit_by, limit, exchanges
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")  # - the rows the tests read: Binance USD-M perpetuals
 
@@ -68,7 +69,7 @@ class PlannedBooks(IStrategy):
             equity = ctx.get_total_capital()
             self._times.append(now)
             self._equity.append(equity)
-            j = bisect.bisect_right(self._times, now - pd.Timedelta(self.lag).value) - 1
+            j = bisect.bisect_right(self._times, now - pd.Timedelta(Length.of(self.lag).ns, "ns").value) - 1
             leverage = level * self._equity[max(j, 0)] / equity
             if abs(leverage) <= self.flat_band:
                 leverage = 0.0
@@ -101,7 +102,7 @@ class TestLimit:
         out = {}
         for h in self.hours:
             for m in self.minutes:
-                t = int((day + pd.Timedelta(hours=h, minutes=m, seconds=59)).value)
+                t = int((day + pd.Timedelta(3600 * h + 60 * m + 59, "s")).value)
                 for s in self.panel.symbols:
                     if rng.random() < 0.8:
                         out[(t, s)] = float(rng.uniform(-2.5, 2.5))

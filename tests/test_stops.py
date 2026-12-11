@@ -15,6 +15,7 @@ from qubx.core.basics import DataType, Deal, Instrument
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
 
 from jet import Array, Chain, FixedLeverage, FixedRisk, after, costs, entry_by, exchanges, exit_by, stop, stops
+from jet.lengths import Length
 
 U = exchanges.perps("BINANCE.UM")
 DAY = 86_400_000_000_000
@@ -44,7 +45,7 @@ class StopBreakouts(IStrategy):
         now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
         for i in ctx.instruments:
             t = self._opened.get(i)
-            if t is not None and now - t >= pd.Timedelta(self.hold).value:
+            if t is not None and now - t >= pd.Timedelta(Length.of(self.hold).ns, "ns").value:
                 ctx.trade(i, -ctx.get_position(i).quantity)
         equity = ctx.get_total_capital()
         for i in ctx.instruments:
@@ -117,7 +118,7 @@ class OneEntryADay(StopBreakouts):
                 ctx.cancel_order(client_order_id=self._orders.pop(key).client_order_id)
             for i in ctx.instruments:
                 t = self._opened.get(i)
-                if t is not None and now - t >= pd.Timedelta(self.hold).value:
+                if t is not None and now - t >= pd.Timedelta(Length.of(self.hold).ns, "ns").value:
                     ctx.trade(i, -ctx.get_position(i).quantity)
             return
         super().on_event(ctx, event)
@@ -168,7 +169,7 @@ class RiskStops(StopBreakouts):
         now = ctx.time().astype("datetime64[ns]").astype(np.int64).item()
         for i in ctx.instruments:
             t = self._opened.get(i)
-            if t is not None and now - t >= pd.Timedelta(self.hold).value:
+            if t is not None and now - t >= pd.Timedelta(Length.of(self.hold).ns, "ns").value:
                 o = self._exits.pop(i, None)
                 if o is not None:
                     ctx.cancel_order(client_order_id=o.client_order_id)

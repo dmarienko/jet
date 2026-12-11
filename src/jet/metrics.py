@@ -12,6 +12,7 @@ import pandas as pd
 from numba import njit
 
 from jet.engine.exchange import Exchange, Venue, book
+from jet.lengths import Length
 from jet.result import Result
 
 
@@ -147,8 +148,8 @@ class QubxSession:
         pnl = pd.Series(totals[0, 0] - totals[0, 4], index=samples)
         equity = result.capital + pnl
         returns = portfolio_returns(pd.DataFrame({"Total_PnL": pnl}), method="pct", init_cash=result.capital)
-        step = pd.Timedelta(self.freq)
-        rule = "D" if step <= pd.Timedelta("1D") else "W" if step <= pd.Timedelta("7D") else "ME"
+        step = pd.Timedelta(Length.of(self.freq).ns, "ns")
+        rule = "D" if step <= pd.Timedelta(1, "D") else "W" if step <= pd.Timedelta(7, "D") else "ME"
         # - qubx aggregate_returns compounds each period as ((x + 1).cumprod() - 1).iloc[-1], 0 for an empty period
         grown = (returns + 1.0).groupby(pd.Grouper(freq=rule)).cumprod()
         periods = grown.groupby(pd.Grouper(freq=rule)).last().fillna(1.0) - 1.0

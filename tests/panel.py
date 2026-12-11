@@ -16,6 +16,7 @@ from qubx.data.storages.handy import HandyStorage
 
 from jet import Chain, MarketData, SimulationSettings, Simulator
 from jet.data import Funding
+from jet.lengths import Length
 
 
 @dataclass
@@ -48,8 +49,8 @@ class Panel:
 
     @property
     def grid(self) -> pd.DatetimeIndex:
-        step = pd.Timedelta(self.bar)
-        return pd.date_range(self.start, periods=int(pd.Timedelta(hours=self.hours) / step), freq=step)
+        step = pd.Timedelta(Length.of(self.bar).ns, "ns")
+        return pd.date_range(self.start, periods=int(pd.Timedelta(self.hours, "h") / step), freq=step)
 
     def frames(self) -> dict[str, pd.DataFrame]:
         """
@@ -87,7 +88,7 @@ class Panel:
             return {}
         rng = np.random.default_rng(self.seed + 1)
         times = pd.date_range(self.start, periods=self.hours // self.funding_hours + 1, freq=f"{self.funding_hours}h")
-        times = times[times <= self.grid[-1]] + pd.Timedelta("20ms")
+        times = times[times <= self.grid[-1]] + pd.Timedelta(20, "ms")
         return {
             s: pd.DataFrame(
                 {
@@ -130,7 +131,7 @@ class Panel:
         for s, f in self.funding().items():
             # - funding payments as Qubx's funding_payment records (HandyStorage reads a funding_rate column as another type)
             storage._get_or_create_reader(self.exchange, "SWAP").add(s, "funding_payment", f.rename_axis("timestamp"))
-        stop = self.grid[-1] + pd.Timedelta(self.bar)
+        stop = self.grid[-1] + pd.Timedelta(Length.of(self.bar).ns, "ns")
         result = simulate(
             strategy, data=storage, capital=self.capital, instruments=[f"{self.exchange}:SWAP:{s}" for s in self.symbols],
             commissions=f"maker={self.maker * 100},taker={self.taker * 100}", start=self.run_from, stop=str(stop),

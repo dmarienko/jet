@@ -147,8 +147,13 @@ class Held(Expr):
         """
         As taken(), for a value over the finer grid's fields: at each time of the schedule, the value over the finer
         grid's rows stamped before it (at 12:00 on 1-minute rows, through the row of 11:59), held from the bar of the
-        data the time falls in.
+        data the time falls in. Computed once per Evaluation (Evaluation.fine_taken).
         """
+        taken, boolean = data.fine_taken(self, lambda: self._taken_fine(data))
+        # - a copy: a reader may write into it (KeepWhile.taken)
+        return taken.copy(), boolean
+
+    def _taken_fine(self, data: Any) -> tuple[np.ndarray, bool]:
         if self.after is not None:
             raise NotImplementedError(f"{self!r}: after= over fields of a finer grid is not built")
         fine = data.fine

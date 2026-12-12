@@ -107,6 +107,25 @@ class TestGroupBy:
         assert ev.value(U.groupby("base").count())[:, 0].tolist() == [2.0, 2.0, 1.0, 1.0]
         assert ev.value((U.close > 2).groupby("base").all())[:, 0].tolist() == [False, False, True, True]
 
+    def test_across_rows_equal_to_pandas_groupby_to_the_last_bit(self):
+        # - values from 1e-8 to 1e16 with NaN and infinities: a plain running sum differs from pandas' compensated one
+        symbols = ["BTCUSDT", "BTCUSDC", "ETHUSDT", "ETHUSDC", "SOLUSDT", "XRPUSDT"]
+        rng = np.random.default_rng(7)
+        x = rng.normal(0, 1, (6, 300)) * 10.0 ** rng.integers(-8, 16, (6, 300))
+        x[rng.random((6, 300)) < 0.2] = np.nan
+        x[0, 5], x[2, 6], x[3, 7], x[4, 7] = np.inf, -np.inf, np.inf, -np.inf
+        flags = np.where(rng.random((6, 300)) < 0.1, np.nan, (rng.random((6, 300)) < 0.7).astype(np.float64))
+        ev = evaluated(walk(6, 300), symbols)
+        for key in ("base", "quote"):
+            _, group = np.unique([getattr(i, key) for i in ev.instruments()], return_inverse=True)
+            frame, flagged = pd.DataFrame(x).groupby(group), pd.DataFrame(flags).groupby(group)
+            for how in ("sum", "mean", "count", "min", "max"):
+                got = ev.value(getattr(Array(x, "x").groupby(key), how)())
+                np.testing.assert_array_equal(got, getattr(frame, how)().to_numpy()[group].astype(np.float64))
+            alls = ((flagged.min() == 1) & (flagged.count() > 0)).to_numpy()[group]
+            np.testing.assert_array_equal(ev.value(Array(flags, "f").groupby(key).all()), alls)
+            np.testing.assert_array_equal(ev.value(Array(flags, "f").groupby(key).any()), (flagged.max() == 1).to_numpy()[group])  # fmt: skip
+
     def test_along_time_by_hour_and_by_date(self):
         # - 3 days of hourly bars: the hour-5 bars of the three days are smoothed together, the others apart
         closes = walk(4, 72)

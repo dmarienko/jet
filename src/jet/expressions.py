@@ -613,9 +613,29 @@ class Binary(Expr):
 
     def evaluate(self, data: Any) -> Any:
         left, right = data.value(self.left), data.value(self.right)
+        if np.ndim(left) + np.ndim(right) > 0 and Binary.per_row(left) and Binary.per_row(right):
+            # - the same at every bar (Instrument fields, constants): computed on one bar, then laid over all of them
+            shape = np.broadcast_shapes(np.shape(left), np.shape(right))
+            return np.broadcast_to(self.apply(Binary.first_bar(left), Binary.first_bar(right)), shape)
+        return self.apply(left, right)
+
+    def apply(self, left: Any, right: Any) -> Any:
         with np.errstate(divide="ignore", invalid="ignore"):
             # - x / 0 is inf and 0 / 0 NaN, without numpy's warning, as pandas
             return self.FUNCTIONS[self.op](left, right)
+
+    @staticmethod
+    def per_row(v: Any) -> bool:
+        """
+        True when `v` is the same at every bar: a scalar, or (symbols, bars) laid over the bars with a zero step.
+        """
+        a = np.asarray(v)
+        return a.ndim == 0 or (a.ndim == 2 and (a.shape[1] == 1 or a.strides[1] == 0))
+
+    @staticmethod
+    def first_bar(v: Any) -> Any:
+        a = np.asarray(v)
+        return a if a.ndim == 0 else a[:, :1]
 
     def children(self) -> tuple[Expr, ...]:
         return (self.left, self.right)

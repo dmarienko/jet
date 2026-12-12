@@ -502,23 +502,19 @@ class AcrossGroups(Expr):
     key: str  # - Instrument field the rows are grouped by
     how: str  # - one of GroupBy.ACROSS
 
+    HOW = {"sum": 0, "mean": 1, "count": 2, "min": 3, "max": 4, "all": 5, "any": 6}  # - kernel code of each method
+
     def evaluate(self, data: Any) -> np.ndarray:
         rows = Across.rows(data, self.x)
         raw = np.broadcast_to(np.asarray(data.value(self.x)), rows.shape)
-        v = np.where(rows, raw.astype(np.float64), np.nan)
         keys = np.array([None if i is None else getattr(i, self.key) for i in data.instruments()], dtype=object)
         _, group = np.unique(keys.astype(str), return_inverse=True)
-        frame = pd.DataFrame(v).groupby(group)
-        match self.how:
-            case "all":
-                out = (frame.min() == 1) & (frame.count() > 0)
-            case "any":
-                out = frame.max() == 1
-            case _:
-                out = getattr(frame, self.how)()
-        by_row = out.to_numpy()[group]
-        if self.how in ("all", "any"):
-            return by_row.astype(np.bool_) & rows
+        if self.how in self.HOW:
+            out = across_groups(raw.astype(np.float64, copy=False), rows, group.astype(np.int64), int(group.max()) + 1, self.HOW[self.how])  # fmt: skip
+            return out.astype(np.bool_) if self.how in ("all", "any") else out
+        # - median
+        v = np.where(rows, raw.astype(np.float64), np.nan)
+        by_row = getattr(pd.DataFrame(v).groupby(group), self.how)().to_numpy()[group]
         return np.where(rows, by_row.astype(np.float64), np.nan)
 
     def children(self) -> tuple[Expr, ...]:
@@ -603,6 +599,64 @@ class DaysUntil(Expr):
 
     def __repr__(self) -> str:
         return f"{self.rows!r}.days_until(<frame>, on={self.on!r}, by={self.by!r})"
+
+
+@njit(cache=True)
+def across_groups(v, rows, group, n_groups, how):
+    # - per bar, over the rows in `rows` (NaN values skipped), each group's result given to its rows, as pandas'
+    # - DataFrame(v).groupby(group) gives it. how: 0 sum, 1 mean, 2 count, 3 min, 4 max, 5 all (min == 1 and a
+    # - value), 6 any (max == 1). Sums add the rows in order with pandas' compensation (group_sum, group_mean), so
+    # - they are equal to the last bit. Outside `rows`: NaN, or 0 (false) for all / any.
+    n, bars = v.shape
+    out = np.empty((n, bars))
+    block = 256  # - bars at a time, so a row's values are read in order
+    acc = np.zeros((n_groups, block))
+    comp = np.zeros((n_groups, block))
+    nobs = np.zeros((n_groups, block), dtype=np.int64)
+    for k0 in range(0, bars, block):
+        m = min(block, bars - k0)
+        acc[:, :m] = 0.0
+        comp[:, :m] = 0.0
+        nobs[:, :m] = 0
+        for i in range(n):
+            g = group[i]
+            for j in range(m):
+                x = v[i, k0 + j]
+                if not rows[i, k0 + j] or x != x:
+                    continue
+                nobs[g, j] += 1
+                if how <= 1:
+                    y = x - comp[g, j]
+                    t = acc[g, j] + y
+                    comp[g, j] = t - acc[g, j] - y
+                    if comp[g, j] != comp[g, j]:
+                        # - an infinite value: pandas drops the compensation so the sum stays infinite
+                        comp[g, j] = 0.0
+                    acc[g, j] = t
+                elif how == 3 or how == 5:
+                    if nobs[g, j] == 1 or x < acc[g, j]:
+                        acc[g, j] = x
+                elif how == 4 or how == 6:
+                    if nobs[g, j] == 1 or x > acc[g, j]:
+                        acc[g, j] = x
+        for i in range(n):
+            g = group[i]
+            for j in range(m):
+                c = nobs[g, j]
+                if not rows[i, k0 + j]:
+                    r = 0.0 if how >= 5 else np.nan
+                elif how == 0:
+                    r = acc[g, j]
+                elif how == 1:
+                    r = acc[g, j] / c if c > 0 else np.nan
+                elif how == 2:
+                    r = float(c)
+                elif how <= 4:
+                    r = acc[g, j] if c > 0 else np.nan
+                else:
+                    r = 1.0 if c > 0 and acc[g, j] == 1.0 else 0.0
+                out[i, k0 + j] = r
+    return out
 
 
 @njit(cache=True)

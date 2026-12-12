@@ -3,6 +3,7 @@ What a strategy's expressions are evaluated on. That is the market data and, for
 its decisions, when each symbol is in the universe and when the decisions are.
 """
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -79,6 +80,8 @@ class Evaluation:
         self._uses: dict[int, int] | None = None
         self._age = None
         self._coarse = {}
+        # - Held.taken_fine's values by the held value (fine_taken)
+        self._fine_taken: dict[int, tuple[Expr, Any]] = {}
         # - (timeframe ns, symbol) of the bars this Evaluation is for, when it is one made by coarse(); None otherwise
         self.series_of: tuple | None = None
 
@@ -133,6 +136,16 @@ class Evaluation:
 
             self._fine_ev = Simulator(self.data.fine, SimulationSettings()).evaluation(Slots())
         return np.broadcast_to(np.asarray(self._fine_ev.value(x)), (self.data.fine.n_symbols, self.data.fine.bars))
+
+    def fine_taken(self, held: Expr, compute: Callable[[], Any]) -> Any:
+        """
+        A held value over the finer grid's fields as taken on the bars (Held.taken_fine): computed once for this
+        Evaluation and its views, which read the same bars.
+        """
+        if id(held) not in self._fine_taken:
+            # - the held value is kept with its value, so its id is not reused
+            self._fine_taken[id(held)] = (held, compute())
+        return self._fine_taken[id(held)][1]
 
     def row_pairs(self) -> list[tuple[str | None, str]]:
         return self.data.row_pairs()

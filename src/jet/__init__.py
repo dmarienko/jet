@@ -10,6 +10,7 @@ Jet: strategies written as chains of steps over expressions of (time, symbol), s
 Market data is read off a set: universe.close, U["BTCUSDT"].ohlc("1d").close (jet.marketdata.catalog).
 """
 
+from jet.banner import Banner
 from jet.chain import Chain, after, at, by_side, costs, entry_by, exit_by, funding, hedge, ladder, limit, market, pairs, stops
 from jet.chain import perps, stop, take, top, when
 from jet.data import MarketData
@@ -30,6 +31,8 @@ from jet.universe import MarketCap
 # - `data = load(...)`, then `simulate(data, chain, ...)` or `simulate(data, a=chain, b=variant, ...)`
 load = Loader.load
 simulate = Simulator.simulate
+# - `logo()` prints jet's logo, as qubx.utils.misc.logo() prints Qubx's
+logo = Banner.show
 
 __all__ = [
     # - the sets of instruments a strategy reads and trades
@@ -83,4 +86,5 @@ __all__ = [
     "Simulator",
     "load",
     "simulate",
+    "logo",
 ]

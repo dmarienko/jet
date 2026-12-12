@@ -22,8 +22,8 @@ class Result:
     data: MarketData  # - market data the run used
     capital: float  # - starting cash
     first: int  # - index of the first bar run
-    maker: float  # - maker fee rate
-    taker: float  # - taker fee rate
+    maker: np.ndarray  # - maker fee rate of each row
+    taker: np.ndarray  # - taker fee rate of each row
     output: EngineOutput  # - raw engine output the tables are built from
     offsets: np.ndarray  # - times (ns) after a bar's open of the four price updates the run emulated per bar
     # - one row per fill: time, symbol, signed qty, price, fee, taker flag, tag (order type, e.g. "take") and level
@@ -36,14 +36,14 @@ class Result:
     _qubx: dict[tuple, Any]  # - Qubx TradingSessionResults made so far, by their settings
     _performance: dict[str, float] | None  # - Qubx's performance figures of the run, once computed
 
-    def __init__(self, data: MarketData, output: EngineOutput, capital: float, first: int = 0, maker: float = 0.0, taker: float = 0.0, offsets: np.ndarray | None = None) -> None:  # fmt: skip
+    def __init__(self, data: MarketData, output: EngineOutput, capital: float, first: int = 0, maker: Any = 0.0, taker: Any = 0.0, offsets: np.ndarray | None = None, accounts: list[str] | None = None) -> None:  # fmt: skip
         self.data = data
         # - none given: Qubx's with its default 5 s indent
         self.offsets = np.array(Bars.update_offsets(data.bar_ns, 5) if offsets is None else offsets, dtype=np.int64)
         self.capital = capital
         self.first = first
-        self.maker = maker
-        self.taker = taker
+        self.maker = np.broadcast_to(np.asarray(maker, dtype=np.float64), (data.n_symbols,))
+        self.taker = np.broadcast_to(np.asarray(taker, dtype=np.float64), (data.n_symbols,))
         self.output = output
         self._qubx = {}
         self._performance = None
@@ -70,6 +70,17 @@ class Result:
                 "time": pd.to_datetime(paid[:, 0].astype(np.int64)),
                 "symbol": pd.Series(paid[:, 1].astype(np.int64)).map(dict(enumerate(data.symbols))),
                 "amount": paid[:, 2],
+            }
+        )
+        # - transfers between the accounts of a capital per exchange (SimulationSettings transfers)
+        moved = np.zeros((0, 4)) if output.transfers is None else output.transfers
+        names = dict(enumerate(accounts or ["account"]))
+        self.transfers = pd.DataFrame(
+            {
+                "time": pd.to_datetime(moved[:, 0].astype(np.int64)),
+                "from": pd.Series(moved[:, 1].astype(np.int64)).map(names),
+                "to": pd.Series(moved[:, 2].astype(np.int64)).map(names),
+                "amount": moved[:, 3],
             }
         )
 

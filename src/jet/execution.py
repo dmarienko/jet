@@ -12,10 +12,11 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 
-from jet.engine import ladder, limit, market, stops
+from jet.engine import ladder, limit, market, pairs, stops
 from jet.engine.ladder import LadderRules, Ladders
 from jet.engine.limit import Books, LimitRules
 from jet.engine.market import MarketRules, Trackers
+from jet.engine.pairs import PairsRules, PairsState
 from jet.engine.stops import StopsRules, StopsState
 from jet.engine.target import TargetRules, TargetState
 from jet.expressions import Binary, Const, Expr, PositionValue
@@ -114,7 +115,7 @@ class Ladder(Tactic):
         return [self.entry, self.size, self.first_below]
 
     def rules(self, sim: "Simulator", strategy: "Slots") -> LadderRules:
-        data, capital = sim.data, sim.settings.capital
+        data, capital = sim.data, sim.settings.total_capital
         if strategy.per is not None:
             raise NotImplementedError("entry_by(ladder(...), per=...): max_entries counts positions at once for a ladder")  # fmt: skip
         takes = [b for b in strategy.risk.blocks if isinstance(b, Take)]
@@ -567,3 +568,123 @@ class Limit(Tactic):
                 return self.code.state(n, rules.masks.shape[1])
             case _:
                 return Books.empty(n, rules.books, int(np.isfinite(rules.leverage).sum()))
+
+
+@dataclass(eq=False)
+class Pairs(Tactic):
+    """
+    Pairs of the two rows of one asset on two venues, long one and short the other, opened and closed together with the
+    same quantity, as a funding-arbitrage strategy's Qubx backtest runs them. Written `pairs(side=leg, enter=enter, leave=leave,
+    size=FixedLeverage(0.125), execution="future_spread")` in `entry_by(..., max_entries=10, rank_by=ev,
+    unique_legs=True)`, after `at("1h +2min", after="open")`.
+
+      1. `side`: +1 where the row may be the long leg of its pair; its partner, the other row of its asset (`base`),
+         is short.
+      2. `enter`: where the pair long the row may open; `leave`: where a held pair long the row closes. The best
+         `rank_by` first, at most `max_entries` pairs held, no row in two pairs.
+      3. `size`: FixedLeverage(leverage), each row's notional as a fraction of the equity before the decision's fills,
+         at the mean of the two rows' quote mids; the same quantity on both rows (jet.engine.pairs).
+      4. `execution` "future_spread" (Dmitry 2026-12-12): both legs fill at the decision
+         with taker fees, the long row at its quote, the short row at that price plus the mean of the next 30
+         one-minute quote spreads x the mean of the two mids. Reads the rows' bid and ask on a 1-minute grid:
+         load(..., fields=("bid", "ask"), fields_timeframe="1m").
+
+    Decides only at the chain's at(...) times.
+    """
+
+    side: Any  # - +1 where the row may be the long leg of its pair
+    enter: Any  # - true where the pair long the row may open
+    leave: Any  # - true where a held pair long the row closes
+    size: Any  # - FixedLeverage(leverage): each row's notional as a fraction of the equity
+    execution: str = "future_spread"  # - how the legs fill
+
+    module = pairs
+    called = "pairs"
+
+    EXECUTIONS = ("future_spread",)
+    WINDOW = 30  # - one-minute rows the future spread averages, from the first at or after the decision's hour
+
+    def __post_init__(self) -> None:
+        self.side, self.enter, self.leave = (Expr.wrap(x) for x in (self.side, self.enter, self.leave))
+        for x in (self.side, self.enter, self.leave):
+            PositionValue.refuse(x, "pairs(...)")
+        if not isinstance(self.size, FixedLeverage):
+            raise TypeError(f"pairs(size=...) takes FixedLeverage(leverage), not {type(self.size).__name__}")
+        if self.execution not in self.EXECUTIONS:
+            raise ValueError(f"pairs(execution={self.execution!r}): one of {', '.join(self.EXECUTIONS)}")
+
+    def expressions(self) -> list[Expr]:
+        return [self.side, self.enter, self.leave]
+
+    def acts_on(self, rules: PairsRules) -> np.ndarray | bool:
+        # - no decision at the bars' last second: pairs decide at the chain's at(...) times only
+        return False
+
+    def rules(self, sim: "Simulator", strategy: "Slots") -> PairsRules:
+        if strategy.at is None:
+            raise NotImplementedError('pairs(...) decides at the chain\'s at(...) times: give at(...), e.g. at("1h +2min", after="open")')  # fmt: skip
+        if not strategy.unique_legs:
+            raise NotImplementedError("pairs(...) with a row in two pairs is not built: entry_by(..., unique_legs=True)")
+        data = sim.data
+        n = data.n_symbols
+        rank = np.zeros((data.bars, n)) if strategy.rank_by is None else sim.full(strategy.rank_by, np.float64).T.copy()
+        spread_in, spread_out = sim.cached("future_spread", (), lambda: self.future_spreads(data))
+        as_one = lambda x: (np.nan_to_num(sim.full(x, np.float64), nan=0.0) != 0).astype(np.float64).T.copy()  # noqa: E731
+        return PairsRules(
+            side=sim.full(self.side, np.float64).T.copy(),
+            enter=as_one(self.enter),
+            leave=as_one(self.leave),
+            rank=rank,
+            spread_in=spread_in,
+            spread_out=spread_out,
+            partner=self.partners(data),
+            leverage=self.size.leverage,
+            max_pairs=n if strategy.max_entries is None else strategy.max_entries,
+            universe=np.ascontiguousarray(sim.universe_rows(strategy), dtype=np.int64),
+        )
+
+    def state(self, rules: PairsRules, n: int) -> PairsState:
+        return PairsState.empty(n)
+
+    @staticmethod
+    def partners(data: Any) -> np.ndarray:
+        """
+        Each row's partner: the one other row of its asset (Instrument base) on another exchange (-1: none).
+        """
+        bases = [None if i is None else (i.base, i.exchange) for i in data.instruments()]
+        out = np.full(len(bases), -1, dtype=np.int64)
+        for c, bc in enumerate(bases):
+            if bc is None:
+                continue
+            others = [j for j, bj in enumerate(bases) if bj is not None and bj[0] == bc[0] and bj[1] != bc[1]]
+            if len(others) == 1:
+                out[c] = others[0]
+        return out
+
+    def future_spreads(self, data: Any) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Per bar and long row, the short row's entry and exit price over the long row's, in mids: the mean over the
+        WINDOW one-minute rows both venues quote, from the first at or after the bar's open, of (short bid - long bid)
+        and of (short ask - long ask) over the mean of the two mids (the spread files' future_{bid,ask}_spread_sma_30). NaN where
+        fewer rows follow.
+        """
+        fine = data.fine
+        if fine is None or not {"bid", "ask"} <= set(fine.tables):
+            raise ValueError("pairs(execution='future_spread') reads the rows' one-minute quotes: load(..., fields=('bid', 'ask'), fields_timeframe='1m')")  # fmt: skip
+        bid, ask = fine.tables["bid"], fine.tables["ask"]
+        partner = self.partners(data)
+        w = self.WINDOW
+        out_in, out_out = np.full((data.bars, data.n_symbols), np.nan), np.full((data.bars, data.n_symbols), np.nan)
+        for c, p in enumerate(partner):
+            if p < 0:
+                continue
+            rows = np.flatnonzero(~(np.isnan(bid[c]) | np.isnan(ask[c]) | np.isnan(bid[p]) | np.isnan(ask[p])))
+            if len(rows) < w:
+                continue
+            mid = ((bid[c, rows] + ask[c, rows]) / 2 + (bid[p, rows] + ask[p, rows]) / 2) / 2
+            first = np.searchsorted(fine.grid[rows], data.grid)
+            ok = first + w <= len(rows)
+            for side, out in (((bid[p, rows] - bid[c, rows]) / mid, out_in), ((ask[p, rows] - ask[c, rows]) / mid, out_out)):
+                sums = np.concatenate([[0.0], np.cumsum(side)])
+                out[ok, c] = (sums[first[ok] + w] - sums[first[ok]]) / w
+        return out_in, out_out

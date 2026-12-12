@@ -17,7 +17,7 @@ from functools import cached_property
 from typing import Any
 
 from jet.lengths import Length
-from jet.execution import Ladder, Limit, Market, Stops, Tactic
+from jet.execution import Ladder, Limit, Market, Pairs, Stops, Tactic
 from jet.expressions import Expr, PositionValue
 from jet.portfolio import Costs, Funding
 from jet.risk import BySide, Exit, Risk, Stop, Take, TimeExit
@@ -114,6 +114,7 @@ class EntryBy(Step):
     max_entries: int | None = None
     rank_by: Any = None  # - order in which symbols take the free places, highest first, e.g. atr / close
     per: Any = None  # - with max_entries, the period entries are counted in, e.g. "1d" (None: positions at once)
+    unique_legs: bool = False  # - pairs(...): no row in two pairs (canvas E36)
 
     called = "entry_by"
     stage = Step.ENTRY
@@ -289,6 +290,7 @@ class Chain:
             max_entries=steps["entry_by"].max_entries,
             rank_by=steps["entry_by"].rank_by,
             per=steps["entry_by"].per,
+            unique_legs=steps["entry_by"].unique_legs,
             costs=steps["costs"].costs if "costs" in steps else None,
             hedge=steps.get("hedge"),
         )
@@ -315,6 +317,6 @@ class Chain:
 
 # - the names a chain is written with
 perps, top, at, entry_by, hedge, exit_by, costs = Perps, Top, At.of, EntryBy, Hedge, ExitBy, CostsStep
-ladder, market, limit, stops = Ladder, Market, Limit, Stops
+ladder, market, limit, stops, pairs = Ladder, Market, Limit, Stops, Pairs
 take, stop, after, when, by_side = Take, Stop, TimeExit, Exit, BySide
 funding = Funding

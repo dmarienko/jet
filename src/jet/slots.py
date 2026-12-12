@@ -31,6 +31,7 @@ class Slots:
     risk: Any = None  # - risk blocks that exit open positions, joined with |
     max_entries: int | None = None  # - most symbols held at once (None for no limit)
     rank_by: Any = None  # - order in which symbols take the free places, highest first (None: the symbols' order)
+    unique_legs: bool = False  # - pairs(...): no row in two pairs
     costs: Any = None  # - fees and funding: Fees, Funding or both added
     hedge: Any = None  # - the chain's hedge(...) step (None: no hedge)
 

@@ -113,6 +113,8 @@ class Held(Expr):
         """
         if TargetCode._reads_run(self.x):
             raise TypeError(f"{self!r} over a run value is computed during a run: use it in a target")
+        if self.reads_fine(data):
+            return self.taken_fine(data)
         fires = self.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1)
         since = fires - data.grid[0]
         k = since // data.bar_ns
@@ -130,6 +132,42 @@ class Held(Expr):
         taken[:, k] = v
         return taken, boolean
 
+    def reads_fine(self, data: Any) -> bool:
+        """
+        True when the value reads fields of the data's finer grid (MarketData.fine).
+        """
+        from jet.expressions import Column
+
+        fine = getattr(data, "fine", None)
+        if fine is None:
+            return False
+        return any(isinstance(n, Column) and n.name in fine.tables for n in self.x.nodes())
+
+    def taken_fine(self, data: Any) -> tuple[np.ndarray, bool]:
+        """
+        As taken(), for a value over the finer grid's fields: at each time of the schedule, the value over the finer
+        grid's rows stamped before it (at 12:00 on 1-minute rows, through the row of 11:59), held from the bar of the
+        data the time falls in.
+        """
+        if self.after is not None:
+            raise NotImplementedError(f"{self!r}: after= over fields of a finer grid is not built")
+        fine = data.fine
+        fires = self.fires(int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1)
+        k = (fires - data.grid[0]) // data.bar_ns
+        # - an evaluated field at a bar of the finer grid is its row before (what that bar's decision reads)
+        j = (fires - fine.grid[0]) // fine.bar_ns
+        # - the last time of the schedule inside each bar is the one that counts
+        k, j = k[::-1], j[::-1]
+        k, first = np.unique(k, return_index=True)
+        j = j[first]
+        inside = (j >= 0) & (j < fine.bars) & (k < data.bars)
+        k, j = k[inside], j[inside]
+        v = data.fine_value(self.x)
+        boolean = v.dtype == np.bool_
+        taken = np.full((v.shape[0], data.bars), np.nan)
+        taken[:, k] = v[:, j]
+        return taken, boolean
+
     @staticmethod
     def opened(data: Any) -> Any:
         """
@@ -141,7 +179,7 @@ class Held(Expr):
             case OpenView():
                 return data
             case BeforeOpenView():
-                return OpenView(data.ev)
+                return OpenView(data.ev, data.at)
             case _:
                 return OpenView(data)
 

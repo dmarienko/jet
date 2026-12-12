@@ -40,10 +40,11 @@ class Instruments(Expr):
 
     def known(self) -> set[str] | None:
         """
-        Symbols the set may hold, None when its rows come from the data (an exchange with no instruments in Qubx's
-        lookup, exchanges.stocks("NASDAQ")).
+        Symbols the set may hold, each also as "EXCHANGE:SYMBOL", None when its rows come from the data (an exchange
+        with no instruments in Qubx's lookup, exchanges.stocks("NASDAQ")).
         """
-        return {i.symbol for i in self.listed()} or None
+        listed = self.listed()
+        return {i.symbol for i in listed} | {f"{i.exchange}:{i.symbol}" for i in listed} or None
 
     def __getitem__(self, key: Any) -> "Instruments":
         """
@@ -156,7 +157,14 @@ class Instruments(Expr):
         return list(seen.values())
 
     def _data_rows(self, data: Any, names: set[str]) -> np.ndarray:
-        # - rows of the data whose symbol is in `names`, on the data's exchange (any when the data names none)
+        # - rows of the data whose symbol is in `names`, on the data's exchange (any when the data names none); on data
+        # - over several exchanges, the rows of the set's instruments named in `names` by symbol or "EXCHANGE:SYMBOL"
+        if getattr(data, "exchanges", None) is not None:
+            known = self.known()
+            if known is None:
+                return np.array([s in names for s in data.symbols], dtype=np.bool_)
+            wanted = {(i.exchange, i.symbol) for i in self.listed() if i.symbol in names or f"{i.exchange}:{i.symbol}" in names}  # fmt: skip
+            return np.array([p in wanted for p in data.row_pairs()], dtype=np.bool_)
         ex = getattr(data, "exchange", None)
         hit = np.array([s in names for s in data.symbols], dtype=np.bool_)
         if ex is not None and ex not in self.exchanges():
@@ -175,9 +183,10 @@ class Listed(Instruments):
     Written `exchanges.perps("BINANCE.UM", quoted="USDT")`, `exchanges.stocks("NASDAQ")`.
     """
 
-    exchange: str  # - exchange as Qubx names it, e.g. "BINANCE.UM"
-    market_type: str  # - Qubx MarketType name, e.g. "SWAP"
-    quote: str | None = None  # - quote currency (None: any)
+    # - private, so that U.exchange, U.market_type and U.quote read the rows' Instrument fields as other sets do
+    _exchange: str  # - exchange as Qubx names it, e.g. "BINANCE.UM"
+    _market_type: str  # - Qubx MarketType name, e.g. "SWAP"
+    _quote: str | None = None  # - quote currency (None: any)
     _listed: list | None = field(default=None, compare=False)  # - instruments read from the lookup, kept once read
 
     def listed(self) -> list[Any]:
@@ -187,28 +196,28 @@ class Listed(Instruments):
             self._listed = [
                 i
                 for i in lookup.get_listings()
-                if i.exchange == self.exchange
-                and i.market_type.name == self.market_type
-                and (self.quote is None or i.quote == self.quote)
+                if i.exchange == self._exchange
+                and i.market_type.name == self._market_type
+                and (self._quote is None or i.quote == self._quote)
             ]
         return self._listed
 
     def exchanges(self) -> set[str]:
-        return {self.exchange}
+        return {self._exchange}
 
     def evaluate(self, data: Any) -> np.ndarray:
         known = self.known()
         if known is not None:
             return np.broadcast_to(self._data_rows(data, known)[:, None], (data.n_symbols, data.bars))
         ex, mt = getattr(data, "exchange", None), getattr(data, "market_type", None)
-        if (ex, mt) != (self.exchange, self.market_type):
-            raise ValueError(f"Qubx's instrument lookup has no {self.market_type} instruments of {self.exchange}, so {self!r} takes the data's rows: the data names exchange={ex!r}, market_type={mt!r}")  # fmt: skip
+        if (ex, mt) != (self._exchange, self._market_type):
+            raise ValueError(f"Qubx's instrument lookup has no {self._market_type} instruments of {self._exchange}, so {self!r} takes the data's rows: the data names exchange={ex!r}, market_type={mt!r}")  # fmt: skip
         return np.ones((data.n_symbols, data.bars), dtype=np.bool_)
 
     def __repr__(self) -> str:
-        what = {"SWAP": "perps", "STOCK": "stocks", "CFD": "cfd"}.get(self.market_type, self.market_type.lower())
-        quoted = "" if self.quote is None else f", quoted={self.quote!r}"
-        return f"exchanges.{what}({self.exchange!r}{quoted})"
+        what = {"SWAP": "perps", "STOCK": "stocks", "CFD": "cfd"}.get(self._market_type, self._market_type.lower())
+        quoted = "" if self._quote is None else f", quoted={self._quote!r}"
+        return f"exchanges.{what}({self._exchange!r}{quoted})"
 
 
 @dataclass(eq=False, repr=False)
@@ -232,7 +241,7 @@ class Named(Instruments):
 
     def listed(self) -> list[Any]:
         names = set(self.names)
-        return [i for i in self.of.listed() if i.symbol in names]
+        return [i for i in self.of.listed() if i.symbol in names or f"{i.exchange}:{i.symbol}" in names]
 
     def known(self) -> set[str] | None:
         return None if self.of.known() is None else set(self.names)

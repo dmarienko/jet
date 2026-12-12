@@ -22,18 +22,24 @@ class Funding:
     time: np.ndarray  # - payment times (ns)
     symbol: np.ndarray  # - index of each payment's symbol in MarketData.symbols
     rate: np.ndarray  # - funding rate applied to the position held at payment time
+    # - hours between payments each record was paid for (the store's funding_interval_hours; None: not read)
+    interval: np.ndarray | None = None
 
     @classmethod
-    def of(cls, records: list[tuple[np.ndarray, int, np.ndarray]]) -> "Funding":
+    def of(cls, records: list[tuple]) -> "Funding":
         """
-        Builds the payments from (times, symbol index, rates), one tuple per symbol.
+        Builds the payments from (times, symbol index, rates), or (times, symbol index, rates, intervals), one tuple
+        per symbol.
         """
         if not records:
             return cls(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0))
-        time = np.concatenate([np.asarray(t, dtype=np.int64) for t, _, _ in records])
-        symbol = np.concatenate([np.full(len(t), c, dtype=np.int64) for t, c, _ in records])
-        rate = np.concatenate([np.asarray(r, dtype=np.float64) for _, _, r in records])
+        time = np.concatenate([np.asarray(r[0], dtype=np.int64) for r in records])
+        symbol = np.concatenate([np.full(len(r[0]), r[1], dtype=np.int64) for r in records])
+        rate = np.concatenate([np.asarray(r[2], dtype=np.float64) for r in records])
         order = np.lexsort((symbol, time))
+        if all(len(r) > 3 for r in records):
+            interval = np.concatenate([np.asarray(r[3], dtype=np.float64) for r in records])
+            return cls(time[order], symbol[order], rate[order], interval[order])
         return cls(time[order], symbol[order], rate[order])
 
 
@@ -76,6 +82,12 @@ class MarketData:
     market_type: str | None = None
     quote: str | None = None  # - quote currency of the rows not in Qubx's lookup
     calendar: str | None = None  # - trading calendar of the rows not in Qubx's lookup, e.g. "XNAS" (None: 24/7)
+    # - each row's exchange when the rows span several exchanges (None: the rows are on `exchange`); the rows are then
+    # - named "EXCHANGE:SYMBOL", as Qubx's portfolio log names them (Dmitry, 2026-12-12), and `exchange` is None
+    exchanges: tuple[str, ...] | None = None
+    # - fields read at a finer timeframe than the bars (load(..., fields_timeframe=...)), on their own grid: data of the
+    # - same rows whose tables hold them (None: none)
+    fine: Any = None
     grid: np.ndarray = field(init=False)  # - bar open times in ns, derived from start and timeframe
     bar_ns: int = field(init=False)  # - bar length in ns
     _instruments: list | None = field(default=None, init=False)  # - each row's Instrument, kept once looked up
@@ -106,6 +118,25 @@ class MarketData:
             if a.shape != (len(self.symbols),):
                 raise ValueError(f"{name} has shape {a.shape}, expected one value per symbol ({len(self.symbols)},)")
             setattr(self, name, a)
+        if self.exchanges is not None:
+            self.exchanges = tuple(self.exchanges)
+            if len(self.exchanges) != len(self.symbols) or self.exchange is not None:
+                raise ValueError(f"exchanges names one exchange per row ({len(self.symbols)}), with exchange None; got {len(self.exchanges)} and exchange={self.exchange!r}")  # fmt: skip
+
+    @staticmethod
+    def row_name(exchange: str, symbol: str, several: bool) -> str:
+        """
+        A row's name: its symbol, or "EXCHANGE:SYMBOL" when the data's rows span several exchanges.
+        """
+        return f"{exchange}:{symbol}" if several else symbol
+
+    def row_pairs(self) -> list[tuple[str | None, str]]:
+        """
+        Each row's (exchange, symbol): from `exchanges` and the row names, or the data's exchange and the row names.
+        """
+        if self.exchanges is None:
+            return [(self.exchange, s) for s in self.symbols]
+        return [(e, s.split(":", 1)[1]) for e, s in zip(self.exchanges, self.symbols)]
 
     def __repr__(self) -> str:
         return f"MarketData({self.timeframe}, {self.n_symbols} symbols, {self.bars:,} bars from {pd.Timestamp(self.start)})"  # fmt: skip
@@ -151,7 +182,7 @@ class MarketData:
                 agg(self.low, "min"), agg(self.close, "last"), self.tick_size, self.lot_size, self.min_size,
                 self.min_notional, volume=agg(self.volume, "sum"), bought_volume=agg(self.bought_volume, "sum"),
                 quote_volume=agg(self.quote_volume, "sum"), aux=self.aux, exchange=self.exchange,
-                market_type=self.market_type, quote=self.quote, calendar=self.calendar,
+                market_type=self.market_type, quote=self.quote, calendar=self.calendar, exchanges=self.exchanges,
             )  # fmt: skip
         return self._coarse[tf.ns]
 
@@ -166,12 +197,13 @@ class MarketData:
             if symbol not in self.symbols:
                 raise KeyError(f"Bars({tf.text!r}, {symbol!r}): no such series in the data and no row of {symbol} to make it from")  # fmt: skip
             whole, c = self.coarse(tf), self.symbols.index(symbol)
+            ex, plain = self.row_pairs()[c]
             pick = lambda a: None if a is None else a[c : c + 1]  # noqa: E731
             return MarketData(
-                pd.Timestamp(int(whole.grid[0])), tf.text, [symbol], pick(whole.open), pick(whole.high), pick(whole.low),
+                pd.Timestamp(int(whole.grid[0])), tf.text, [plain], pick(whole.open), pick(whole.high), pick(whole.low),
                 pick(whole.close), whole.tick_size[c : c + 1], whole.lot_size[c : c + 1], whole.min_size[c : c + 1],
                 whole.min_notional[c : c + 1], volume=pick(whole.volume), bought_volume=pick(whole.bought_volume),
-                quote_volume=pick(whole.quote_volume), exchange=self.exchange,
+                quote_volume=pick(whole.quote_volume), exchange=ex,
             )  # fmt: skip
         times = pd.DatetimeIndex(frame.index)
         grid = pd.date_range(times[0], times[-1], freq=pd.Timedelta(tf.ns, "ns"))
@@ -227,6 +259,7 @@ class MarketData:
             pick(self.low), pick(self.close), self.tick_size, self.lot_size, self.min_size, self.min_notional,
             volume=pick(self.volume), bought_volume=pick(self.bought_volume), quote_volume=pick(self.quote_volume),
             aux=self.aux, exchange=self.exchange, market_type=self.market_type, quote=self.quote, calendar=self.calendar,
+            exchanges=self.exchanges,
         )  # fmt: skip
         out._instruments = self.instruments()
         out.laid_from = (self.bars, at)
@@ -249,15 +282,19 @@ class MarketData:
                 case _ if name in self.tables:
                     self._columns[name] = np.ascontiguousarray(self.tables[name], dtype=np.float64)
                     return self._columns[name]
-                case "funding_rate" | "capitalization":
+                case _ if self.fine is not None and name in self.fine.tables:
+                    raise TypeError(f"{name} is read on its own {self.fine.timeframe} rows (load(..., fields_timeframe=...)): bring a value over it to the bars with .at(...), e.g. x.at('1h')")  # fmt: skip
+                case "funding_rate" | "capitalization" | "funding_interval_hours":
                     raw = getattr(self, name)()
                 case _:
                     raw = getattr(self, name)
+                    if raw is None and name in ("open", "high", "low", "close"):
+                        raise ValueError(f"{name}: this data holds only fields read at their own {self.timeframe} (load(..., fields_timeframe=...)), not bars")  # fmt: skip
                     if raw is None:
                         reads = "quote_volume=True" if name == "quote_volume" else "volumes=True"
                         raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
             # - a record is held until the next one; a bar's own value is NaN where the row has no bar, as in a pandas panel
-            held = name in ("funding_rate", "capitalization")
+            held = name in ("funding_rate", "capitalization", "funding_interval_hours")
             self._columns[name] = forward_filled(np.ascontiguousarray(raw)) if held else np.ascontiguousarray(raw, dtype=np.float64)  # fmt: skip
         return self._columns[name]
 
@@ -286,8 +323,8 @@ class MarketData:
             from qubx.core.lookups import lookup
 
             out = []
-            for c, s in enumerate(self.symbols):
-                i = None if self.exchange is None else lookup.find_symbol(self.exchange, s)
+            for c, (ex, s) in enumerate(self.row_pairs()):
+                i = None if ex is None else lookup.find_symbol(ex, s)
                 if i is None and self.exchange is not None and self.market_type is not None:
                     q = self.quote or ""
                     i = Instrument(
@@ -306,7 +343,16 @@ class MarketData:
         """
         return pd.DataFrame(self.funding_payment(at).T).ffill().to_numpy().T
 
-    def funding_payment(self, at: int | None = None) -> np.ndarray:
+    def funding_interval_hours(self, at: int | None = None) -> np.ndarray:
+        """
+        (symbols, bars) the hours between payments the last funding payment was paid for (the store's
+        funding_interval_hours), held as funding_rate.
+        """
+        if self.funding is None or self.funding.interval is None:
+            raise ValueError("funding_interval_hours reads the funding payments' intervals: load(..., funding=True) from a store whose funding_payment table has funding_interval_hours")  # fmt: skip
+        return pd.DataFrame(self.funding_payment(at, values=self.funding.interval).T).ffill().to_numpy().T
+
+    def funding_payment(self, at: int | None = None, values: np.ndarray | None = None) -> np.ndarray:
         """
         (symbols, bars) the funding rate of each payment on the bar the payment falls in, NaN on the other bars.
 
@@ -323,7 +369,7 @@ class MarketData:
             k = np.searchsorted(self.grid + self.bar_ns + at, f.time, side="left")
         inside = (k >= 0) & (k < self.bars)
         # - records are in time order, so a later payment in the same bar is written last
-        out[f.symbol[inside], k[inside]] = f.rate[inside]
+        out[f.symbol[inside], k[inside]] = (f.rate if values is None else values)[inside]
         return out
 
     def capitalization(self, at: int | None = None) -> np.ndarray:

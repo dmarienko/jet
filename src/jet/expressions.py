@@ -896,7 +896,11 @@ class IsIn(Expr):
 
     def evaluate(self, data: Any) -> np.ndarray:
         v = np.asarray(data.value(self.x))
-        return np.isin(v, np.array(self.values, dtype=v.dtype if v.dtype != object else object))
+        values = np.array(self.values, dtype=v.dtype if v.dtype != object else object)
+        if v.ndim == 2 and v.shape[1] > 1 and v.strides[1] == 0:
+            # - one value per row held along time (an Instrument field): looked up once per row
+            return np.broadcast_to(np.isin(v[:, 0], values)[:, None], v.shape)
+        return np.isin(v, values)
 
     def children(self) -> tuple[Expr, ...]:
         return (self.x,)

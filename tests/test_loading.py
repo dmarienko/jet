@@ -118,6 +118,16 @@ class TestLoad:
         fresh = load(**self.settings())
         assert np.array_equal(wider.close, fresh.close, equal_nan=True)
 
+    def test_a_data_type_read_from_its_own_storage(self) -> None:
+        data = load(**self.settings(storage=RefusingStorage(), storages={"ohlc(1m)": self.storage()}))
+        fresh = load(**self.settings())
+        np.testing.assert_array_equal(data.close, fresh.close)
+
+    def test_its_kept_tables_are_not_the_default_storages(self, tmp_path) -> None:
+        load(**self.settings(folder=str(tmp_path), storage=RefusingStorage(), storages={"ohlc(1m)": self.storage()}))
+        with pytest.raises(AssertionError, match="storage read"):
+            load(**self.settings(folder=str(tmp_path), storage=RefusingStorage()))
+
     def test_no_universe_and_no_symbols(self) -> None:
         with pytest.raises(ValueError, match="no symbols to load"):
             load(**self.settings(symbols=()))

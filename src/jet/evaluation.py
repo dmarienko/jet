@@ -114,6 +114,29 @@ class Evaluation:
     def exchange(self) -> str | None:
         return self.data.exchange
 
+    @property
+    def exchanges(self) -> tuple[str, ...] | None:
+        return self.data.exchanges
+
+    @property
+    def fine(self) -> Any:
+        return self.data.fine
+
+    def fine_value(self, x: Expr) -> np.ndarray:
+        """
+        A value over fields of the data's finer grid (MarketData.fine), (rows, the finer grid's bars), evaluated as
+        expr(data) evaluates it on that data.
+        """
+        if getattr(self, "_fine_ev", None) is None:
+            from jet.simulation import SimulationSettings, Simulator
+            from jet.slots import Slots
+
+            self._fine_ev = Simulator(self.data.fine, SimulationSettings()).evaluation(Slots())
+        return np.broadcast_to(np.asarray(self._fine_ev.value(x)), (self.data.fine.n_symbols, self.data.fine.bars))
+
+    def row_pairs(self) -> list[tuple[str | None, str]]:
+        return self.data.row_pairs()
+
     def instruments(self) -> list:
         return self.data.instruments()
 
@@ -466,7 +489,7 @@ class BeforeOpenView:
     Expressions that read none of those are the whole-bar Evaluation's own values (computed once).
     """
 
-    RECORDS = ("funding_rate", "funding_payment", "capitalization")  # - fields from records with their own times
+    RECORDS = ("funding_rate", "funding_payment", "capitalization", "funding_interval_hours")  # - fields from records with their own times
 
     def __init__(self, ev: Evaluation, at: int) -> None:
         self.ev, self.at = ev, at
@@ -560,18 +583,23 @@ class OpenView:
       1. A price column (open, high, low, close) at a bar is the bar's open, or the last close before it where the bar
          has no open.
       2. x.lag(...) reads the whole bars before.
-      3. Arithmetic, comparisons, iff, numbers, arrays, sets, Instrument fields and schedule(...) are computed from
-         those.
-      4. Anything else (indicators, windows of time, across-symbol methods) raises: not built for these decisions yet.
+      3. Arithmetic, comparisons, iff, numbers, arrays, sets, Instrument fields, schedule(...) and values grouped across
+         rows (groupby) are computed from those.
+      4. A value reading none of the bar's prices, given the decision's time into the bar (`at`), is the one a decision
+         at that time just before the bar's first update reads (BeforeOpenView): the bar before's whole values,
+         records, held values and sets as of that time.
+      5. Anything else (indicators and windows of time over the bar's open) raises: not built for these decisions yet.
 
     Everything else (the universe, the bars, the offsets) is the whole-bar Evaluation's.
     """
 
     PRICES = ("open", "high", "low", "close")  # - columns a bar holding only its open has
 
-    def __init__(self, ev: Evaluation) -> None:
+    def __init__(self, ev: Evaluation, at: int | None = None) -> None:
         self.ev = ev
+        self.at = at  # - the decision's time into its bar (ns), None when not known
         self._columns: dict[str, np.ndarray] = {}
+        self._before: BeforeOpenView | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.ev, name)
@@ -587,6 +615,7 @@ class OpenView:
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
         from jet.expressions import Array, Binary, Column, Const, Iff, IfHasPosition, InstrumentField, InUniverse, IsIn, Time, Unary  # fmt: skip
+        from jet.methods import AcrossGroups
         from jet.schedules import Schedule
         from jet.sets import Instruments
 
@@ -598,6 +627,20 @@ class OpenView:
             case Held(after="open"):
                 # - taken after its bar's first update: the whole-bar values are already the ones known then
                 return self.ev.value(expr)
-            case Column() | Binary() | Unary() | Iff() | Const() | Array() | IsIn() | InstrumentField() | InUniverse() | Instruments() | Schedule() | IfHasPosition() | Time():  # fmt: skip
+        direct = (Binary, Unary, Iff, Const, Array, IsIn, InstrumentField, InUniverse, Instruments, Schedule, IfHasPosition, Time, AcrossGroups, Lag)  # fmt: skip
+        nodes = expr.nodes()
+        handled = all(isinstance(n, direct) or (isinstance(n, Column) and n.name in self.PRICES) or isinstance(n, Held) and n.after == "open" for n in nodes)  # fmt: skip
+        if self.at is not None and not handled and not any(isinstance(n, Column) and n.name in self.PRICES for n in nodes):  # fmt: skip
+            if self._before is None:
+                self._before = BeforeOpenView(self.ev, self.at)
+            # - index k - 1 of the view is the decision of bar k
+            v = np.asarray(self._before.value(expr))
+            if v.ndim == 0 or v.shape[-1] != self.ev.data.bars:
+                return v
+            out = np.zeros(v.shape, dtype=np.bool_) if v.dtype == np.bool_ else np.full(v.shape, np.nan)
+            out[..., 1:] = v[..., :-1]
+            return out
+        match expr:
+            case Column() | Binary() | Unary() | Iff() | Const() | Array() | IsIn() | InstrumentField() | InUniverse() | Instruments() | Schedule() | IfHasPosition() | Time() | AcrossGroups():  # fmt: skip
                 return expr.evaluate(self)
-        raise NotImplementedError(f"{expr!r} in a decision at after='open' is not built yet: prices, lag, arithmetic, comparisons and iff are")  # fmt: skip
+        raise NotImplementedError(f"{expr!r} in a decision at after='open' is not built yet: prices, lag, arithmetic, comparisons, iff, groupby and values over no price of the bar are")  # fmt: skip

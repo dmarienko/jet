@@ -29,7 +29,7 @@ class Field:
 
 # - the store's tables of 1-minute features, read at the data's timeframe as the store aggregates them, e.g.
 # - "liquidation(1d)": a field from one of them is read with load(..., fields=(...))
-TABLES = ("liquidation", "open_interest", "l1_liquidity", "trade_flow", "funding", "l2_imbalance_bps")
+TABLES = ("liquidation", "open_interest", "l1_liquidity", "trade_flow", "funding", "l2_imbalance_bps", "quote")
 
 
 class Catalog:
@@ -82,6 +82,7 @@ catalog = Catalog(
             "fraction",
             "last funding rate paid, held until the next payment",
         ),
+        Field("funding_interval_hours", "funding_payment", "instrument", "hours", "hours between payments the last funding payment was paid for, held until the next"),  # fmt: skip
         Field(
             "funding_payment",
             "funding_payment",
@@ -100,6 +101,10 @@ catalog = Catalog(
         Field("next_funding_rate", "funding", "instrument", "fraction", "funding rate the exchange shows for its next payment, at the bar's end", column="funding_rate"),  # fmt: skip
         Field("imbalance_bps_200_avg", "l2_imbalance_bps", "instrument", "base units", "bid size less ask size (or the reverse) within 200 bps of the mid, averaged over the bar"),  # fmt: skip
         Field("imbalance_ratio_bps_200_avg", "l2_imbalance_bps", "instrument", "fraction", "that difference over the sum of the two sizes, averaged over the bar"),  # fmt: skip
+        # - the store's quote(1m) row stamped t is the quote at t, the 1-minute bar's open; quote(1h) stamped T holds
+        # - the hour's last 1-minute quote
+        Field("bid", "quote", "instrument", "quote currency", "best bid price of the store's quote table at the bar", column="bid_price"),  # fmt: skip
+        Field("ask", "quote", "instrument", "quote currency", "best ask price of the store's quote table at the bar", column="ask_price"),  # fmt: skip
         Field(
             "capitalization", "fundamental", "asset", "USD", "market cap of the base, the last record before the day"
         ),

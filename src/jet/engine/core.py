@@ -40,6 +40,7 @@ from jet.engine.exchange import (
     match,
     on_grid,
     place,
+    rebalance,
     reorder,
 )
 
@@ -249,7 +250,7 @@ def wants_change(ex, rules, k):
 # - not cached: numba's cache fails to store a function that takes jitted functions as arguments (KeyError and
 # - ReferenceError on saving its index, measured). The functions it calls are cached.
 @njit(nogil=True)
-def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes, warmup, decide_at, decide_on, enter_on, open_at, open_on, after_at, after_on, open_rules, close_leaving, out_equity, on_join, on_leave, on_fill, decide):  # fmt: skip
+def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes, warmup, decide_at, decide_on, enter_on, open_at, open_on, after_at, after_on, open_rules, close_leaving, out_equity, on_join, on_leave, on_fill, decide, transfer_every, imbalance, min_amount):  # fmt: skip
     """
     Runs the bars from `bars.first`.
 
@@ -275,6 +276,9 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
     open_orders, qty, last, bid_, ask_, mark = ex.open_orders, ex.qty, ex.last, ex.bid, ex.ask, ex.mark
     stops, buy_max, sell_min, half_tick = ex.stops, ex.buy_max, ex.sell_min, v.half_tick
     for k in range(bars.first, n_bars):
+        if transfer_every > 0 and b_time[k] % transfer_every == 0:
+            # - the transfers between accounts, scheduled at the bar's open, before the bar's funding records and decisions
+            rebalance(ex, b_time[k], imbalance, min_amount)
         for c in range(n):
             o, h, lo, cl = b_open[k, c], b_high[k, c], b_low[k, c], b_close[k, c]
             rising = cl >= o
@@ -385,7 +389,7 @@ class RunInputs:
     funding: FundingRecords  # - funding records
     tactic: Any  # - execution tactic (jet.execution.Tactic): its numba module and its empty state
     rules: Any  # - the tactic's rules (LadderRules, MarketRules, LimitRules)
-    capital: float  # - starting cash
+    capital: Any  # - starting cash: one amount, or one per account
     start_symbols: np.ndarray  # - symbols in the universe before its first change (Qubx's simulate(instruments=...))
     universe_slot: int  # - index (0-3) of the bar update before which a universe change applies
     universe_at: int  # - time into the bar (ns) of a universe change
@@ -401,6 +405,10 @@ class RunInputs:
     # - the tactic's rules on values as an open or after-open decision reads them (the run's rules when the same)
     open_rules: Any
     close_leaving: int  # - 1: a symbol leaving the universe with a position is closed at the market (Qubx's "close")
+    account: np.ndarray | None = None  # - index in capital of each symbol's account (None: one account)
+    transfer_every: int = 0  # - period (ns) of the transfers between accounts, at bar opens on it (0: none)
+    imbalance: float = 0.0  # - accounts' relative spread of equity at which a transfer is made
+    min_amount: float = 0.0  # - smallest transfer
 
 
 @dataclass
@@ -414,6 +422,7 @@ class EngineOutput:
     counts: np.ndarray  # - number of times each rare path ran (indexed by exchange.Rare)
     tags: dict[int, str]  # - names of the tactic's order tags
     funding: np.ndarray  # - funding payments (time, symbol, amount received)
+    transfers: np.ndarray = None  # - transfers between accounts (time, from account, to account, amount)
 
 
 class Engine:
@@ -426,7 +435,7 @@ class Engine:
     def run(self, x: RunInputs) -> EngineOutput:
         n = x.bars.close.shape[1]
         tactic, state = x.tactic.module, x.tactic.state(x.rules, n)
-        ex = Exchange.empty(n, x.capital, self.ORDER_SLOTS, 1024)
+        ex = Exchange.empty(n, x.capital, self.ORDER_SLOTS, 1024, x.account)
         for c in x.start_symbols:
             ex.member[c] = 1
             ex.next_time[c] = first_update(x.bars, c, x.bars.first, 0)
@@ -435,7 +444,7 @@ class Engine:
         run(
             ex, x.venue, x.bars, x.funding, state, x.rules, x.universe_slot, x.universe_at, x.universe_changes, x.warmup, x.decide_at, x.decide_on,
             x.enter_on, x.open_at, x.open_on, x.after_at, x.after_on, x.open_rules, x.close_leaving, out_equity,
-            tactic.on_join, tactic.on_leave, tactic.on_fill, tactic.decide,
+            tactic.on_join, tactic.on_leave, tactic.on_fill, tactic.decide, x.transfer_every, x.imbalance, x.min_amount,
         )  # fmt: skip
         tags = {t.value: t.name.lower() for t in tactic.Tag} | {LEAVE_TAG: "leave"}
-        return EngineOutput(ex.fills[: int(ex.n_fills[0])], out_equity, ex.counts, tags, ex.paid[: int(ex.n_paid[0])])
+        return EngineOutput(ex.fills[: int(ex.n_fills[0])], out_equity, ex.counts, tags, ex.paid[: int(ex.n_paid[0])], ex.moved[: int(ex.n_moved[0])])  # fmt: skip

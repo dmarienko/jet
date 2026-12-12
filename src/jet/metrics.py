@@ -6,6 +6,7 @@ Metrics of a run.
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -108,7 +109,8 @@ class QubxSession:
         for j in (self.FIELDS.index("PnL"), self.FIELDS.index("Commissions")):
             rows[:, j, 1:] = rows[:, j, 1:] - rows[:, j, :-1]
         index = pd.DatetimeIndex(samples, name="timestamp")
-        names = [f"{self.exchange}:{symbol}_{name}" for symbol in data.symbols for name in self.FIELDS]
+        keys = [f"{e}:{symbol}" for e, symbol in self._pairs(data)]  # - Qubx's "<exchange>:<symbol>" per row
+        names = [f"{key}_{name}" for key in keys for name in self.FIELDS]
         portfolio = pd.concat(
             [
                 pd.DataFrame(rows.reshape(-1, len(samples)).T, index=index, columns=names, copy=False),
@@ -116,18 +118,34 @@ class QubxSession:
                 pd.DataFrame(
                     episodes.view("datetime64[ns]").T,
                     index=index,
-                    columns=[f"{self.exchange}:{symbol}_episode_start_time" for symbol in data.symbols],
+                    columns=[f"{key}_episode_start_time" for key in keys],
                     copy=False,
                 ),  # fmt: skip
             ],
             axis=1,
         )
-        instruments = [lookup.find_symbol(self.exchange, symbol) for symbol in data.symbols]
+        instruments = [lookup.find_symbol(e, symbol) for e, symbol in self._pairs(data)]
+        venues = sorted({e for e, _ in self._pairs(data)})
+        rates = {v: (self._rate(result.maker, data, v), self._rate(result.taker, data, v)) for v in venues}
+        commissions = {v: f"maker={m * 100},taker={t * 100}" for v, (m, t) in rates.items()}
         return TradingSessionResult(
-            0, self.name, start, end, [self.exchange], [i for i in instruments if i is not None],
-            result.capital, self.base_currency, f"maker={result.maker * 100},taker={result.taker * 100}",
+            0, self.name, start, end, venues, [i for i in instruments if i is not None],
+            result.capital, self.base_currency, commissions[venues[0]] if len(venues) == 1 else commissions,
             portfolio, self._executions(result), pd.DataFrame(), pd.DataFrame(), "jet", {}, True,
         )  # fmt: skip
+
+    def _pairs(self, data: Any) -> list[tuple[str, str]]:
+        # - each row's (exchange, symbol): on data over several exchanges the row's own, else this session's exchange
+        if data.exchanges is None:
+            return [(self.exchange, symbol) for symbol in data.symbols]
+        return data.row_pairs()
+
+    def _rate(self, rates: np.ndarray, data: Any, venue: str) -> float:
+        # - Qubx's commissions hold one rate per exchange
+        mine = np.asarray(rates)[[e == venue for e, _ in self._pairs(data)]]
+        if not np.all(mine == mine[0]):
+            raise NotImplementedError(f"a Qubx session of {venue} rows with different fee rates: not built")
+        return float(mine[0])
 
     def performance(self, result: Result, stop: str | None = None) -> dict[str, float]:
         """
@@ -196,10 +214,12 @@ class QubxSession:
 
     def _executions(self, result: Result) -> pd.DataFrame:
         f = result.fills
+        pairs = self._pairs(result.data)
+        rows = result.output.fills[:, 1].astype(np.int64)
         out = pd.DataFrame(
             {
-                "symbol": f["symbol"].to_numpy(),
-                "exchange": self.exchange,
+                "symbol": [pairs[c][1] for c in rows],
+                "exchange": [pairs[c][0] for c in rows],
                 "market_type": self.market,
                 "side": np.where(f["qty"] > 0, "buy", "sell"),
                 "filled_qty": f["qty"].to_numpy(),

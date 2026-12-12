@@ -92,9 +92,15 @@ class Loader:
     # - fields of the store's feature tables to read at the bars' timeframe, e.g. ("open_interest",)
     # - (jet.marketdata.catalog, the fields whose source is one of jet.marketdata.TABLES)
     fields: tuple[str, ...] = ()
+    # - timeframe `fields` are read at when finer than the bars', e.g. "1m": they go on their own grid of that timeframe
+    # - (MarketData.fine), and a value over them is brought to the bars with .at(...) (None: the bars' timeframe)
+    fields_timeframe: Length | None = None
     series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
     series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
     aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
+    # - a storage per Qubx data type, read instead of `storage` for that type, e.g. {"funding_payment": "<storage>"}
+    # - (Dmitry, 2026-12-12); its tables are kept apart from the default storage's in the cache
+    storages: dict[str, Any] | None = None
     exchange: str | None = None  # - exchange as named in Qubx's lookup (None: the universe's)
     market: str = "SWAP"  # - market type, e.g. "SWAP"
     folder: str | None = "~/.jet/cache"  # - folder to keep read tables in (None: keep nothing)
@@ -103,11 +109,16 @@ class Loader:
     caps_source: tuple[str, str] = ("COINGECKO", "FUNDAMENTAL")  # - (exchange, market type) of the market caps in aux
 
     VOLUMES = ("volume", "taker_buy_volume")  # - volume columns read when volumes is True
+    OPTIONAL = ("funding_interval_hours",)  # - columns a store may lack, read as NaN
     OHLC = ("open", "high", "low", "close")  # - price columns read for every bar
 
     def __post_init__(self) -> None:
         self.timeframe = Length.of(self.timeframe)
         self.series_history = Length.of(self.series_history)
+        if self.fields_timeframe is not None:
+            self.fields_timeframe = Length.of(self.fields_timeframe)
+            if not self.fields or self.timeframe.ns % self.fields_timeframe.ns != 0 or self.fields_timeframe.ns == self.timeframe.ns:
+                raise ValueError(f"load(fields_timeframe={self.fields_timeframe.text!r}): a timeframe dividing the bars' {self.timeframe.text} and finer, for the fields given")  # fmt: skip
         match self.universe:
             case Chain():
                 universe = self.universe.slots_universe()
@@ -129,13 +140,16 @@ class Loader:
         """
         from qubx.core.lookups import lookup
 
-        exchange = self._exchange()
+        venues = self._exchanges()
+        several = len(venues) > 1
+        exchange = venues[0]
         start, stop = pd.Timestamp(self.start), pd.Timestamp(self.stop)
         where = "nowhere" if self.folder is None else Path(self.folder).expanduser()
         self._say(
-            f"<c>{exchange}</c> <c>{self.timeframe}</c> bars, {self._range(start, stop)}, from <c>{self._name(self.storage)}</c>, cache <m>{where}</m>"
+            f"<c>{' + '.join(venues)}</c> <c>{self.timeframe}</c> bars, {self._range(start, stop)}, from <c>{self._name(self.storage)}</c>, cache <m>{where}</m>"
         )
-        aux, symbols = {}, set(self.symbols)
+        # - rows as (exchange, symbol); symbols given by name are on the one exchange, or named "EXCHANGE:SYMBOL"
+        aux, pairs = {}, {tuple(s.split(":", 1)) if several else (exchange, s) for s in self.symbols}
         if self.caps and not isinstance(self.universe, Top):
             if self.aux is None:
                 raise ValueError("load(..., caps=True) reads the market caps from aux: give aux=<storage>")
@@ -147,7 +161,7 @@ class Loader:
                 if (i.listed_at is None or pd.Timestamp(i.listed_at).tz_localize(None) < stop)
                 and (i.delisted_at is None or pd.Timestamp(i.delisted_at).tz_localize(None) > start)
             ]  # fmt: skip
-            symbols |= {i.symbol for i in listed}
+            pairs |= {(i.exchange, i.symbol) for i in listed}
             self._say(f"universe: <g>{len(listed)}</g> symbols its sets may hold in the period")
         elif self.universe is not None:
             if self.aux is None:
@@ -155,48 +169,77 @@ class Loader:
             since = self.universe.reads_from(start.value)
             aux = {"caps": self._caps(since), "daily_bars": self._daily_bars(exchange, since)}
             lists = self.universe.lists_between(aux["caps"], aux["daily_bars"], start.value, stop.value - 1)
-            symbols |= {s for chosen in lists.values() for s in chosen}
+            pairs |= {(exchange, s) for chosen in lists.values() for s in chosen}
             times = list(lists)
-            self._say(f"universe: <g>{len(lists)}</g> lists rebuilt from {times[0]} to {times[-1]}, <g>{len(symbols)}</g> symbols on them")  # fmt: skip
-        if not symbols:
+            self._say(f"universe: <g>{len(lists)}</g> lists rebuilt from {times[0]} to {times[-1]}, <g>{len(pairs)}</g> symbols on them")  # fmt: skip
+        if not pairs:
             raise ValueError("no symbols to load: give load(..., universe=top(...)) or load(..., symbols=...)")
-        symbols = sorted(symbols)
+        if unknown := sorted({e for e, _ in pairs} - set(venues)):
+            raise ValueError(f"symbols on {unknown}, which the universe does not hold: load(..., symbols=...) names a row 'EXCHANGE:SYMBOL' of the universe's exchanges {venues}")  # fmt: skip
+        named = sorted((MarketData.row_name(e, s, several), e, s) for e, s in pairs)
+        symbols = [n for n, _, _ in named]
+        # - each exchange's symbols and the rows they fill
+        by_venue = {v: ([s for _, e, s in named if e == v], [j for j, (_, e, _) in enumerate(named) if e == v]) for v in venues}  # fmt: skip
+
+        def each(dtype: str, since: pd.Timestamp, columns: tuple[str, ...]) -> Iterator[tuple[int, pd.DataFrame]]:
+            for v, (names, rows_at) in by_venue.items():
+                if names:
+                    for j, frame in self._each(v, dtype, names, since, stop, columns):
+                        yield rows_at[j], frame
+
         bar_ns = self.timeframe.ns
         columns = self.OHLC + (self.VOLUMES if self.volumes else ()) + (("quote_volume",) if self.quote_volume else ())
         grid = np.arange(start.value, stop.value, bar_ns, dtype=np.int64)
         rows = {c: np.full((len(symbols), len(grid)), np.nan) for c in columns}
         # - each symbol's table is copied into the arrays as it comes and then dropped
-        for j, frame in self._each(exchange, self._ohlc(self.timeframe), symbols, start, stop, columns):
+        for j, frame in each(self._ohlc(self.timeframe), start, columns):
             k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns
             inside = (k >= 0) & (k < len(grid))
             for c in columns:
                 rows[c][j, k[inside]] = frame[c].to_numpy(np.float64)[inside]
         funding = None
         if self.funding:
-            records = self._each(exchange, "funding_payment", symbols, start, stop, ("funding_rate",))
-            funding = Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy(np.float64)) for j, f in records])  # fmt: skip
+            records = each("funding_payment", start, ("funding_rate", "funding_interval_hours"))
+            funding = Funding.of([(f.index.values.astype("datetime64[ns]").astype(np.int64), j, f["funding_rate"].to_numpy(np.float64), f["funding_interval_hours"].to_numpy(np.float64)) for j, f in records])  # fmt: skip
         tables = {}
+        tf = self.fields_timeframe or self.timeframe
+        f_grid = np.arange(start.value, stop.value, tf.ns, dtype=np.int64)
         for source, names in self._tables().items():
-            values = {n: np.full((len(symbols), len(grid)), np.nan) for n in names}
+            values = {n: np.full((len(symbols), len(f_grid)), np.nan) for n in names}
             columns = tuple(dict.fromkeys(catalog.market[n].column or n for n in names))
-            for j, frame in self._each(exchange, f"{source}({self.timeframe.text})", symbols, start, stop, columns):
-                k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns
-                inside = (k >= 0) & (k < len(grid))
+            for j, frame in each(f"{source}({tf.text})", start, columns):
+                k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - f_grid[0]) // tf.ns
+                inside = (k >= 0) & (k < len(f_grid))
                 for n in names:
                     values[n][j, k[inside]] = frame[catalog.market[n].column or n].to_numpy(np.float64)[inside]
             tables |= values
+        fine = None
+        if self.fields_timeframe is not None:
+            # - the fields' own data: the same rows on the finer grid, with no bar prices
+            first = next(iter(tables.values()))
+            fine = MarketData(
+                start, tf, symbols, first, first, first, first, np.ones(len(symbols)), np.ones(len(symbols)),
+                np.ones(len(symbols)), np.ones(len(symbols)), tables=tables,
+                exchange=None if several else exchange, exchanges=tuple(e for _, e, _ in named) if several else None,
+            )  # fmt: skip
+            fine.open = fine.high = fine.low = fine.close = None
+            tables = {}
         since = (start - pd.Timedelta(self.series_history.ns, "ns")).normalize()
-        series = {(b.symbol, b.timeframe.text): next(self._each(exchange, self._ohlc(b.timeframe), [b.symbol], since, stop, self.OHLC))[1] for b in self.series}  # fmt: skip
-        venue = [lookup.find_symbol(exchange, c) for c in symbols]
+        series = {}
+        for b in self.series:
+            v, s = b.symbol.split(":", 1) if several else (exchange, b.symbol)
+            series[(b.symbol, b.timeframe.text)] = next(self._each(v, self._ohlc(b.timeframe), [s], since, stop, self.OHLC))[1]  # fmt: skip
+        venue = [lookup.find_symbol(e, s) for _, e, s in named]
         if any(v is None for v in venue):
-            raise ValueError(f"no instrument in Qubx's lookup for {[c for c, v in zip(symbols, venue) if v is None]} on {exchange}")  # fmt: skip
+            raise ValueError(f"no instrument in Qubx's lookup for {[n for (n, _, _), v in zip(named, venue) if v is None]}")  # fmt: skip
         return MarketData(
             start, self.timeframe, symbols, rows["open"], rows["high"], rows["low"], rows["close"],
             tick_size=np.array([v.tick_size for v in venue]), lot_size=np.array([v.lot_size for v in venue]),
             min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
             volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"), quote_volume=rows.get("quote_volume"),
-            funding=funding, series=series, tables=tables,
-            aux=aux, exchange=exchange,
+            funding=funding, series=series, tables=tables, aux=aux,
+            exchange=None if several else exchange, exchanges=tuple(e for _, e, _ in named) if several else None,
+            fine=fine,
         )  # fmt: skip
 
     def _tables(self) -> dict[str, tuple[str, ...]]:
@@ -211,24 +254,24 @@ class Loader:
             out.setdefault(f.source, []).append(name)
         return {k: tuple(v) for k, v in out.items()}
 
-    def _exchange(self) -> str:
+    def _exchanges(self) -> list[str]:
+        """
+        The exchanges the rows are on, sorted: the universe's (one for a Top), or the one given.
+        """
         match self.universe:
             case None:
-                venue = None
+                found = set()
             case Top():
-                venue = self.universe.venue
+                found = {self.universe.venue}
             case _:
                 found = {e for x in Instruments.outermost(self.universe) for e in x.exchanges()}
-                if len(found) != 1:
-                    raise NotImplementedError(f"a universe over {len(found)} exchanges ({', '.join(sorted(found))}): one exchange per run is built")  # fmt: skip
-                venue = found.pop()
         if self.exchange is not None:
-            if venue is not None and venue != self.exchange:
-                raise ValueError(f"exchange {self.exchange!r} differs from the universe's {venue!r}")
-            return self.exchange
-        if venue is None:
+            if found and found != {self.exchange}:
+                raise ValueError(f"exchange {self.exchange!r} differs from the universe's {sorted(found)}")
+            return [self.exchange]
+        if not found:
             raise ValueError("give load(..., exchange=...): there is no universe to name the venue")
-        return venue
+        return sorted(found)
 
     def _each(self, exchange: str, dtype: str, symbols: list[str], since: pd.Timestamp, stop: pd.Timestamp, columns: tuple[str, ...]) -> Iterator[tuple[int, pd.DataFrame]]:  # fmt: skip
         """
@@ -242,7 +285,9 @@ class Loader:
         A lake that stores all symbols of a day in one file then reads each file once per batch.
         """
         place = f"{exchange}.{self.market}"
-        plans = {c: self._plan(self._path(place, dtype, c), since, stop, columns) for c in symbols}
+        store = self._store_of(dtype)
+        kind = dtype if store is self.storage else f"{dtype}@{self._name(store).replace(':', '_').replace('/', '_')}"
+        plans = {c: self._plan(self._path(place, kind, c), since, stop, columns) for c in symbols}
         by_spans: dict[tuple, list[int]] = {}
         for j, c in enumerate(symbols):
             if plans[c][1]:
@@ -250,8 +295,8 @@ class Loader:
         self._say_plan(dtype, symbols, plans, by_spans, since, stop)
         for j, c in enumerate(symbols):
             if not plans[c][1]:
-                yield j, self._slice(Kept(self._path(place, dtype, c)).read()[list(columns)], since, stop)
-        reader = self._storage(self.storage)[exchange, self.market] if by_spans else None
+                yield j, self._slice(Kept(self._path(place, kind, c)).read()[list(columns)], since, stop)
+        reader = self._storage(store)[exchange, self.market] if by_spans else None
         for spans, todo in by_spans.items():
             for g in range(0, len(todo), self.batch):
                 group = todo[g : g + self.batch]
@@ -259,13 +304,13 @@ class Loader:
                 for j in group:
                     symbol = symbols[j]
                     reuse, _, (lo, hi) = plans[symbol]
-                    path = self._path(place, dtype, symbol)
+                    path = self._path(place, kind, symbol)
                     frame = self._join(read.pop(symbol), Kept(path).read() if reuse else None, spans)
                     frame = self._columns(frame, columns, exchange, symbol, dtype)
                     self._keep(path, frame, lo, hi)
                     yield j, self._slice(frame[list(columns)], since, stop)
             if self.folder is not None:
-                self._say(f"<c>{dtype}</c>: <g>{len(todo)}</g> tables written to the cache <m>{Path(self.folder).expanduser() / place / dtype}</m>")  # fmt: skip
+                self._say(f"<c>{dtype}</c>: <g>{len(todo)}</g> tables written to the cache <m>{Path(self.folder).expanduser() / place / kind}</m>")  # fmt: skip
 
     def _read_many(self, reader: Any, group: list[str], dtype: str, spans: list[tuple], columns: tuple[str, ...]) -> dict[str, list[pd.DataFrame]]:  # fmt: skip
         """
@@ -351,7 +396,7 @@ class Loader:
              of each comes from the cache.
         """
         cached = sum(1 for c in symbols if not plans[c][1])
-        self._say(f"<c>{dtype}</c> for {len(symbols)} symbols, {self._range(since, stop)}: <g>{cached}</g> all from the cache, <r>{len(symbols) - cached}</r> to read from <c>{self._name(self.storage)}</c>")  # fmt: skip
+        self._say(f"<c>{dtype}</c> for {len(symbols)} symbols, {self._range(since, stop)}: <g>{cached}</g> all from the cache, <r>{len(symbols) - cached}</r> to read from <c>{self._name(self._store_of(dtype))}</c>")  # fmt: skip
         for spans, todo in by_spans.items():
             names = [symbols[j] for j in todo]
             partly = sum(1 for c in names if plans[c][0])
@@ -378,13 +423,13 @@ class Loader:
         return pd.concat(parts) if parts else read[0]
 
     def _columns(self, frame: pd.DataFrame, columns: tuple[str, ...], exchange: str, symbol: str, dtype: str) -> pd.DataFrame:  # fmt: skip
-        missing = [c for c in columns if c not in frame.columns]
+        missing = [c for c in columns if c not in frame.columns and c not in self.OPTIONAL]
         if missing and len(frame):
             raise KeyError(f"{exchange} {symbol} {dtype} has no {missing} in {self.storage}. Its columns: {list(frame.columns)}")  # fmt: skip
         if not len(frame):
             # - no rows in the period: an empty table on a time index, so it slices and joins as one with rows
             return pd.DataFrame({c: pd.Series(dtype=np.float64) for c in columns}, index=pd.DatetimeIndex([], name=frame.index.name))  # fmt: skip
-        return frame.reindex(columns=list(columns)) if missing else frame
+        return frame.reindex(columns=list(columns)) if any(c not in frame.columns for c in columns) else frame
 
     @staticmethod
     def _years(since: pd.Timestamp, stop: pd.Timestamp) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
@@ -485,6 +530,28 @@ class Loader:
     def _keep(path: Path | None, frame: pd.DataFrame, since: pd.Timestamp, stop: pd.Timestamp) -> None:
         if path is not None:
             Kept(path).write(frame, since, stop)
+
+    def _store_of(self, dtype: str) -> Any:
+        """
+        The storage `dtype` is read from: the one `storages` names for it, else `storage`. A key's timeframe may be
+        written as jet or Qubx writes it: "ohlc(1m)" or "ohlc(1min)".
+        """
+        want = self._typed(dtype)
+        for key, store in (self.storages or {}).items():
+            if self._typed(key) == want:
+                return store
+        return self.storage
+
+    @staticmethod
+    def _typed(dtype: str) -> tuple:
+        # - a data type as (name, timeframe in ns), e.g. "ohlc(1min)" -> ("ohlc", 60e9); one with no timeframe as itself
+        name, _, rest = dtype.partition("(")
+        if not rest.endswith(")"):
+            return (dtype,)
+        try:
+            return (name, Length.of(rest[:-1]).ns)
+        except (ValueError, TypeError):
+            return (dtype,)
 
     @staticmethod
     def _storage(storage: Any) -> Any:

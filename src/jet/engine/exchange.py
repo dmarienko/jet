@@ -17,6 +17,7 @@ qubx.core.mixins.trading, qubx.core.basics Position and the account's cash booki
 """
 
 from enum import IntEnum
+from typing import Any
 
 import numpy as np
 from numba import njit, types
@@ -123,12 +124,14 @@ class Venue(structref.StructRefProxy):
         "lot_scale",  # - 1 / quantity step for each symbol, used to round sizes to the step
         "min_size",  # - smallest order size of each symbol
         "min_notional",  # - smallest order value of each symbol in quote currency (0: no limit)
-        "maker",  # - fee rate for fills of resting limit orders
-        "taker",  # - fee rate for all other fills
+        "maker",  # - fee rate of each symbol for fills of resting limit orders
+        "taker",  # - fee rate of each symbol for all other fills
     )
 
     def __new__(cls, half_tick, tick_scale, lot, lot_scale, min_size, min_notional, maker, taker):
-        return structref.StructRefProxy.__new__(cls, half_tick, tick_scale, lot, lot_scale, min_size, min_notional, float(maker), float(taker))  # fmt: skip
+        n = len(half_tick)
+        maker, taker = (np.ascontiguousarray(np.broadcast_to(np.asarray(r, dtype=np.float64), (n,))) for r in (maker, taker))  # fmt: skip
+        return structref.StructRefProxy.__new__(cls, half_tick, tick_scale, lot, lot_scale, min_size, min_notional, maker, taker)  # fmt: skip
 
     @staticmethod
     def scale(step: float) -> float:
@@ -138,7 +141,7 @@ class Venue(structref.StructRefProxy):
         return recip
 
     @classmethod
-    def of(cls, tick: np.ndarray, lot: np.ndarray, min_size: np.ndarray, min_notional: np.ndarray, maker: float, taker: float) -> "Venue":  # fmt: skip
+    def of(cls, tick: np.ndarray, lot: np.ndarray, min_size: np.ndarray, min_notional: np.ndarray, maker: Any, taker: Any) -> "Venue":  # fmt: skip
         return cls(
             np.asarray(tick, dtype=np.float64) / 2, np.array([cls.scale(x) for x in tick]),
             np.asarray(lot, dtype=np.float64), np.array([cls.scale(x) for x in lot]),
@@ -206,7 +209,10 @@ class Exchange(structref.StructRefProxy):
         "order_fill_price",  # - fill price of an already triggered stop
         "order_tag",  # - tactic's tag of the order in each slot
         "order_level",  # - tactic's level of the order in each slot (ladder add level or Market side)
-        "cash",  # - account cash
+        "cash",  # - cash of each account: one account, or one per exchange (SimulationSettings capital per exchange)
+        "account",  # - index in cash of each symbol's account
+        "moved",  # - transfers between accounts (time, from account, to account, amount), first n_moved rows used
+        "n_moved",  # - number of transfers
         "next_id",  # - id for the next order
         "placed_size",  # - size of the order last placed, after Qubx's size checks
         "filled_now",  # - 1 if the order last placed filled immediately
@@ -222,7 +228,7 @@ class Exchange(structref.StructRefProxy):
     )
 
     @classmethod
-    def empty(cls, n: int, capital: float, slots: int = 8, fill_cap: int = 1024) -> "Exchange":
+    def empty(cls, n: int, capital: Any, slots: int = 8, fill_cap: int = 1024, account: np.ndarray | None = None) -> "Exchange":  # fmt: skip
         lowest, highest = np.iinfo(np.int64).min, np.iinfo(np.int64).max
         symbols = dict(
             qty=np.zeros(n), avg_price=np.zeros(n), opened_qty=np.zeros(n), mark=np.full(n, np.nan),
@@ -238,7 +244,10 @@ class Exchange(structref.StructRefProxy):
         orders |= {f: np.zeros((n, slots)) for f in ("order_qty", "order_price", "order_fill_price")}
         run = dict(
             n_order=np.zeros(1, dtype=np.int64), reordered=np.zeros(1, dtype=np.int64),
-            popped=np.full(1, -1, dtype=np.int64), popped_time=np.zeros(1, dtype=np.int64), cash=np.array([float(capital)]),
+            popped=np.full(1, -1, dtype=np.int64), popped_time=np.zeros(1, dtype=np.int64),
+            cash=np.array(capital, dtype=np.float64).reshape(-1),
+            account=np.zeros(n, dtype=np.int64) if account is None else np.asarray(account, dtype=np.int64),
+            moved=np.empty((64, 4)), n_moved=np.zeros(1, dtype=np.int64),
             next_id=np.ones(1, dtype=np.int64), placed_size=np.zeros(1), filled_now=np.zeros(1, dtype=np.int64),
             filled_qty=np.zeros(1), filled_price=np.zeros(1), fills=np.empty((fill_cap, len(Fill))),
             n_fills=np.zeros(1, dtype=np.int64), pending=np.empty((n * slots, len(Pending))),
@@ -327,7 +336,56 @@ def equity(ex):
     for c in range(len(ex.qty)):
         if not np.isnan(ex.mark[c]):
             open_pnl += ex.qty[c] * (ex.mark[c] - ex.avg_price[c])
-    return ex.cash[0] + open_pnl
+    cash = ex.cash[0]
+    for a in range(1, len(ex.cash)):
+        cash += ex.cash[a]
+    return cash + open_pnl
+
+
+@njit(cache=True)
+def account_equity(ex, a):
+    # - one account's cash + the open P&L of its symbols' positions
+    open_pnl = 0.0
+    for c in range(len(ex.qty)):
+        if ex.account[c] == a and not np.isnan(ex.mark[c]):
+            open_pnl += ex.qty[c] * (ex.mark[c] - ex.avg_price[c])
+    return ex.cash[a] + open_pnl
+
+
+@njit(cache=True)
+def rebalance(ex, t, imbalance, min_amount):
+    """
+    The transfers between accounts as a strategy's Qubx backtest makes them: when the accounts' equities are `imbalance` or more
+    apart relative to their mean (max |equity - mean| / mean), the richest moves min(richest - mean, mean - poorest)
+    to the poorest, unless it is under `min_amount`. Qubx's simulated transfer is instant.
+    """
+    n_acc = len(ex.cash)
+    if n_acc < 2:
+        return
+    eq = np.empty(n_acc)
+    for a in range(n_acc):
+        eq[a] = account_equity(ex, a)
+    mean = eq.mean()
+    if mean <= 0.0:
+        return
+    hi, lo = int(np.argmax(eq)), int(np.argmin(eq))
+    if max(eq[hi] - mean, mean - eq[lo]) / mean < imbalance:
+        return
+    amount = min(eq[hi] - mean, mean - eq[lo])
+    if amount < min_amount:
+        return
+    ex.cash[hi] -= amount
+    ex.cash[lo] += amount
+    k = ex.n_moved[0]
+    if k == ex.moved.shape[0]:
+        grown = np.empty((2 * k, 4))
+        grown[:k] = ex.moved
+        ex.moved = grown
+    ex.moved[k, 0] = t
+    ex.moved[k, 1] = hi
+    ex.moved[k, 2] = lo
+    ex.moved[k, 3] = amount
+    ex.n_moved[0] = k + 1
 
 
 @njit(cache=True)
@@ -583,7 +641,7 @@ def book(ex, v, c, qty, price, taker, oid, tag, level, t):
     ex.changed[c] = 1
     q = ex.qty[c]
     lot = v.lot[c]
-    fee = abs(qty * price) * (v.taker if taker else v.maker)
+    fee = abs(qty * price) * (v.taker[c] if taker else v.maker[c])
     new_q = on_grid((c_round(q / lot) + c_round(qty / lot)) * lot, v.lot_scale[c], False)
     deal_pnl = 0.0
     if q != new_q:
@@ -607,7 +665,7 @@ def book(ex, v, c, qty, price, taker, oid, tag, level, t):
         ex.qty[c] = new_q
         if (not was_open and has_opening) or (has_closing and has_opening):
             ex.episode_start[c] = t
-    ex.cash[0] += deal_pnl - fee
+    ex.cash[ex.account[c]] += deal_pnl - fee
     ex.mark[c] = price
     k = ex.n_fills[0]
     if k == ex.fills.shape[0]:
@@ -634,7 +692,7 @@ def charge_funding(ex, c, rate, t):
     q = ex.qty[c]
     if q != 0.0 and t >= ex.episode_start[c] and t > ex.last_funding[c] and not np.isnan(ex.mark[c]):
         paid = q * ex.mark[c] * rate
-        ex.cash[0] -= paid
+        ex.cash[ex.account[c]] -= paid
         ex.last_funding[c] = t
         k = ex.n_paid[0]
         if k == ex.paid.shape[0]:

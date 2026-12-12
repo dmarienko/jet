@@ -455,6 +455,41 @@ runs.tearsheet()  # - and runs.monthly_returns_table(), runs.pnl_by_symbols(), r
 The 2026-12-09 sets replace this section's `venue(...)` and `.of(...)`: legs are rows of `B + H` with Instrument fields
 (`U.market_type`, `U.base`), grouped with `groupby("base")` (phase 2).
 
+Built for case 8 (2026-12-12):
+
+- Data over several exchanges: `load(universe=B + H, ...)` reads each exchange's bars, funding and fields into one
+  MarketData. Its rows are named "EXCHANGE:SYMBOL" when they span several exchanges, as Qubx's portfolio log names
+  them (Dmitry, 2026-12-12); data over one exchange keeps plain symbols. Each row's Instrument comes from its own
+  exchange (`MarketData.exchanges`), a set holds only its own exchange's rows, and `U["HYPERLIQUID.F:BTCUSDC"]` or
+  `U["BTCUSDC"]` picks a row (tests/test_venues.py).
+- `U.bid`, `U.ask` (canvas E35): the store's `quote` table, `load(..., fields=("bid", "ask"))`. A 1-minute row stamped
+  t is the quote at t; an hourly row stamped T is the hour's last 1-minute quote.
+- Fees per set: `costs(B.fees(...) + H.fees(...) + funding())`, each row charged its set's rates; one `fees(...)` still
+  charges every row (Costs.rates).
+- Accounts per exchange: `SimulationSettings(capital={"BINANCE.UM": 50_000, "HYPERLIQUID.F": 50_000},
+  transfers=dict(every="1h", imbalance=0.3, min_amount=15))` (Dmitry, 2026-12-12): each row's fees and funding go to
+  its exchange's account, the equity is their sum, and on the hour the richer account moves min(richest - mean,
+  mean - poorest) to the poorer when they are `imbalance` or more apart (as the reference's Qubx backtest does), before the
+  bar's funding. `run.transfers` lists them.
+- Fields at a finer timeframe: `load(..., fields=("bid", "ask"), fields_timeframe="1m")` (Dmitry, 2026-12-12) puts
+  them on their own grid (MarketData.fine). Values over them stay on the minute rows; `x.at("1h")` brings them to the
+  bars, as of each hour (through the row stamped one minute before). Read on the bars directly, they raise.
+- `U.funding_interval_hours`: the hours the last funding payment was paid for (the store's column), held as
+  `funding_rate`.
+- `pairs(side=, enter=, leave=, size=FixedLeverage(...), execution="future_spread")` with
+  `entry_by(..., max_entries=, rank_by=, unique_legs=True)` and `at(..., after="open")` (canvas E36; execution
+  spelled by Dmitry, 2026-12-12): jet.execution.Pairs, jet.engine.pairs. Not maker-taker: both legs fill at the
+  decision as the reference's Qubx backtest fills them.
+- A storage per data type: `load(..., storages={"funding_payment": "<storage>"})` (Dmitry, 2026-12-12), read instead
+  of `storage` for that type, its tables kept apart in the cache; a key's timeframe as jet or Qubx writes it.
+- `to_qubx` over several exchanges: columns "<exchange>:<symbol>_...", each row's instrument, commissions and
+  executions from its own exchange (tests/test_venues.py TestQubxSessionOverExchanges).
+- A set over the store's listing (`perps(...)`) answers `.exchange`, `.market_type`, `.base`, `.quote`, `.symbol` with
+  each row's Instrument field, as other sets do. Text fields compare and join row by row:
+  `B[B.symbol == B.base + B.quote]` keeps the rows whose symbol is base plus quote (on Hyperliquid it drops the
+  dex-prefixed markets such as XYZ-STXUSDC). A string literal in an expression is still read as a length of time
+  (`Expr.wrap`), so compare a field with another field, not with "BTC".
+
 One strategy holding each asset on several legs, of any market type Qubx's lookup has (SPOT, MARGIN, SWAP, FUTURE,
 ...), e.g. long spot and short perp. The names are proposals.
 

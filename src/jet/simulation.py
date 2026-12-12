@@ -42,7 +42,9 @@ class SimulationSettings:
 
     start: str | None = None  # - first bar to trade, UTC (None: the data's first bar)
     stop: str | None = None  # - no decisions on bars opening at or after stop, UTC (None: run to the end)
-    capital: float = 1_000_000.0  # - starting cash
+    # - starting cash: one account, or one account per exchange of the rows, e.g. {"BINANCE.UM": 50_000,
+    # - "HYPERLIQUID.F": 50_000}, each row's fees and funding booked to its exchange's account
+    capital: float | dict[str, float] = 1_000_000.0
     # - symbols in the universe at the start, before its first change (Qubx's simulate(instruments=...))
     instruments: tuple[str, ...] = ()
     # - history a symbol's series starts with when the symbol joins the universe (None: Qubx's default, 5 bars below 1h,
@@ -50,10 +52,40 @@ class SimulationSettings:
     warmup: Length | None = None
     # - delay of a bar's first update after its open, and of its last update before its end (Qubx uses 5s on 1m bars)
     indent: Length = "5s"
+    # - transfers between the accounts of a capital per exchange, as a strategy's Qubx backtest makes them (Dmitry,
+    # - 2026-12-12): dict(every="1h", imbalance=0.3, min_amount=15) (None: none)
+    transfers: dict | None = None
+
+    TRANSFER_KEYS = ("every", "imbalance", "min_amount")
 
     def __post_init__(self) -> None:
         self.warmup = Length.of(self.warmup)
         self.indent = Length.of(self.indent)
+        if self.transfers is not None:
+            if not isinstance(self.capital, dict):
+                raise ValueError("SimulationSettings(transfers=...) moves cash between accounts: give capital per exchange, e.g. capital={'BINANCE.UM': 50_000, 'HYPERLIQUID.F': 50_000}")  # fmt: skip
+            if set(self.transfers) != set(self.TRANSFER_KEYS):
+                raise ValueError(f"SimulationSettings(transfers=...) takes {', '.join(self.TRANSFER_KEYS)}, e.g. dict(every='1h', imbalance=0.3, min_amount=15); got {sorted(self.transfers)}")  # fmt: skip
+
+    @property
+    def total_capital(self) -> float:
+        """
+        The starting cash of all accounts.
+        """
+        return float(sum(self.capital.values())) if isinstance(self.capital, dict) else float(self.capital)
+
+    def accounts(self, data: Any) -> tuple[np.ndarray, np.ndarray | None]:
+        """
+        The starting cash of each account and each row's account (None: one account for every row).
+        """
+        if not isinstance(self.capital, dict):
+            return np.array([float(self.capital)]), None
+        names = list(self.capital)
+        venues = [e for e, _ in data.row_pairs()]
+        missing = sorted({str(e) for e in venues if e not in self.capital})
+        if missing:
+            raise ValueError(f"SimulationSettings(capital=...) has no account for the rows' exchanges {missing}")
+        return np.array([float(self.capital[e]) for e in names]), np.array([names.index(e) for e in venues], dtype=np.int64)  # fmt: skip
 
 
 class Simulator:
@@ -98,7 +130,8 @@ class Simulator:
         out, first = self.engine.run(x), x.bars.first
         if self.at_sessions is not None:
             out, first = self._on_real_bars(out), int(self.at_sessions[first])
-        return Result(self.real, out, x.capital, first, x.venue.maker, x.venue.taker, x.bars.offsets)
+        accounts = list(self.settings.capital) if isinstance(self.settings.capital, dict) else None
+        return Result(self.real, out, self.settings.total_capital, first, x.venue.maker, x.venue.taker, x.bars.offsets, accounts)  # fmt: skip
 
     @classmethod
     def simulate(cls, data: MarketData, *strategies: Chain | Step, **named: Any) -> Result | Results:
@@ -161,7 +194,7 @@ class Simulator:
                 self._ev = whole
         if after_on.any():
             # - the same rules on values as a decision just after a bar's first update reads them
-            whole, self._ev = self._ev, OpenView(self._ev)
+            whole, self._ev = self._ev, OpenView(self._ev, after_at)
             try:
                 open_rules = tactic.rules(self, strategy)
             finally:
@@ -181,13 +214,15 @@ class Simulator:
                 self._ev.offsets,
                 self._ev.first,
             ),  # fmt: skip
-            venue=Venue.of(
-                data.tick_size, data.lot_size, data.min_size, data.min_notional, costs.fees.maker, costs.fees.taker
-            ),
+            venue=Venue.of(data.tick_size, data.lot_size, data.min_size, data.min_notional, *costs.rates(data)),
             funding=funding,
             tactic=tactic,
             rules=rules,
-            capital=s.capital,
+            capital=self.settings.accounts(data)[0],
+            account=self.settings.accounts(data)[1],
+            transfer_every=0 if s.transfers is None else Length.of(s.transfers["every"]).ns,
+            imbalance=0.0 if s.transfers is None else float(s.transfers["imbalance"]),
+            min_amount=0.0 if s.transfers is None else float(s.transfers["min_amount"]),
             start_symbols=np.array([data.symbols.index(c) for c in s.instruments], dtype=np.int64),
             universe_slot=int((self._ev.offsets <= self._universe_at(strategy)).sum()),
             universe_at=self._universe_at(strategy),
@@ -558,7 +593,7 @@ class Simulator:
             case BeforeOpenView():
                 view = BeforeOpenView(whole, self._ev.at)
             case OpenView():
-                view = OpenView(whole)
+                view = OpenView(whole, self._ev.at)
             case _:
                 view = whole
         value = np.asarray(view.value(expr), dtype=dtype)

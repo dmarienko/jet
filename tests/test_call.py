@@ -34,6 +34,26 @@ class TestCall:
         # - known from the period's bars on; the last bar has no decision
         assert got.iloc[20:-1].notna().all().all() and got.iloc[-1].isna().all()
 
+    def test_a_value_read_off_a_universe_is_shown_on_the_rows_it_holds(self) -> None:
+        # - BTCUSDT closes 100 -> 120 and ETHUSDT 50 -> 40: a close over 110 holds BTCUSDT from the middle on only
+        data = four_hour_bars()
+        universe = U.close > 110
+        ema = ta.ema(universe.close, 13)
+        got, held = ema(data), universe(data)
+        assert got["ETHUSDT"].isna().all() and held["ETHUSDT"].eq(False).all()
+        # - the last bar has no decision, so no value
+        np.testing.assert_array_equal(got["BTCUSDT"].notna().to_numpy()[:-1], held["BTCUSDT"].to_numpy()[:-1])
+        # - where it is held, the value over the row's whole series, as a run computes it
+        whole = ta.ema(U["BTCUSDT", "ETHUSDT"].close, 13)(data)
+        np.testing.assert_array_equal(got["BTCUSDT"][held["BTCUSDT"]], whole["BTCUSDT"][held["BTCUSDT"]])
+        assert (universe.close > 0)(data)["ETHUSDT"].eq(False).all()
+
+    def test_a_universe_holding_no_row_shows_no_value(self) -> None:
+        never = (U.close >= 1e30).at("1d")
+        c = never.close
+        z = (ta.sma(c, 5) - c.mean("2d")) / c.std("2d")
+        assert z(four_hour_bars()).isna().all().all()
+
 
 class TestCallAt:
     def test_a_decision_just_after_the_open_reads_the_bar_before(self) -> None:

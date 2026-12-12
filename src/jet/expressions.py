@@ -43,7 +43,8 @@ class Expr:
         """
         The value on loaded market data as a run evaluates it, every row of the data in the universe: Qubx indicators,
         bars of other timeframes, values held from schedules. A table of the data's bars by symbol, e.g.
-        ta.ema(portfolio.close, 13)(data).
+        ta.ema(portfolio.close, 13)(data), NaN (false) where the set the value is read off does not hold the row at that
+        bar (on_its_rows).
 
         With `at`, a time just after a bar's open (as at("@00:01") in a chain), as the decision at that time reads it:
         the row of a bar holds what its decision reads, the bar before's values, records (market caps, funding) and sets
@@ -59,14 +60,34 @@ class Expr:
         ev.need(tuple({id(n): n for n in self.nodes() if isinstance(n, (Qubx, QubxOutput, TakerImbalance))}.values()))
         shape, index = (data.n_symbols, data.bars), pd.to_datetime(data.grid)
         if at is None:
-            return pd.DataFrame(np.broadcast_to(np.asarray(ev.value(self)), shape).T, index=index, columns=list(data.symbols))  # fmt: skip
+            v = self.on_its_rows(ev, np.broadcast_to(np.asarray(ev.value(self)), shape))
+            return pd.DataFrame(v.T, index=index, columns=list(data.symbols))
         fires = Times.between(at, int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1)
         into = set(((fires - data.grid[0]) % data.bar_ns).tolist())
         if len(into) != 1 or next(iter(into)) >= ev.offsets[0]:
             raise NotImplementedError(f"{self!r}(data, at={at!r}): one time into every bar, before the bar's first update, is built")  # fmt: skip
-        v = np.broadcast_to(np.asarray(BeforeOpenView(ev, into.pop()).value(self)), shape)
+        view = BeforeOpenView(ev, into.pop())
+        v = self.on_its_rows(view, np.broadcast_to(np.asarray(view.value(self)), shape))
         # - index k of the view is the decision of bar k + 1: the rows run from the second bar to the day after the last
         return pd.DataFrame(v.T, index=pd.to_datetime(data.grid + data.bar_ns), columns=list(data.symbols))
+
+    def on_its_rows(self, data: Any, v: np.ndarray) -> np.ndarray:
+        """
+        `v`, this value on `data`, NaN (false for a true / false value) where the set it is read off does not hold the
+        row at that bar: what expr(data) shows. Computed before over each row's whole series, as a run computes it, so
+        the values kept are the ones a decision reads. A value read off no set, or off several, is kept on every row.
+        """
+        from jet.sets import Instruments
+
+        try:
+            rows = Expr.rows_of(self)
+        except ValueError:
+            # - fields read off several sets: no one set says which rows
+            rows = None
+        if rows is None:
+            return v
+        held = np.broadcast_to(Instruments.mask_of(data, rows), v.shape)
+        return v & held if v.dtype == np.bool_ else np.where(held, v, np.nan)
 
     def children(self) -> tuple["Expr", ...]:
         return ()

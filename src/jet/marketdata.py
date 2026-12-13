@@ -67,7 +67,7 @@ class Catalog:
 
 
 SPREAD = "spread"  # - preprocessed spreads between two exchanges, read from a folder (load(storages=...))
-# - per asset, one-minute quotes of a long and a short exchange, the spreads
+# - per asset, from one-minute quotes of a long and a short exchange: the spreads
 # - (short bid - long bid) and (short ask - long ask) over the mean of the two mids, kept on the hour's first row. A
 # - row is held until the next: a decision reads the file's last row at or before its time
 SPREAD_FIELDS = (

@@ -98,7 +98,7 @@ class Loader:
     series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
     series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
     aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
-    # - a storage per Qubx data type, read instead of `storage` for that type, e.g. {"funding_payment": "<storage>"}
+    # - a storage per Qubx data type, read instead of `storage` for that type, e.g. {"funding_payment": "<storage URI>"}
     # - (Dmitry, 2026-12-12); its tables are kept apart from the default storage's in the cache
     storages: dict[str, Any] | None = None
     exchange: str | None = None  # - exchange as named in Qubx's lookup (None: the universe's)
@@ -260,7 +260,7 @@ class Loader:
 
     def _spreads(self, names: tuple[str, ...], named: list[tuple[str, str, str]], grid: np.ndarray, bar_ns: int) -> dict[str, np.ndarray]:  # fmt: skip
         """
-        Fields of preprocessed spreads (jet.marketdata.SPREAD) from the folder `storages={"spread": ...}` names,
+        Fields of preprocessed spread files (jet.marketdata.SPREAD) from the folder `storages={"spread": ...}` names,
         laid out as: each row reads spreads/long_exchange=<its exchange>/short_exchange=<the other
         exchange>/asset=<its base>/data.parquet. A row of the file stamped T is known at T, the close of the bar
         before, and is put on that bar: a decision in the bar opening at T reads it (MarketData.closed_column). A row

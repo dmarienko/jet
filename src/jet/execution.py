@@ -575,7 +575,7 @@ class Pairs(Tactic):
     """
     Pairs of the two rows of one asset on two venues, long one and short the other, opened and closed together with the
     same quantity, as a funding-arbitrage strategy's Qubx backtest runs them. Written `pairs(side=leg, enter=enter, leave=leave,
-    size=FixedLeverage(0.125), execution="future_spread")` in `entry_by(..., max_entries=10, rank_by=ev,
+    size=FixedLeverage(0.1), execution="future_spread")` in `entry_by(..., max_entries=5, rank_by=ev,
     unique_legs=True)`, after `at("1h +2min", after="open")`.
 
       1. `side`: +1 where the row may be the long leg of its pair; its partner, the other row of its asset (`base`),

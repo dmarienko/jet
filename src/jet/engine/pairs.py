@@ -1,7 +1,7 @@
 """
 The Pairs tactic on the exchange (jet.engine.exchange): each pair is the two rows of one asset on two venues, long one
-and short the other, opened and closed together with the same quantity. Written after a funding-arbitrage strategy's Qubx
-backtest runs.
+and short the other, opened and closed together with the same quantity, as a funding-arbitrage strategy's Qubx
+backtest runs them.
 
 At a decision:
 

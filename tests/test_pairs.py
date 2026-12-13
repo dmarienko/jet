@@ -1,5 +1,5 @@
 """
-pairs(...): the two rows of one asset on two venues opened and closed together, filled as the reference's Qubx backtest
+pairs(...): the two rows of one asset on two venues opened and closed together, filled as a funding-arbitrage strategy's Qubx backtest
 fills them (execution="future_spread").
 """
 

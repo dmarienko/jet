@@ -93,7 +93,7 @@ Read only off a set; `dir(U)` lists them, and a typo raises naming the closest.
 | `U.funding_interval_hours` | `funding=True` | the hours the last payment was for |
 | `U.capitalization` | `caps=True, aux=...` | per asset, the last record before the day |
 | `U.bid`, `U.ask` | `fields=("bid", "ask")` | the store's quote table; with `fields_timeframe="1m"` on their own 1-minute grid, and `x.at("1h")` brings a value over them to the bars |
-| `U.bid_spread_ema_30`, `U.future_bid_spread_sma_30`, `U.future_ask_spread_sma_30`, ... | `fields=(...)`, `storages={"spread": <folder>}` | preprocessed spreads between two exchanges, each row the file where it is the long leg, held to its last row; `pairs(execution="future_spread")` fills on the two future means when they are loaded |
+| `U.bid_spread_ema_30`, `U.future_bid_spread_sma_30`, `U.future_ask_spread_sma_30`, ... | `fields=(...)`, `storages={"spread": <folder>}` | preprocessed spreads between two exchanges from files, each row the file where it is the long leg, held to its last row; `pairs(execution="future_spread")` fills on the two future means when they are loaded |
 | `U.open_interest` | | not read yet: raises when evaluated |
 
 ### Expressions and methods (`jet.expressions`, `jet.methods`)
@@ -180,7 +180,7 @@ As a Qubx strategy reads them at its decisions, periods in bars as Qubx takes th
 ### Data (`jet.loading.Loader`)
 
 ```python
-data = load(universe=U, timeframe="1h", funding=True, storage="<storage>", aux="<storage>",
+data = load(universe=U, timeframe="1h", funding=True, storage="<bars and funding>", aux="<caps and daily bars>",
             start="2024-01-01", stop="2025-01-01")
 ```
 

@@ -21,9 +21,8 @@ U = exchanges.perps("BINANCE.UM")
 
 class BandTracker(PositionsTracker):
     """
-    quantkit.trackers.buffering BufferedPositionsTracker as the case 9 reference runs it (ATR(10, sma) in % of daily bars, target
-    risk 1.0, sign_flip "hold"), and with `edge` the reference's step to the
-    band's edge. Written out here: quantkit is not one of jet's dependencies.
+    quantkit.trackers.buffering BufferedPositionsTracker as the case's reference runs it (ATR(10, sma) in % of daily
+    bars, target risk 1.0, sign_flip "hold"), and with `edge` the reference's step to the band's edge. Written out here: quantkit is not one of jet's dependencies.
     """
 
     def __init__(self, sizer, buffer: float, edge: bool) -> None:

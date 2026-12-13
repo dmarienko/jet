@@ -8,19 +8,19 @@ description: Use when changing the jet library's own code (src/jet/...): adding 
 ## Overview
 
 jet must give the fills of the Qubx runs it reproduces. A change is done when the parity check passes, the spelling is
-one its owner (Dmitry) agreed, and the docs say what was built. Logic is never changed to bring numbers closer to a
+one its owner agreed, and the docs say what was built. Logic is never changed to bring numbers closer to a
 reference without a Qubx check behind it.
 
 ## Before writing code
 
 1. **Look for an existing way.** `README.md` ("Built so far") and `docs/chain.md`. Example: pandas' `pct_change` is
    already `x.ret(length)` (docs/chain.md) - adding the name is a question, not a task.
-2. **Agree the spelling.** A name Dmitry wrote himself in the request is agreed. Any other new or renamed public
+2. **Agree the spelling.** A name the owner wrote in the request is agreed. Any other new or renamed public
    name, argument or data type: show him the variants with their tradeoffs and wait; do not implement a guess and ask
    afterwards. In a request with both kinds, build the agreed part and ask about the rest. Behaviour beyond the name
    (NaN, zeros, what a value means as a signal) follows the library the method mirrors; say it in the message.
-   Record agreements in `docs/chain.md` as a section "Agreed (Dmitry, <date>) and built: ..."; proposals go under
-   "Chosen, not yet agreed".
+   Record what was built in `docs/chain.md` as a design point: a section named by what it builds (no names or dates
+   in the heading); proposals go under "Chosen, not yet agreed".
 3. **Public entry points** are a class's staticmethod exported in `src/jet/__init__.py` (`load = Loader.load`,
    `logo = Banner.show`), not module-level functions.
 
@@ -47,7 +47,7 @@ case 1's expected trades, private names "none". Then:
 
 - `docs/chain.md`: what was built, the agreement, and the test that checks it.
 - `README.md` "Built so far": the spelling in its table or list.
-- Commit and push only when Dmitry says so; no attribution lines in the message.
+- Commit and push only when the owner says so; no attribution lines in the message.
 
 ## Common mistakes
 

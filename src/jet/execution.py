@@ -584,7 +584,7 @@ class Pairs(Tactic):
          `rank_by` first, at most `max_entries` pairs held, no row in two pairs.
       3. `size`: FixedLeverage(leverage), each row's notional as a fraction of the equity before the decision's fills,
          at the mean of the two rows' quote mids; the same quantity on both rows (jet.engine.pairs).
-      4. `execution` "future_spread" (Dmitry 2026-12-12): both legs fill at the decision
+      4. `execution` "future_spread": both legs fill at the decision
          with taker fees, the long row at its quote, the short row at that price plus the mean of the next 30
          one-minute quote spreads x the mean of the two mids. Reads the rows' bid and ask on a 1-minute grid,
          load(..., fields=("bid", "ask"), fields_timeframe="1m"), or those means from preprocessed spread files,

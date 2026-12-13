@@ -7,7 +7,7 @@ chain gives the slots the engine reads (`jet.slots.Slots`, internal), so the eng
 top20 >> entry_by(market(cross * FixedRisk(0.01))) >> exit_by(stop(...) | after("7d")) >> costs(U.fees(...) + funding())
 ```
 
-## Agreed (Dmitry, 2026-12-08)
+## The chain's shape
 
 1. The shape `top20 >> entry_by(...) >> exit_by(...) >> costs(...)`: `>>` between steps.
 2. A tactic holds its own signal and sizing: `market(cross * FixedRisk(0.01))`, `ladder(dip, size=0.004, ...)`,
@@ -17,7 +17,7 @@ top20 >> entry_by(market(cross * FixedRisk(0.01))) >> exit_by(stop(...) | after(
 4. Costs are one step, the fees and funding added: `costs(U.fees(...) + funding())`.
 5. `at("00:00:01", ...)`: the times of the entry decisions, a step before `entry_by` (Qubx's schedule format since phase 3).
 
-## Agreed (Dmitry, 2026-12-09) and built: sets of instruments and their fields
+## Sets of instruments and their fields
 
 This is what jet has of the rules agreed for the chain's shape (phase 1).
 
@@ -37,14 +37,13 @@ universe >> entry_by(...)                              # - a universe starts a c
    of the rows the set leaves out: `(V.quote_volume.mean("24h") >= 1e6).at("1h")` with `V = U[~U.base.isin(...)]`
    never holds the bases V drops.
 2. Rows of an exchange the lookup has no instruments of (stocks, CFDs) come from the data: the data names its
-   `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes (Dmitry,
-   2026-12-09: "From the loaded data").
+   `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes.
 3. `.if_has_position_then(policy)`: "wait_for_change" (the default; a leaving symbol goes once its position is
    closed, whatever closed it, as Qubx's on_alter_position; the reference Qubx runs use it and match;
    tests/test_universe_order.py) and "close" (at the change, the symbol's orders are cancelled and
    its position closed at the market, at the change's own time; checked against Qubx, tests/test_leaving.py).
    "wait_for_close" raises until built. At each universe change, rows delisted within a day of it are left out, as
-   Qubx's set_universe does (Dmitry, 2026-12-10). A change and an open decision of one bar run in time order: a
+   Qubx's set_universe does. A change and an open decision of one bar run in time order: a
    change on the hour comes before a decision at the hour's first second, which sees the symbols that just joined,
    at their last close (their warmup history's), and not those that just left. Such a decision reads the bar before's
    market data, and the sets and `.at(...)` values as they stand at its time: `x.sum(across="symbols")` over a
@@ -53,26 +52,26 @@ universe >> entry_by(...)                              # - a universe starts a c
    the run applies it, the rows delisted within a day of a change left out, as a Qubx strategy's ctx.instruments
    (jet.evaluation.Evaluation.hold; tests/test_universe_delisting_rows.py).
    With `market(...)`, any signal to a symbol waiting to leave closes its position and the symbol leaves, as Qubx's
-   "wait_for_change" does (Dmitry, 2026-12-10; tests/test_universe_order.py). The other tactics are not checked for
+   "wait_for_change" does (tests/test_universe_order.py). The other tactics are not checked for
    it.
 4. `.at(schedule)` over market data: at a time inside bar k, the value of the last bar closed by then (bar k at its
    last second, else bar k - 1), held from bar k on; a non-number keeps the value before.
-5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (Dmitry: the last rate paid, held on every
-   bar until the next payment, from the bar the payment falls in) and `capitalization` (Dmitry: per asset, the
+5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (the last rate paid, held on every
+   bar until the next payment, from the bar the payment falls in) and `capitalization` (per asset, the
    Instrument's underlying, the last record before the bar's day, as Top ranks; `load(..., caps=True)`).
-   `funding_payment` (Dmitry: the rate on the bar of each payment, NaN between, Qubx's data type name), so a day's
+   `funding_payment` (the rate on the bar of each payment, NaN between, Qubx's data type name), so a day's
    payments are `U.funding_payment.sum("1d")` on any bar length and venue cadence. `x.sum("1d")`, `x.mean("90d")` and
    `x.count("24h")`, `x.max / min / std("24h")` along time per row; the same with `across="symbols"` per bar across the
    set's rows (NaN skipped, as pandas; a count of nothing is 0; std with ddof=1). `x.log()`, `x.ceil()`, `x ** y`,
    `x.notna()`, `x.isna()`. `U.time` is the bar's open time in ns; `U.listed_at`, `U.delisted_at`
    read as ns, so `U.time - U.listed_at >= "90d"`. A row's asset (per-asset fields) is its Instrument's
-   underlying in Qubx's lookup, no mapping in jet (Dmitry). `open_interest` raises when evaluated: not read yet. The reference cap-ranked universe keeps `top(...)` (its filters are open).
+   underlying in Qubx's lookup, no mapping in jet. `open_interest` raises when evaluated: not read yet. The reference cap-ranked universe keeps `top(...)` (its filters are open).
 
-## Agreed (Dmitry, 2026-12-09) and built: expression methods (phase 2)
+## Expression methods
 
 ```python
 iff(cond, a)                                           # - a where cond holds, NaN (no signal) elsewhere; replaces Where
-x == 2, x != 0                                         # - comparisons, as < and > (Dmitry: "== builds a comparison")
+x == 2, x != 0                                         # - comparisons, as < and > (== builds a comparison)
 x.rank(desc=True, across="symbols", method="dense")    # - across the rows of x's set at each bar, as pandas' rank
 lo, hi = x.quantile((1/3, 2/3), over="30d", across="symbols", min_period="30d").at("@00:00:00")
 x.corr(y, across="symbols"), x.clip(lo, hi), x.ffill(), x.between_time("07:00", "19:45", tz="America/New_York")
@@ -93,7 +92,7 @@ U.days_until(events, on="entry", by="symbol") == 0     # - days to the row's nex
 4. Not built from the canvas, not on phase 2's list: `notna`, `ceil`, `std(window)`, `sum(window)`, `sum(across=)`,
    `ewm` without `groupby`, `between_time`'s shifted clock (`tz="America/New_York+7h"`).
 
-## Agreed (Dmitry, 2026-12-09) and built: times (phase 3)
+## Times of decisions
 
 ```python
 schedule("1h -1s")                          # - true on the bar whose decision is at hh:59:59; replaces Every / every=
@@ -115,11 +114,11 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    from records (`funding_rate`, `funding_payment`, `capitalization`), which it reads as of its own time
    (jet.evaluation.BeforeOpenView): at 00:00:01 it sees the payment made at 00:00:00, as a Qubx strategy does.
    Checked against Qubx with funding payments every 4 hours (tests/test_funding_open.py).
-5. "d" on the row's calendar (sessions): built for daily bars (Dmitry, 2026-12-10, "let's do a"; below). On intraday
+5. "d" on the row's calendar (sessions): built for daily bars (below). On intraday
    bars "d" is 24 h, and raises on rows with a session calendar.
 
 
-## Agreed (Dmitry, 2026-12-09) and built: signals and fees (phase 4)
+## Signals and fees
 
 1. In `market(side * sizing)`, a side of 0 is a target of 0 and closes the position, as Qubx's sizers turn an emitted 0
    into target 0; NaN is no signal and does nothing. Checked against Qubx with planned 0 signals (tests/test_market.py).
@@ -131,7 +130,7 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    reading "1d" as 24 h. Daily rows: below.
 
 
-## Built from canvas E25-E28 (cases 4a / 4b), the parts the canvas states, 2026-12-10
+## Entry stops sized by risk, exit stops, decisions on a clock, values taken after the open
 
 1. `stops(...) * FixedRisk(risk, max_leverage=)`: each entry stop is sized from the distance between its level and the
    exit stop's level at its decision, as Qubx's FixedRiskSizer: min(equity x risk / |stop / level - 1|, max_leverage x
@@ -148,11 +147,11 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    decision's view); a decision before the first update does not see it. Checked against Qubx (tests/test_held_after_open.py;
    without `after="open"` the fills differ).
 
-Not built from those nodes (questions for Dmitry): `schedule(..., tz=)` and `between_time` on a shifted clock,
+Not built from those nodes (open questions): `schedule(..., tz=)` and `between_time` on a shifted clock,
 `groupby("date")` on a clock, `stop(position.open_price * f)` with `stops(...)`, `U.fees(points=)`, 1-minute bars on a
 session calendar (4a's ATR on daily session bars and its "09:30" in the row's calendar).
 
-## Agreed (Dmitry, 2026-12-11) and built: a hedge row, holding a quantity, exits over the open price
+## A hedge row, holding a quantity, exits over the open price
 
 ```python
 universe >> at("@23:59:59") >> entry_by(market(iff(short, -1) * FixedLeverage(0.05, hold_qty=True)))
@@ -171,7 +170,7 @@ universe >> at("@23:59:59") >> entry_by(market(iff(short, -1) * FixedLeverage(0.
 3. `when(x op f * position.open_price)` with market: above. Checked against a Qubx strategy closing at 0.2 % from the
    opening fill each minute (TestOpenPriceExit; at 0.15 %, 0.25 % or 0.3 % in jet the fills differ).
 
-## Agreed (Dmitry, 2026-12-11) and built: case 9's universe rule, halflife smoothing, the no-trade band
+## Keeping universe members, halflife smoothing, the no-trade band
 
 ```python
 universe = (r <= 40).at("@00:00:00").keep_while(r <= 50)       # - a member stays until its rank is over 50
@@ -183,7 +182,7 @@ universe >> entry_by(market(w * FixedLeverage(1.0), band=1.0, to_edge=True))
    time before and `keep` is true now; held between (jet.runvalues.KeepWhile). Checked against a Qubx strategy
    keeping the same members (tests/test_keep_while.py; with keep rank 1, i.e. no staying, the fills differ). Not the
    case 9 reference's rule: its screened universe keeps incumbents within the
-   keep rank first, then fills with newcomers to exactly n; this one can hold more than n. Open question for Dmitry.
+   keep rank first, then fills with newcomers to exactly n; this one can hold more than n. Open question.
 2. `x.ewm(halflife="90d")`: pandas' ewm(halflife=..., adjust=True) mean, the halflife in the data's bars; `.std()` on
    it is pandas' ewm std (bias=False), as the reference computes the IC volatility
    (`s.ewm(halflife=..., min_periods=halflife // 4).std()`; its min_periods is not in the spelling).
@@ -196,7 +195,7 @@ universe >> entry_by(market(w * FixedLeverage(1.0), band=1.0, to_edge=True))
    Daily bars only so far. tests/test_band.py (to the target and to the edge; another width or the other mode in jet
    gives other fills).
 
-## Agreed (Dmitry, 2026-12-10) and built: "d" on daily bars of a session calendar
+## Days on daily bars of a session calendar
 
 Daily bars on real dates, rows with a session calendar (the Instrument's `calendar`, e.g. `MarketData(...,
 calendar="XNAS")`; sessions from exchange_calendars). A day with no session holds no bar.
@@ -216,7 +215,7 @@ calendar="XNAS")`; sessions from exchange_calendars). A day with no session hold
    a session date.
 
 
-## Agreed (Dmitry, 2026-12-09) and built: values known only during the run (phase 5)
+## Values known only during the run
 
 ```python
 level = target.at("1h +44min +59s").groupby("hour").ewm(alpha=0.8, start=0.0)   # - 24 books in one series
@@ -235,7 +234,7 @@ U >> entry_by(limit(held, price="close")) >> costs(U.fees(maker=0.0002, taker=0.
    decisions that have one, and the run gives the same 18,194 fills.
 
 
-## Agreed (Dmitry, 2026-12-09 / 10) and built: resting orders (phase 6)
+## Resting orders
 
 ```python
 buy = stops(long=hi, short=lo, active=win, per_side=1, per="1d", oco=True) * FixedLeverage(1.0)
@@ -250,7 +249,7 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
 2. `entry_by(..., max_entries=n, per="1d")`: at most n entries of the strategy in each period; the entry that uses the
    last one cancels every other entry stop (stops so far; a ladder's max_entries stays positions at once).
 3. Checked against Qubx strategies placing their own stop orders (tests/test_stops.py).
-4. Ladder has no `active=` (Dmitry, 2026-12-10: "no variants that changed executions"): its first bid is moved at each
+4. Ladder has no `active=` (no variants that change executions): its first bid is moved at each
    decision where the entry holds and cancelled at the first where it does not; `first_lives` is gone.
 5. Not built from the canvas: FixedRisk sizing of stops (4a, 4b), a `stop(...)` exit at a level for stops,
    `max_leverage=`, at(..., tz=), `.at(..., after=)`.
@@ -270,8 +269,8 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
    - `perps` takes the venue as Qubx's lookup names it: `perps("BINANCE.UM")`.
    - `top` keeps its arguments: `blacklist=` (the sketch wrote `without=`).
    - `limit(Stagger(...))`, the staggered books, is a tactic the sketch did not have.
-4. `FixedLeverage(leverage, price="close", capital="before_exits")` (proposed by Kira 2026-12-11 for case 6; Dmitry
-   agreed to such a sizing, not yet to this spelling): the size at the bar's close (the quote's mid) instead of the
+4. `FixedLeverage(leverage, price="close", capital="before_exits")` (proposed for case 6; such a sizing is
+   agreed, this spelling not yet): the size at the bar's close (the quote's mid) instead of the
    ask / bid, on the equity read before the decision's orders instead of after its closes. The defaults,
    `price="quote"` and `capital="after_exits"`, are Qubx's FixedLeverageSizer. Checked against a Qubx strategy sizing
    itself so (tests/test_sizing_at_close.py; with either default in jet the fills differ).
@@ -280,27 +279,25 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
      smoothing with fewer values is NaN (pandas' min_periods). `median(over=...)` along time is new; `median(across=)`
      is as before.
    - `x.qcut(q, across="symbols")`: per bar, pandas' qcut(row, q, labels=False, duplicates="drop").
-   - `x.fillna(value)`: a NaN replaced by a number or an expression, as pandas' fillna (Dmitry asked for a shorter
-     `iff(x.isna(), 0.0, x)`, 2026-12-11; the name is pandas').
+   - `x.fillna(value)`: a NaN replaced by a number or an expression, as pandas' fillna (a shorter
+     `iff(x.isna(), 0.0, x)`; the name is pandas').
    - Lake fields: `next_funding_rate` (the store's funding table's `funding_rate`: the rate the exchange shows for
      its next payment, at the bar's end; `funding_rate` stays the last rate paid), `imbalance_bps_200_avg` and
      `imbalance_ratio_bps_200_avg` (table `l2_imbalance_bps`). A catalog field can name its table column
      (`Field.column`) when the two differ.
-   - `x.winsorize(q, across="symbols")`: per bar, values clipped at their q and 1 - q quantiles across the set's rows
-     (Dmitry, 2026-12-11).
-   - `x.diff(length)`: as pandas' diff, the length a time as for `lag` (Dmitry, 2026-12-11); pandas' pct_change is
+   - `x.winsorize(q, across="symbols")`: per bar, values clipped at their q and 1 - q quantiles across the set's rows.
+   - `x.diff(length)`: as pandas' diff, the length a time as for `lag`; pandas' pct_change is
      `x.ret(length)`.
    - `expr(data, at="@00:01")`: the value as the decision at that time just after each bar's open reads it (the bar
      before's values, records and sets as of then), a row per decision's bar from the data's second bar to the bar
      after its last. Without `at`, as before: the whole bar's values.
 6. A bar's value (open, high, low, close, volumes) is NaN on a bar where the symbol has no data, as in a pandas panel;
    `x.ffill()` carries the last one. The funding rate and the market cap hold their last record. Until 2026-12-11 jet
-   carried every field's last value over such bars (Dmitry, 2026-12-11). Without the carry
+   carried every field's last value over such bars. Without the carry
    no reference run moves (the parity runs and cases 1, 2, 3, 6), and case 9's weights equal its reference's
    (tests/test_no_bar.py).
 7. `P.select(n, by, join=, stay=, stay_to=, distinct=, over="60d", residual=True, after="30d", returns=,
-   read_at="@00:01")` (Dmitry asked for a selector separate from `top`, with filters given by the user, 2026-12-11;
-   the argument names are mine): a dated set chosen day by day from P's rows, as case 9's reference
+   read_at="@00:01")` (a selector separate from `top`, with filters given by the user): a dated set chosen day by day from P's rows, as case 9's reference
    chooses its universe. Each decision ranks the rows by `by`, largest first, among those passing `join` (or `stay`
    for a row held the day before); with `distinct`, a row among the first 3n whose correlation of returns over `over`
    (less each row's beta to the equal-weight mean, when `residual`) with a larger row kept is over `distinct` is left
@@ -346,7 +343,7 @@ The tactics, inside `entry_by(...)`:
 - `ladder(entry, size, first_below, adds=[(level, size), ...], compound=False)`: on a bar where `entry` is true, a
   first bid of `size` times the starting capital (times the equity at the decision with `compound=True)`,
   `first_below` under the close (a number or an expression), moved at each decision where `entry` holds and cancelled
-  at the first where it does not (no `active=`: Dmitry, 2026-12-10, only spellings that keep the reference
+  at the first where it does not (no `active=`: only spellings that keep the reference
   executions), then adds at each level from the first
   fill's price, each its multiple of the first buy. With entry_by's `rank_by`, first bids are placed only for the free
   places, on the symbols of the highest rank first, and a resting first bid holds its place.
@@ -364,8 +361,8 @@ The exits, joined with `|` inside `exit_by(...)`:
   is placed again at each decision, at that decision's price.
 - `stop(price)`: a stop order, filled at its price.
 - `after("5d", part=1.0)`: sells at the close once the position is that old. With market, an entry of the symbol at
-  that decision replaces the close (one order to its target) and the position's age restarts at it (Dmitry, 2026-12-11;
-  tests/test_market.py TestMarketExits).
+  that decision replaces the close (one order to its target) and the position's age restarts at it
+  (tests/test_market.py TestMarketExits).
 - `when(condition, block=None)`: sells at the close where the condition holds; checked only at some times with
   `& schedule(...)`, e.g. `when(cond & schedule("1h -1s"))` at each hour's last bar. New positions stay blocked for `block` after it held, the decision where it held included. With no `block`,
   a new position may open at that decision. With market, the condition may compare an expression with the open price:
@@ -459,7 +456,7 @@ Built for case 8 (2026-12-12):
 
 - Data over several exchanges: `load(universe=B + H, ...)` reads each exchange's bars, funding and fields into one
   MarketData. Its rows are named "EXCHANGE:SYMBOL" when they span several exchanges, as Qubx's portfolio log names
-  them (Dmitry, 2026-12-12); data over one exchange keeps plain symbols. Each row's Instrument comes from its own
+  them; data over one exchange keeps plain symbols. Each row's Instrument comes from its own
   exchange (`MarketData.exchanges`), a set holds only its own exchange's rows, and `U["HYPERLIQUID.F:BTCUSDC"]` or
   `U["BTCUSDC"]` picks a row (tests/test_venues.py).
 - `U.bid`, `U.ask` (canvas E35): the store's `quote` table, `load(..., fields=("bid", "ask"))`. A 1-minute row stamped
@@ -467,23 +464,22 @@ Built for case 8 (2026-12-12):
 - Fees per set: `costs(B.fees(...) + H.fees(...) + funding())`, each row charged its set's rates; one `fees(...)` still
   charges every row (Costs.rates).
 - Accounts per exchange: `SimulationSettings(capital={"BINANCE.UM": 50_000, "HYPERLIQUID.F": 50_000},
-  transfers=dict(every="1h", imbalance=0.3, min_amount=15))` (Dmitry, 2026-12-12): each row's fees and funding go to
+  transfers=dict(every="1h", imbalance=0.3, min_amount=15))`: each row's fees and funding go to
   its exchange's account, the equity is their sum, and on the hour the richer account moves min(richest - mean,
   mean - poorest) to the poorer when they are `imbalance` or more apart (as the reference's Qubx backtest does), before the
   bar's funding. `run.transfers` lists them.
-- Fields at a finer timeframe: `load(..., fields=("bid", "ask"), fields_timeframe="1m")` (Dmitry, 2026-12-12) puts
+- Fields at a finer timeframe: `load(..., fields=("bid", "ask"), fields_timeframe="1m")` puts
   them on their own grid (MarketData.fine). Values over them stay on the minute rows; `x.at("1h")` brings them to the
   bars, as of each hour (through the row stamped one minute before). Read on the bars directly, they raise.
 - `U.funding_interval_hours`: the hours the last funding payment was paid for (the store's column), held as
   `funding_rate`.
 - `pairs(side=, enter=, leave=, size=FixedLeverage(...), execution="future_spread")` with
-  `entry_by(..., max_entries=, rank_by=, unique_legs=True)` and `at(..., after="open")` (canvas E36; execution
-  spelled by Dmitry, 2026-12-12): jet.execution.Pairs, jet.engine.pairs. Not maker-taker: both legs fill at the
+  `entry_by(..., max_entries=, rank_by=, unique_legs=True)` and `at(..., after="open")` (canvas E36): jet.execution.Pairs, jet.engine.pairs. Not maker-taker: both legs fill at the
   decision as the reference's Qubx backtest fills them.
-- A storage per data type: `load(..., storages={"funding_payment": "<storage URI>"})` (Dmitry, 2026-12-12), read instead
+- A storage per data type: `load(..., storages={"funding_payment": "<storage URI>"})`, read instead
   of `storage` for that type, its tables kept apart in the cache; a key's timeframe as jet or Qubx writes it.
 - Data of another source next to the store's: `load(..., fields=("bid_spread_ema_30", "future_bid_spread_sma_30",
-  "future_ask_spread_sma_30"), storages={"spread": "<folder>"})` (Dmitry, 2026-12-12, D of the spellings shown):
+  "future_ask_spread_sma_30"), storages={"spread": "<folder>"})`:
   preprocessed spread files, the ones case 8's reference reads, as the data type `spread`, their column names as
   fields (jet.marketdata.SPREAD_FIELDS). Each row reads
   `spreads/long_exchange=<its exchange>/short_exchange=<the other>/asset=<its base>/data.parquet`; a row stamped T is

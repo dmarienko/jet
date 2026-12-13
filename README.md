@@ -1,8 +1,28 @@
 # Jet: Just Expression Tester
 
-A strategy is written as a chain of steps over expressions of (time, symbol), evaluated into plain arrays, and run bar
-by bar by one numba engine that repeats Qubx's simulator: the same strategy gives the same fills as a Qubx simulation,
-in seconds. `docs/chain.md` describes the chain.
+```text
+⠀⠀⠀⠀⠀⣼⣧⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⣼⠇⠸⣧⠀⠀⠀⠀ JET ⎜ Just Expression Tester
+⠀⠀⣠⣾⣿⡄⢠⣿⣷⣄⠀⠀     ⎜ (c) 2026, ver. 0.1.0
+⡠⠾⠿⣿⣿⣷⣾⣿⣿⠿⠷⢄     ⎜
+⠀⠀⠀⠘⡿⠋⠙⢿⠃⠀⠀⠀
+```
+
+Jet is a backtester for trading strategies over many instruments at once: crypto perpetuals on one exchange or
+several, stocks on a session calendar. A strategy is written as a chain of steps over expressions of (time, symbol):
+
+- **which instruments** may trade (a set from Qubx's instrument lookup, a ranked top, a selection day by day);
+- **when** decisions happen (each bar's close, or times in Qubx's schedule format);
+- **the signal**, from market data, Qubx's indicators and methods along time and across symbols;
+- **the size** (fixed leverage, fixed risk at a stop, inverse volatility, weights);
+- **how it trades** (market, limit, ladders of bids, entry stops, pairs over two exchanges);
+- **how positions close** (takes, stops, time, conditions) and **what it costs** (fees, funding).
+
+The expressions are evaluated on the loaded data into plain arrays, and one numba engine runs bar by bar over them,
+repeating Qubx's simulator: the same strategy gives the same fills as a Qubx simulation, in seconds. Each tactic is
+checked fill by fill against a Qubx simulation of the same strategy (`tests/`). Market data comes from Qubx's
+storages and is kept in a local cache; results are read with Qubx's reports (tearsheet, monthly returns, P&L by
+symbol). `docs/chain.md` describes the chain and each design point; `jet.logo()` prints the logo above.
 
 ## How a run works
 

@@ -52,8 +52,8 @@ class SimulationSettings:
     warmup: Length | None = None
     # - delay of a bar's first update after its open, and of its last update before its end (Qubx uses 5s on 1m bars)
     indent: Length = "5s"
-    # - transfers between the accounts of a capital per exchange, as a strategy's Qubx backtest makes them (Dmitry,
-    # - 2026-12-12): dict(every="1h", imbalance=0.3, min_amount=15) (None: none)
+    # - transfers between the accounts of a capital per exchange, as a strategy's Qubx backtest makes them:
+    # - dict(every="1h", imbalance=0.3, min_amount=15) (None: none)
     transfers: dict | None = None
 
     TRANSFER_KEYS = ("every", "imbalance", "min_amount")
@@ -96,7 +96,7 @@ class Simulator:
     same expression objects, as strategy.replace(...) keeps them.
 
     On daily bars of rows with a session calendar (stocks on "XNAS"), the runs read the sessions laid end to end, so
-    that a length in days counts sessions and no decision falls on a day without a session (Dmitry, 2026-12-10):
+    that a length in days counts sessions and no decision falls on a day without a session:
 
       1. Bar i of the runs is the i-th session of the data, stamped `first session + i days`.
       2. `start` and `stop` are read as the first session on or after them.
@@ -429,7 +429,7 @@ class Simulator:
     def _without_delisting(self, strategy: Slots, mask: np.ndarray, first: int) -> np.ndarray:
         """
         The universe without the rows delisted within a day of each universe change, as Qubx's set_universe leaves them
-        out (DelistingDetector, delisting_check_days=1; Dmitry, 2026-12-10).
+        out (DelistingDetector, delisting_check_days=1).
 
           1. The changes: the times of the universe's .at(...) schedules, a Top's rebuilds and a dated set's dates, else
              the run's first bar.

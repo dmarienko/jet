@@ -98,8 +98,8 @@ class Loader:
     series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
     series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
     aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
-    # - a storage per Qubx data type, read instead of `storage` for that type, e.g. {"funding_payment": "<storage URI>"}
-    # - (Dmitry, 2026-12-12); its tables are kept apart from the default storage's in the cache
+    # - a storage per Qubx data type, read instead of `storage` for that type, e.g. {"funding_payment": "<storage URI>"};
+    # - its tables are kept apart from the default storage's in the cache
     storages: dict[str, Any] | None = None
     exchange: str | None = None  # - exchange as named in Qubx's lookup (None: the universe's)
     market: str = "SWAP"  # - market type, e.g. "SWAP"

@@ -84,7 +84,7 @@ class MarketData:
     quote: str | None = None  # - quote currency of the rows not in Qubx's lookup
     calendar: str | None = None  # - trading calendar of the rows not in Qubx's lookup, e.g. "XNAS" (None: 24/7)
     # - each row's exchange when the rows span several exchanges (None: the rows are on `exchange`); the rows are then
-    # - named "EXCHANGE:SYMBOL", as Qubx's portfolio log names them (Dmitry, 2026-12-12), and `exchange` is None
+    # - named "EXCHANGE:SYMBOL", as Qubx's portfolio log names them, and `exchange` is None
     exchanges: tuple[str, ...] | None = None
     # - fields read at a finer timeframe than the bars (load(..., fields_timeframe=...)), on their own grid: data of the
     # - same rows whose tables hold them (None: none)
@@ -342,7 +342,7 @@ class MarketData:
     def funding_rate(self, at: int | None = None) -> np.ndarray:
         """
         (symbols, bars) the last funding rate paid, held on every bar until the next payment, from the bar the payment
-        falls in; NaN before the first (Dmitry, 2026-12-10). With `at`, as funding_payment(at).
+        falls in; NaN before the first. With `at`, as funding_payment(at).
         """
         return pd.DataFrame(self.funding_payment(at).T).ffill().to_numpy().T
 

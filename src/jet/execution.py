@@ -586,8 +586,9 @@ class Pairs(Tactic):
          at the mean of the two rows' quote mids; the same quantity on both rows (jet.engine.pairs).
       4. `execution` "future_spread" (Dmitry 2026-12-12): both legs fill at the decision
          with taker fees, the long row at its quote, the short row at that price plus the mean of the next 30
-         one-minute quote spreads x the mean of the two mids. Reads the rows' bid and ask on a 1-minute grid:
-         load(..., fields=("bid", "ask"), fields_timeframe="1m").
+         one-minute quote spreads x the mean of the two mids. Reads the rows' bid and ask on a 1-minute grid,
+         load(..., fields=("bid", "ask"), fields_timeframe="1m"), or those means from preprocessed spread files,
+         load(..., fields=("future_bid_spread_sma_30", "future_ask_spread_sma_30"), storages={"spread": <folder>}).
 
     Decides only at the chain's at(...) times.
     """
@@ -666,11 +667,17 @@ class Pairs(Tactic):
         Per bar and long row, the short row's entry and exit price over the long row's, in mids: the mean over the
         WINDOW one-minute rows both venues quote, from the first at or after the bar's open, of (short bid - long bid)
         and of (short ask - long ask) over the mean of the two mids (the spread files' future_{bid,ask}_spread_sma_30). NaN where
-        fewer rows follow.
+        fewer rows follow. Read from the spread files when the data has those two fields (load(..., fields=(...),
+        storages={"spread": ...})): the file's last row at or before the bar's open (the loader puts a row on the bar
+        before its stamp).
         """
+        named = (f"future_bid_spread_sma_{self.WINDOW}", f"future_ask_spread_sma_{self.WINDOW}")
+        if all(n in data.tables for n in named):
+            blank = np.full((1, data.n_symbols), np.nan)
+            return tuple(np.ascontiguousarray(np.concatenate([blank, data.column(n)[:, :-1].T])) for n in named)  # fmt: skip
         fine = data.fine
         if fine is None or not {"bid", "ask"} <= set(fine.tables):
-            raise ValueError("pairs(execution='future_spread') reads the rows' one-minute quotes: load(..., fields=('bid', 'ask'), fields_timeframe='1m')")  # fmt: skip
+            raise ValueError("pairs(execution='future_spread') reads the rows' one-minute quotes, load(..., fields=('bid', 'ask'), fields_timeframe='1m'), or preprocessed spread files, load(..., fields=('future_bid_spread_sma_30', 'future_ask_spread_sma_30'), storages={'spread': '<folder>'})")  # fmt: skip
         bid, ask = fine.tables["bid"], fine.tables["ask"]
         partner = self.partners(data)
         w = self.WINDOW

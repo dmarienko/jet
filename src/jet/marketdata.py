@@ -66,8 +66,29 @@ class Catalog:
         return NotImplementedError(f"{name} ({f.doc}, from {f.source}) is in the catalog but jet does not read it yet")
 
 
+SPREAD = "spread"  # - preprocessed spreads between two exchanges, read from a folder (load(storages=...))
+# - per asset, one-minute quotes of a long and a short exchange, the spreads
+# - (short bid - long bid) and (short ask - long ask) over the mean of the two mids, kept on the hour's first row. A
+# - row is held until the next: a decision reads the file's last row at or before its time
+SPREAD_FIELDS = (
+    *(
+        Field(f"{side}_spread_ema_{n}", SPREAD, "instrument", "fraction", f"EMA (span {n}) of the {side} spread: the other exchange's {side} less this row's, over the mean of the two mids")  # fmt: skip
+        for n in (5, 30, 60)
+        for side in ("bid", "ask")
+    ),
+    *(
+        Field(f"future_{side}_spread_sma_{n}", SPREAD, "instrument", "fraction", f"mean of the {side} spread over the next {n} one-minute rows")  # fmt: skip
+        for n in (5, 30, 60)
+        for side in ("bid", "ask")
+    ),
+    *(Field(f"future_bid_spread_min_{n}", SPREAD, "instrument", "fraction", f"lowest bid spread over the next {n} one-minute rows") for n in (5, 30, 60)),  # fmt: skip
+    *(Field(f"future_ask_spread_max_{n}", SPREAD, "instrument", "fraction", f"highest ask spread over the next {n} one-minute rows") for n in (5, 30, 60)),  # fmt: skip
+)
+
+
 catalog = Catalog(
     (
+        *SPREAD_FIELDS,
         Field("open", "ohlc", "instrument", "quote currency", "first price of the bar"),
         Field("high", "ohlc", "instrument", "quote currency", "highest price of the bar"),
         Field("low", "ohlc", "instrument", "quote currency", "lowest price of the bar"),

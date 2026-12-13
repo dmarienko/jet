@@ -482,6 +482,14 @@ Built for case 8 (2026-12-12):
   decision as the reference's Qubx backtest fills them.
 - A storage per data type: `load(..., storages={"funding_payment": "<storage>"})` (Dmitry, 2026-12-12), read instead
   of `storage` for that type, its tables kept apart in the cache; a key's timeframe as jet or Qubx writes it.
+- Data of another source next to the store's: `load(..., fields=("bid_spread_ema_30", "future_bid_spread_sma_30",
+  "future_ask_spread_sma_30"), storages={"spread": "<folder>"})` (Dmitry, 2026-12-12, D of the spellings shown):
+  preprocessed spread files (the ones case 8's reference reads), the data type `spread`, their column names as fields (jet.marketdata.SPREAD_FIELDS).
+  Each row reads `spreads/long_exchange=<its exchange>/short_exchange=<the other>/asset=<its base>/data.parquet`; a row
+  stamped T is put on the bar before T (known at its close) and held until the next, as the reference reads the
+  file's last row at or before the time. With the two future means loaded, `pairs(..., execution="future_spread")`
+  fills on them instead of the one-minute quotes (tests/test_loading.py TestSpreadFields, tests/test_pairs.py
+  TestSpreadFiles).
 - `to_qubx` over several exchanges: columns "<exchange>:<symbol>_...", each row's instrument, commissions and
   executions from its own exchange (tests/test_venues.py TestQubxSessionOverExchanges).
 - A set over the store's listing (`perps(...)`) answers `.exchange`, `.market_type`, `.base`, `.quote`, `.symbol` with

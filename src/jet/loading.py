@@ -21,7 +21,7 @@ from jet.chain import Chain
 from jet.data import Funding, MarketData
 from jet.expressions import Bars
 from jet.lengths import Length
-from jet.marketdata import TABLES, catalog
+from jet.marketdata import SPREAD, TABLES, catalog
 from jet.sets import Instruments
 from jet.universe import Top
 
@@ -205,6 +205,8 @@ class Loader:
         tf = self.fields_timeframe or self.timeframe
         f_grid = np.arange(start.value, stop.value, tf.ns, dtype=np.int64)
         for source, names in self._tables().items():
+            if source == SPREAD:
+                continue
             values = {n: np.full((len(symbols), len(f_grid)), np.nan) for n in names}
             columns = tuple(dict.fromkeys(catalog.market[n].column or n for n in names))
             for j, frame in each(f"{source}({tf.text})", start, columns):
@@ -224,6 +226,8 @@ class Loader:
             )  # fmt: skip
             fine.open = fine.high = fine.low = fine.close = None
             tables = {}
+        if SPREAD in self._tables():
+            tables |= self._spreads(self._tables()[SPREAD], named, grid, bar_ns)
         since = (start - pd.Timedelta(self.series_history.ns, "ns")).normalize()
         series = {}
         for b in self.series:
@@ -249,10 +253,39 @@ class Loader:
         out: dict[str, list[str]] = {}
         for name in self.fields:
             f = catalog.market.get(name)
-            if f is None or f.source not in TABLES:
-                raise ValueError(f"load(fields=...): {name!r} is not a field of the store's feature tables; they are {', '.join(n for n, x in catalog.market.items() if x.source in TABLES)}")  # fmt: skip
+            if f is None or f.source not in (*TABLES, SPREAD):
+                raise ValueError(f"load(fields=...): {name!r} is not a field of the store's feature tables or of the spread files; they are {', '.join(n for n, x in catalog.market.items() if x.source in (*TABLES, SPREAD))}")  # fmt: skip
             out.setdefault(f.source, []).append(name)
         return {k: tuple(v) for k, v in out.items()}
+
+    def _spreads(self, names: tuple[str, ...], named: list[tuple[str, str, str]], grid: np.ndarray, bar_ns: int) -> dict[str, np.ndarray]:  # fmt: skip
+        """
+        Fields of preprocessed spreads (jet.marketdata.SPREAD) from the folder `storages={"spread": ...}` names,
+        laid out as: each row reads spreads/long_exchange=<its exchange>/short_exchange=<the other
+        exchange>/asset=<its base>/data.parquet. A row of the file stamped T is known at T, the close of the bar
+        before, and is put on that bar: a decision in the bar opening at T reads it (MarketData.closed_column). A row
+        with no file stays NaN.
+        """
+        from qubx.core.lookups import lookup
+
+        if not any(self._typed(key) == (SPREAD,) for key in self.storages or {}):
+            raise ValueError(f"load(fields=...) with {', '.join(names)}: spread fields are read from a folder, load(..., storages={{'spread': '<folder>'}})")  # fmt: skip
+        folder = Path(str(self._store_of(SPREAD))).expanduser()
+        venues = sorted({e for _, e, _ in named})
+        if len(venues) != 2:
+            raise ValueError(f"spread fields are between two exchanges; the data's rows are on {', '.join(venues)}")
+        values = {n: np.full((len(named), len(grid)), np.nan) for n in names}
+        for j, (_, exchange, symbol) in enumerate(named):
+            short = venues[1] if exchange == venues[0] else venues[0]
+            path = folder / "spreads" / f"long_exchange={exchange}" / f"short_exchange={short}" / f"asset={lookup.find_symbol(exchange, symbol).base}" / "data.parquet"  # fmt: skip
+            if not path.exists():
+                continue
+            frame = pd.read_parquet(path, columns=list(names))
+            k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns - 1
+            inside = (k >= 0) & (k < len(grid))
+            for n in names:
+                values[n][j, k[inside]] = frame[n].to_numpy(np.float64)[inside]
+        return values
 
     def _exchanges(self) -> list[str]:
         """

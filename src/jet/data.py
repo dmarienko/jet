@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from jet.lengths import Length
+from jet.marketdata import SPREAD, catalog
 
 
 @dataclass
@@ -280,7 +281,9 @@ class MarketData:
                     self._columns[name] = self.funding_payment()
                     return self._columns[name]
                 case _ if name in self.tables:
-                    self._columns[name] = np.ascontiguousarray(self.tables[name], dtype=np.float64)
+                    raw = np.ascontiguousarray(self.tables[name], dtype=np.float64)
+                    # - spread files: the file's last row at or before the time
+                    self._columns[name] = forward_filled(raw) if catalog.market[name].source == SPREAD else raw
                     return self._columns[name]
                 case _ if self.fine is not None and name in self.fine.tables:
                     raise TypeError(f"{name} is read on its own {self.fine.timeframe} rows (load(..., fields_timeframe=...)): bring a value over it to the bars with .at(...), e.g. x.at('1h')")  # fmt: skip

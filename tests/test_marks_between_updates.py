@@ -52,7 +52,7 @@ class TestMarksBetweenUpdates:
 
     def test_portfolio_log_equal_to_qubx(self) -> None:
         q = self.panel.qubx_result(LongAndHold())
-        j = self.panel.jet_result(self.jet_strategy()).to_qubx()
+        j = self.panel.jet_result(self.jet_strategy()).to_qubx(freq="5Min")  # - Qubx simulate's log; on daily bars the default is one row per bar
         cols = [c for c in q.portfolio_log.columns if c.rsplit("_", 1)[-1] in ("PnL", "Value")]
         qlog = q.portfolio_log[cols]
         # - the open, the low, the high and the close of each day are all in Qubx's log

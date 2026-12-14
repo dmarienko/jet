@@ -83,7 +83,7 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
 
 | Written | What it is |
 |---|---|
-| `exchanges.perps("BINANCE.UM", quoted="USDT")` | the exchange's perpetuals from Qubx's instrument lookup, delisted ones included; also `exchanges.stocks(...)`, `exchanges.cfd(...)` |
+| `exchanges.perps("BINANCE.UM", quoted="USDT")` | the exchange's perpetuals from Qubx's instrument lookup, delisted ones included; also `exchanges.stocks(...)` (with `calendar=`, `tick_size=`, `lot_size=`, `min_size=`, `min_notional=` for stocks the lookup lacks), `exchanges.cfd(...)` |
 | `U["BTCUSDT"]`, `U[["BTCUSDT", "ETHUSDT"]]` | rows by name (unknown names skipped with one warning) |
 | `U[condition]` | the rows where a condition holds at each bar; a condition over Instrument fields alone is read once per row: `B[B.symbol == B.base + B.quote]` |
 | `U[dated]` | a frame of date and symbol, a series of lists by date, or a true / false frame of dates by symbols: each list holds from its date to the next |
@@ -95,7 +95,10 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
   `.at(schedule)`, with `.if_has_position_then("wait_for_change")` (the default) or `("close")`. Rows delisted within a
   day of a universe change are left out, as Qubx's `set_universe` does.
 - An exchange the lookup has no instruments of takes the data's rows (`MarketData(exchange=, market_type=, quote=,
-  calendar=)`). On daily bars of a session calendar ("XNAS") a length in days counts sessions.
+  calendar=)`). On daily bars of a session calendar ("XNAS") a length in days counts sessions. `load` reads such rows
+  picked by symbol from a set with their sizes and calendar: `U = exchanges.stocks("NASDAQ", calendar="XNAS",
+  tick_size=0.01, lot_size=1, min_size=1, min_notional=1)[nq100]`, `load(universe=U, timeframe="1d", storage="yahoo",
+  exchange="YAHOO", ...)` (`exchange=`: the store's name of the universe's exchange).
 
 ### Fields
 
@@ -219,7 +222,8 @@ data = load(universe=U, timeframe="1h", funding=True, storage="<bars and funding
   Results, run on one simulator and read by name or position (`runs["name"]`, `runs[0]`).
 - Qubx's reports over all the runs or one: `tearsheet()`, `monthly_returns_table()`, `pnl_by_symbols()`, `to_qubx()`,
   `summary()`. A Result shows its period, return, CAGR, Sharpe and max drawdown (as `tearsheet()` has them), fills,
-  fees and funding.
+  fees and funding. Their portfolio log has a row every 5 minutes, as Qubx's simulate logs, or one per bar on bars
+  longer than that (`to_qubx(freq=...)` for another).
 - Positions are valued at each of the four prices Qubx makes per bar, at Qubx's times (on daily bars 00:05:00.1,
   11:00, 13:00, 23:54:59.9).
 - `expr(data)`: an expression on loaded data as a run reads it, a table of bars by symbol, e.g.

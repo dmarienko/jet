@@ -64,7 +64,8 @@ data = load(universe=universe, timeframe="1h", funding=True, quote_volume=True, 
 | `volumes=`, `quote_volume=`, `funding=`, `caps=` | taker buy volume, quote volume, funding payments, market caps (with `aux=`) |
 | `fields=(...)`, `fields_timeframe=` | columns of the store's other tables by their names there (load finds each one's table); on their own finer grid |
 | `series=[Bars("1d", "BTCUSDT")]`, `series_history="30d"` | other bars, with history before `start` |
-| `storage=`, `aux=`, `storages={"funding_payment": ..., "spread": <folder>}` | where each data type is read (`StorageRegistry` URIs) |
+| `storage=`, `aux=`, `storages={"funding_payment": ...}` | where each data type is read (`StorageRegistry` URIs) |
+| `exchange="YAHOO"` | with a universe Qubx's lookup lacks (stocks: `exchanges.stocks("NASDAQ", calendar="XNAS", tick_size=0.01, lot_size=1, min_size=1, min_notional=1)[symbols]`), the store's name of its exchange |
 | `start=`, `stop=` | the data's period: start early enough for the longest lookback; stop is exclusive |
 | `folder=`, `workers=`, `batch=` | the cache (a later load reads only what is missing), parallel reads |
 
@@ -88,4 +89,5 @@ update after its open).
 `print(run)`: period, return, CAGR, Sharpe, max drawdown, fills, fees, funding. `run.fills` (time, symbol, qty,
 price, fee, taker, tag, level), `run.equity`, `run.transfers`, `run.figures()`, `run.curve()`, `run.tearsheet()`,
 `run.monthly_returns_table()`, `run.pnl_by_symbols()`, `run.summary()`, `run.to_qubx(freq="1h")` (a Qubx
-TradingSessionResult). `runs["a"]`, `runs[0]`, `runs.tearsheet()` over all.
+TradingSessionResult; its log has a row every 5 minutes, or one per bar on longer bars, unless `freq=` is given).
+`runs["a"]`, `runs[0]`, `runs.tearsheet()` over all.

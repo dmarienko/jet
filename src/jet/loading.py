@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 
 from jet.chain import Chain
 from jet.data import Funding, MarketData
-from jet.expressions import Bars
+from jet.expressions import Bars, Expr
 from jet.lengths import Length
 from jet.sets import Instruments
 from jet.universe import Top
@@ -98,7 +98,7 @@ class Loader:
         aux: Any = None,
         storages: dict[str, Any] | None = None,
         exchange: str | None = None,
-        market: str = "SWAP",
+        market: str | None = None,
         folder: str | None = "~/.jet/cache",
         workers: int = 1,
         batch: int = 50,
@@ -121,7 +121,10 @@ class Loader:
           - aux: Qubx storage with market caps and daily bars, needed for a universe
           - storages: a storage per Qubx data type, read instead of `storage` for that type, e.g.
             {"funding_payment": "<storage URI>"}; its tables are kept apart from the default storage's in the cache
-          - exchange: exchange as named in Qubx's lookup (None: the universe's); market: market type, e.g. "SWAP"
+          - exchange: without a universe, the rows' exchange as Qubx names it; with a universe on one exchange, the
+            exchange the store keeps its bars under when it names it otherwise, e.g. "YAHOO" for
+            exchanges.stocks("NASDAQ") (None: the universe's)
+          - market: market type, e.g. "SWAP" (None: the universe's sets', else "SWAP")
           - folder: where read tables are kept (None: nowhere); workers: storage queries run at once; batch: symbols
             per query; caps_source: (exchange, market type) of the market caps in aux
         """
@@ -129,6 +132,7 @@ class Loader:
         self.volumes, self.funding, self.caps, self.quote_volume = volumes, funding, caps, quote_volume
         self.fields, self.series, self.aux, self.storages = tuple(fields), series, aux, storages
         self.exchange, self.market, self.folder, self.workers, self.batch = exchange, market, folder, workers, batch
+        self._read_as: dict[str, str] = {}  # - a rows' exchange -> the one the store names, when they differ
         self.caps_source = caps_source
         self.timeframe = Length.of(timeframe)
         self.series_history = Length.of(series_history)
@@ -142,6 +146,9 @@ class Loader:
                 if universe is None:
                     raise ValueError("load(universe=chain): the chain has no universe. Give load(..., symbols=...) instead")  # fmt: skip
                 self.universe = universe
+        if self.market is None:
+            types = Instruments.market_types_in(self.universe) if isinstance(self.universe, Expr) else set()
+            self.market = types.pop() if len(types) == 1 else "SWAP"
 
     @classmethod
     def load(cls, **settings: Any) -> MarketData:
@@ -167,6 +174,7 @@ class Loader:
         )
         # - rows as (exchange, symbol); symbols given by name are on the one exchange, or named "EXCHANGE:SYMBOL"
         aux, pairs = {}, {tuple(s.split(":", 1)) if several else (exchange, s) for s in self.symbols}
+        picked: dict = {}  # - rows picked by symbol from a set the lookup lacks -> that set
         if self.caps and not isinstance(self.universe, Top):
             if self.aux is None:
                 raise ValueError("load(..., caps=True) reads the market caps from aux: give aux=<storage>")
@@ -179,7 +187,9 @@ class Loader:
                 and (i.delisted_at is None or pd.Timestamp(i.delisted_at).tz_localize(None) > start)
             ]  # fmt: skip
             pairs |= {(i.exchange, i.symbol) for i in listed}
-            self._say(f"universe: <g>{len(listed)}</g> symbols its sets may hold in the period")
+            picked = Instruments.named_in(self.universe)
+            pairs |= set(picked)
+            self._say(f"universe: <g>{len(listed) + len(picked)}</g> symbols its sets may hold in the period")
         elif self.universe is not None:
             if self.aux is None:
                 raise ValueError("a Top universe ranks on market caps and daily bars: give load(..., aux=<storage>)")
@@ -246,16 +256,23 @@ class Loader:
             v, s = b.symbol.split(":", 1) if several else (exchange, b.symbol)
             series[(b.symbol, b.timeframe.text)] = next(self._each(v, self._ohlc(b.timeframe), [s], since, stop, self.OHLC))[1]  # fmt: skip
         venue = [lookup.find_symbol(e, s) for _, e, s in named]
-        if any(v is None for v in venue):
-            raise ValueError(f"no instrument in Qubx's lookup for {[n for (n, _, _), v in zip(named, venue) if v is None]}")  # fmt: skip
+        # - rows the lookup lacks take the sizes and calendar of the set they are picked from
+        made = [picked.get((e, s)) if v is None else None for (_, e, s), v in zip(named, venue)]
+        lacking = [n for (n, _, _), v, m in zip(named, venue, made) if v is None and (m is None or m._sizes is None)]
+        if lacking:
+            raise ValueError(f"no instrument in Qubx's lookup for {lacking}: pick them by symbol from a set with their sizes, e.g. exchanges.stocks(exchange, calendar=, tick_size=, lot_size=, min_size=, min_notional=)[symbols]")  # fmt: skip
+        calendars = {m._calendar for m in made if m is not None}
+        if len(calendars) > 1 or (calendars and several):
+            raise NotImplementedError(f"rows the lookup lacks on several calendars or exchanges ({sorted(map(str, calendars))}): not built")  # fmt: skip
+        sizes = np.array([(v.tick_size, v.lot_size, v.min_size, v.min_notional) if v is not None else m._sizes for v, m in zip(venue, made)], dtype=np.float64).reshape(len(venue), 4)  # fmt: skip
+        lacking = any(m is not None for m in made)
         return MarketData(
             start, self.timeframe, symbols, rows["open"], rows["high"], rows["low"], rows["close"],
-            tick_size=np.array([v.tick_size for v in venue]), lot_size=np.array([v.lot_size for v in venue]),
-            min_size=np.array([v.min_size for v in venue]), min_notional=np.array([v.min_notional for v in venue]),
+            tick_size=sizes[:, 0], lot_size=sizes[:, 1], min_size=sizes[:, 2], min_notional=sizes[:, 3],
             volume=rows.get("volume"), bought_volume=rows.get("taker_buy_volume"), quote_volume=rows.get("quote_volume"),
             funding=funding, series=series, tables=tables, aux=aux,
             exchange=None if several else exchange, exchanges=tuple(e for _, e, _ in named) if several else None,
-            fine=fine,
+            market_type=self.market if lacking else None, calendar=calendars.pop() if lacking else None, fine=fine,
         )  # fmt: skip
 
     def _tables(self, by_venue: dict, start: pd.Timestamp, stop: pd.Timestamp, tf: Length) -> dict[str, tuple[str, ...]]:  # fmt: skip
@@ -267,7 +284,7 @@ class Loader:
             return {}
         venue = next(v for v, (names, _) in by_venue.items() if names)
         symbol = by_venue[venue][0][0]
-        reader = self._storage(self.storage)[venue, self.market]
+        reader = self._storage(self.storage)[self._read_as.get(venue, venue), self.market]
         found: dict[str, list[str]] = {}
         for t in reader.get_data_types(symbol):
             base = str(t).partition("(")[0]
@@ -308,7 +325,10 @@ class Loader:
                 found = {e for x in Instruments.outermost(self.universe) for e in x.exchanges()}
         if self.exchange is not None:
             if found and found != {self.exchange}:
-                raise ValueError(f"exchange {self.exchange!r} differs from the universe's {sorted(found)}")
+                if len(found) > 1:
+                    raise ValueError(f"exchange {self.exchange!r}: the store's name of a universe on one exchange; this one is on {sorted(found)}")  # fmt: skip
+                self._read_as = {next(iter(found)): self.exchange}
+                return sorted(found)
             return [self.exchange]
         if not found:
             raise ValueError("give load(..., exchange=...): there is no universe to name the venue")
@@ -325,6 +345,7 @@ class Loader:
 
         A lake that stores all symbols of a day in one file then reads each file once per batch.
         """
+        exchange = self._read_as.get(exchange, exchange)
         place = f"{exchange}.{self.market}"
         store = self._store_of(dtype)
         kind = dtype if store is self.storage else f"{dtype}@{self._name(store).replace(':', '_').replace('/', '_')}"

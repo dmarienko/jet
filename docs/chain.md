@@ -37,7 +37,8 @@ universe >> entry_by(...)                              # - a universe starts a c
    of the rows the set leaves out: `(V.quote_volume.mean("24h") >= 1e6).at("1h")` with `V = U[~U.base.isin(...)]`
    never holds the bases V drops.
 2. Rows of an exchange the lookup has no instruments of (stocks, CFDs) come from the data: the data names its
-   `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes.
+   `exchange` and `market_type`, and the rows' Instruments are made from its tick, lot and minimum sizes. `load` reads
+   them for a pick by symbol (see "Rows Qubx's lookup lacks, read by load" below).
 3. `.if_has_position_then(policy)`: "wait_for_change" (the default; a leaving symbol goes once its position is
    closed, whatever closed it, as Qubx's on_alter_position; the reference Qubx runs use it and match;
    tests/test_universe_order.py) and "close" (at the change, the symbol's orders are cancelled and
@@ -194,6 +195,27 @@ universe >> entry_by(market(w * FixedLeverage(1.0), band=1.0, to_edge=True))
    (the reference's edge mode). A target under one lot closes; a sign change does not skip the band.
    Daily bars only so far. tests/test_band.py (to the target and to the edge; another width or the other mode in jet
    gives other fills).
+
+## Rows Qubx's lookup lacks, read by load
+
+```python
+U = exchanges.stocks("NASDAQ", calendar="XNAS", tick_size=0.01, lot_size=1, min_size=1, min_notional=1)[nq100]
+data = load(universe=U, timeframe="1d", storage="yahoo", exchange="YAHOO", start="2004-01-02", stop="2026-10-13")
+```
+
+1. The set describes the instruments the lookup lacks: `exchanges.stocks(exchange, calendar=, tick_size=, lot_size=,
+   min_size=, min_notional=)`, the sizes the same for each row (all four or none), the calendar their sessions ("Days
+   on daily bars of a session calendar" below). load only reads bars.
+2. Rows picked by symbol from such a set give load its rows (`Instruments.named_in`); a bare
+   `exchanges.stocks("NASDAQ")` names none. Rows picked from a set with no sizes raise, naming them.
+3. `exchange=` with a universe on one exchange names the exchange the store keeps the bars under, when it differs
+   ("YAHOO" for NASDAQ's rows): the rows keep the universe's exchange, reads and the cache use the store's.
+4. `market=` defaults to the universe's sets' market type ("STOCK" for `exchanges.stocks`), else "SWAP".
+5. Check: case 1's 101 Nasdaq-100 stocks read this way and through the case's own bars builder (DailyBars, the same
+   sizes and calendar) on the same Yahoo bars give the same 2,610 fills and equity. Yahoo's bars read later differ from
+   the case's saved ones by a constant ratio per symbol (dividends and splits adjusted since: 57 of 101 symbols, e.g.
+   0.125 for an 8-for-1 split), so that read gives 1,306 trades, not 1,311. tests/test_loading.py
+   (TestRowsTheLookupLacks).
 
 ## Days on daily bars of a session calendar
 
@@ -478,6 +500,12 @@ Built for case 8 (2026-12-12):
   of `storage` for that type, its tables kept apart in the cache; a key's timeframe as jet or Qubx writes it.
 - `to_qubx` over several exchanges: columns "<exchange>:<symbol>_...", each row's instrument, commissions and
   executions from its own exchange (tests/test_venues.py TestQubxSessionOverExchanges).
+- The portfolio log of `to_qubx()`, `tearsheet()` and a Result's figures: a row every 5 minutes (Qubx simulate's log)
+  on bars up to 5 minutes, one row per bar on longer bars, ending with the state after the last bar; `freq=` sets
+  another. Check, case 1 (101 stocks, daily, 2005-2026): the 5-minute log has 2,290,464 rows x 1,010 columns (18.5 GB,
+  about 41 GB at peak; tearsheet 25.5 s to build it plus 67.9 s in Qubx's metrics); one row per day has 7,954 rows,
+  tearsheet 4.2 s, 1.06 GB at peak. Same gain (167,854.31, the run's final equity), CAGR 4.6251 % vs 4.6257 %, Sharpe
+  0.7180 vs 0.7178; max drawdown 11.37 % vs 13.10 %, as rows a day apart miss the marks inside a day.
 - A set over the store's listing (`perps(...)`) answers `.exchange`, `.market_type`, `.base`, `.quote`, `.symbol` with
   each row's Instrument field, as other sets do. Text fields compare and join row by row:
   `B[B.symbol == B.base + B.quote]` keeps the rows whose symbol is base plus quote (on Hyperliquid it drops the

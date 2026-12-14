@@ -72,7 +72,8 @@ class QubxSession:
     Converts a Jet run into a Qubx TradingSessionResult, so Qubx's metrics and reports can read the run.
 
     The portfolio log has Qubx's columns per symbol ("<exchange>:<symbol>_PnL", _Pos, _Price, _Value, _Commissions,
-    _Funding and the episode columns), one row per `freq` interval:
+    _Funding and the episode columns), one row per `freq` interval (by default 5 minutes, as Qubx's simulate logs, or
+    the bar on bars longer than that: one row a day on daily bars):
 
       1. Each row is the state before its interval starts.
       2. P&L is the realized P&L (the engine's booking of the fills, funding included) plus the unrealized P&L at the
@@ -89,7 +90,7 @@ class QubxSession:
     exchange: str = "BINANCE.UM"  # - exchange as named in Qubx's lookup
     market: str = "SWAP"  # - market type, e.g. "SWAP"
     base_currency: str = "USDT"  # - currency of capital and P&L
-    freq: str = "5Min"  # - interval of the portfolio log (Qubx's simulate uses "5Min")
+    freq: str | None = None  # - interval of the portfolio log (None: "5Min", Qubx simulate's, or the bar if longer)
 
     # - portfolio log columns per symbol, in Qubx's order
     FIELDS = ("PnL", "Pos", "Price", "Value", "Commissions", "realized_pnl_at_open_quoted", "commissions_at_open_quoted", "funding_at_open_quoted", "Funding")  # fmt: skip
@@ -166,7 +167,7 @@ class QubxSession:
         pnl = pd.Series(totals[0, 0] - totals[0, 4], index=samples)
         equity = result.capital + pnl
         returns = portfolio_returns(pd.DataFrame({"Total_PnL": pnl}), method="pct", init_cash=result.capital)
-        step = pd.Timedelta(Length.of(self.freq).ns, "ns")
+        step = self._freq(result)
         rule = "D" if step <= pd.Timedelta(1, "D") else "W" if step <= pd.Timedelta(7, "D") else "ME"
         # - qubx aggregate_returns compounds each period as ((x + 1).cumprod() - 1).iloc[-1], 0 for an empty period
         grown = (returns + 1.0).groupby(pd.Grouper(freq=rule)).cumprod()
@@ -182,9 +183,16 @@ class QubxSession:
         data = result.data
         return pd.Timestamp(stop) if stop is not None else pd.Timestamp(int(data.grid[-1] + data.bar_ns))
 
+    def _freq(self, result: Result) -> pd.Timedelta:
+        if self.freq is not None:
+            return pd.Timedelta(Length.of(self.freq).ns, "ns")
+        return max(pd.Timedelta(5, "min"), pd.Timedelta(int(result.data.bar_ns), "ns"))
+
     def _samples(self, result: Result, stop: str | None) -> pd.DatetimeIndex:
-        start = pd.Timestamp(int(result.data.grid[result.first]))
-        return pd.date_range(start.ceil(self.freq), self._end(result, stop), freq=self.freq, inclusive="left")
+        start, freq = pd.Timestamp(int(result.data.grid[result.first])), self._freq(result)
+        # - a log of one row per bar (no freq given) ends with the state after the last bar, else that bar is missing
+        per_bar = self.freq is None and freq.value == result.data.bar_ns and freq > pd.Timedelta(5, "min")
+        return pd.date_range(start.ceil(freq), self._end(result, stop), freq=freq, inclusive="both" if per_bar else "left")  # fmt: skip
 
     def _rows(self, result: Result, samples: pd.DatetimeIndex, total: bool) -> tuple[np.ndarray, np.ndarray]:
         """

@@ -8,7 +8,7 @@ session calendar ("XNAS") a day counts sessions. NaN is "no value": methods skip
 
 | Written | What |
 |---|---|
-| `exchanges.perps(exchange, quoted="USDT")`, `exchanges.stocks(exchange)`, `exchanges.cfd(exchange)` | instruments from Qubx's lookup, delisted ones included; `quoted=None`: any quote |
+| `exchanges.perps(exchange, quoted="USDT")`, `exchanges.stocks(exchange)`, `exchanges.cfd(exchange)` | instruments from Qubx's lookup, delisted ones included; `quoted=None`: any quote. Stocks the lookup lacks: `exchanges.stocks("NASDAQ", calendar="XNAS", tick_size=0.01, lot_size=1, min_size=1, min_notional=1)[symbols]`, loaded with `load(..., exchange=<the store's name>)` |
 | `U["BTCUSDT"]`, `U[["BTCUSDT", "ETHUSDT"]]`, `U["HYPERLIQUID.F:BTCUSDC"]` | rows by name |
 | `U[condition]` | rows where a condition holds at each bar (over Instrument fields alone: once per row) |
 | `U[frame]` | dated lists: a frame of date and symbol, a series of lists by date, or a true / false frame of dates by symbols |

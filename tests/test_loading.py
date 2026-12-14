@@ -13,7 +13,7 @@ import pytest
 from panel import Panel
 from qubx.data.storages.handy import HandyStorage
 
-from jet import Bars, load
+from jet import Bars, exchanges, load
 
 
 class RefusingStorage:
@@ -131,6 +131,36 @@ class TestLoad:
     def test_no_universe_and_no_symbols(self) -> None:
         with pytest.raises(ValueError, match="no symbols to load"):
             load(**self.settings(symbols=()))
+
+
+class TestRowsTheLookupLacks:
+    """
+    Rows of a set with no instruments in Qubx's lookup (stocks), picked by symbol: read from the exchange the store
+    names, with the set's sizes and calendar.
+    """
+
+    def storage(self) -> HandyStorage:
+        days = pd.date_range("2024-03-01", "2024-03-15", freq="1D", name="timestamp")
+        days = days[days.dayofweek < 5]
+        f = pd.DataFrame({"open": 10.0, "high": 11.0, "low": 9.0, "close": np.arange(len(days)) + 10.0, "volume": 1.0}, index=days)  # fmt: skip
+        return HandyStorage({"AAPL": f, "MSFT": 2 * f}, exchange="YAHOO:STOCK")
+
+    def load(self, U):
+        return load(universe=U[["AAPL", "MSFT"]], timeframe="1d", storage=self.storage(), exchange="YAHOO", start="2024-03-01", stop="2024-03-16", folder=None)  # fmt: skip
+
+    def test_picked_rows_read_from_the_stores_exchange_with_the_sets_sizes_and_calendar(self) -> None:
+        data = self.load(exchanges.stocks("NASDAQ", calendar="XNAS", tick_size=0.01, lot_size=1, min_size=1, min_notional=5))  # fmt: skip
+        assert data.symbols == ["AAPL", "MSFT"]
+        msft = data.close[1]
+        np.testing.assert_array_equal(msft[~np.isnan(msft)], 2 * (np.arange(11) + 10.0))
+        i = data.instruments()[1]
+        assert (i.exchange, i.market_type.name, i.symbol) == ("NASDAQ", "STOCK", "MSFT")
+        assert (i.tick_size, i.lot_size, i.min_size, i.min_notional, i.calendar) == (0.01, 1.0, 1.0, 5.0, "XNAS")
+        assert data.calendar_of_rows() == "XNAS"
+
+    def test_from_a_set_with_no_sizes_they_raise(self) -> None:
+        with pytest.raises(ValueError, match="no instrument in Qubx's lookup for .*tick_size="):
+            self.load(exchanges.stocks("NASDAQ", calendar="XNAS"))
 
 
 class FundamentalStorage:

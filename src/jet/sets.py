@@ -153,6 +153,32 @@ class Instruments(Expr):
                 seen.setdefault((i.exchange, i.symbol), i)
         return list(seen.values())
 
+    @staticmethod
+    def named_in(x: Expr) -> dict[tuple[str, str], "Listed"]:
+        """
+        The rows an expression's sets pick by symbol from a set with no instruments in Qubx's lookup, e.g.
+        exchanges.stocks("NASDAQ", ...)[["AAPL", "MSFT"]], as (exchange, symbol) -> the exchange's set they are picked
+        from (its sizes and calendar): the rows a load reads for them.
+        """
+        seen: dict[tuple[str, str], Listed] = {}
+        for node in x.nodes():
+            if not isinstance(node, (Named, Dated)) or node.of.known() is not None:
+                continue
+            names = node.names if isinstance(node, Named) else [s for names in node.lists for s in names]
+            bases = [n for n in node.of.nodes() if isinstance(n, Listed)]
+            if len(bases) != 1:
+                raise ValueError(f"{node!r}: symbols picked from sets of several exchanges with no instruments in Qubx's lookup name no exchange")  # fmt: skip
+            for s in names:
+                seen[(bases[0]._exchange, s)] = bases[0]
+        return seen
+
+    @staticmethod
+    def market_types_in(x: Expr) -> set[str]:
+        """
+        The Qubx market types of the exchanges' sets an expression reads, e.g. {"STOCK"} for exchanges.stocks(...).
+        """
+        return {node._market_type for node in x.nodes() if isinstance(node, Listed)}
+
     def _data_rows(self, data: Any, names: set[str]) -> np.ndarray:
         # - rows of the data whose symbol is in `names`, on the data's exchange (any when the data names none); on data
         # - over several exchanges, the rows of the set's instruments named in `names` by symbol or "EXCHANGE:SYMBOL"
@@ -175,9 +201,10 @@ class Listed(Instruments):
     The instruments of one exchange and market type in Qubx's lookup, delisted ones included.
 
     When the lookup holds none (stocks, CFDs), the rows are the data's, on data naming this exchange and market type
-    (MarketData.exchange, .market_type), with Instruments made from the data (MarketData.instruments).
+    (MarketData.exchange, .market_type), with Instruments made from the data (MarketData.instruments). A load reads
+    the rows picked from the set by symbol, with the set's sizes and calendar.
 
-    Written `exchanges.perps("BINANCE.UM", quoted="USDT")`, `exchanges.stocks("NASDAQ")`.
+    Written `exchanges.perps("BINANCE.UM", quoted="USDT")`, `exchanges.stocks("NASDAQ", calendar="XNAS", ...)`.
     """
 
     # - private, so that U.exchange, U.market_type and U.quote read the rows' Instrument fields as other sets do
@@ -185,6 +212,9 @@ class Listed(Instruments):
     _market_type: str  # - Qubx MarketType name, e.g. "SWAP"
     _quote: str | None = None  # - quote currency (None: any)
     _listed: list | None = field(default=None, compare=False)  # - instruments read from the lookup, kept once read
+    # - for rows the lookup lacks: tick, lot, minimum size and minimum notional (None: not given), session calendar
+    _sizes: tuple[float, float, float, float] | None = None
+    _calendar: str | None = None
 
     def listed(self) -> list[Any]:
         if self._listed is None:
@@ -214,7 +244,9 @@ class Listed(Instruments):
     def __repr__(self) -> str:
         what = {"SWAP": "perps", "STOCK": "stocks", "CFD": "cfd"}.get(self._market_type, self._market_type.lower())
         quoted = "" if self._quote is None else f", quoted={self._quote!r}"
-        return f"exchanges.{what}({self._exchange!r}{quoted})"
+        calendar = "" if self._calendar is None else f", calendar={self._calendar!r}"
+        sizes = "" if self._sizes is None else ", " + ", ".join(f"{n}={v:g}" for n, v in zip(("tick_size", "lot_size", "min_size", "min_notional"), self._sizes))  # fmt: skip
+        return f"exchanges.{what}({self._exchange!r}{quoted}{calendar}{sizes})"
 
 
 @dataclass(eq=False, repr=False)
@@ -442,11 +474,15 @@ class Exchanges:
         """
         return Listed(exchange, "SWAP", quoted)
 
-    def stocks(self, exchange: str) -> Listed:
+    def stocks(self, exchange: str, calendar: str | None = None, tick_size: float | None = None, lot_size: float | None = None, min_size: float | None = None, min_notional: float | None = None) -> Listed:  # fmt: skip
         """
-        Stocks of `exchange`.
+        Stocks of `exchange`. Qubx's lookup holds none: a load reads the rows picked by symbol,
+        exchanges.stocks("NASDAQ", ...)[symbols], with these sizes (the same for each) and session calendar, e.g. "XNAS".
         """
-        return Listed(exchange, "STOCK")
+        sizes = (tick_size, lot_size, min_size, min_notional)
+        if any(v is None for v in sizes) and any(v is not None for v in sizes):
+            raise ValueError("exchanges.stocks(...): give all four sizes, tick_size, lot_size, min_size and min_notional, or none")  # fmt: skip
+        return Listed(exchange, "STOCK", _sizes=None if tick_size is None else tuple(float(v) for v in sizes), _calendar=calendar)  # fmt: skip
 
     def cfd(self, exchange: str) -> Listed:
         """

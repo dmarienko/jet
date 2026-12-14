@@ -10,7 +10,9 @@ An expression evaluates to one of:
 """
 
 import operator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from datetime import datetime
+from enum import Enum
 from typing import Any
 
 import numpy as np
@@ -482,26 +484,23 @@ class Expr:
         )
 
     def __getattr__(self, name: str) -> Any:
-        # - a field of jet.marketdata.catalog read off this value as a set of rows, e.g. universe.close
-        from jet.marketdata import catalog
-
-        if name.startswith("_") or not catalog.has(name):
+        # - a field read off this value as a set of rows, e.g. universe.close
+        if name.startswith("_"):
             raise AttributeError(f"{type(self).__name__} has no attribute {name!r}")
         return Expr.field(name, self)
 
     @staticmethod
     def field(name: str, rows: "Expr") -> "Expr":
         """
-        Field `name` of the catalog (jet.marketdata.catalog) read off the set `rows`.
+        Field `name` read off the set `rows`: `time` and `age` of the run, a field of the row's Qubx Instrument, or a
+        column of the data (its bars, or a column of a store table load(fields=...) read).
         """
-        from jet.marketdata import catalog
-
-        if name in catalog.instrument:
-            return InstrumentField(name, rows)
         if name == "age":
             return Age(rows)
         if name == "time":
             return Time(rows)
+        if name in instrument_fields():
+            return InstrumentField(name, rows)
         return Column(name, rows)
 
     def ohlc(self, timeframe: str | None = None) -> "Ohlc":
@@ -784,16 +783,12 @@ class Column(Expr):
     operations across symbols (median(across=...)) work over.
     """
 
-    name: str  # - name of the column: "open", "high", "low", "close", "volume" or "bought_volume"
+    name: str  # - name of the column in the data
     rows: Any = None  # - set the column is read off (None: the strategy's universe)
     timeframe: Any = None  # - timeframe of the bars (None: the data's)
     symbol: str | None = None  # - one symbol's bars (Bars), the same value on every row (None: each row's own)
 
     def evaluate(self, data: Any) -> np.ndarray:
-        from jet.marketdata import catalog
-
-        if not catalog.market[self.name].read:
-            raise catalog.unread(self.name)
         Ohlc.check(self.timeframe, data, repr(self))
         return data.column(self.name)
 
@@ -893,6 +888,15 @@ class Time(Expr):
         return f"{self.rows!r}.time"
 
 
+def instrument_fields() -> set[str]:
+    """
+    The fields of Qubx's Instrument.
+    """
+    from qubx.core.basics import Instrument
+
+    return {f.name for f in fields(Instrument)}
+
+
 @dataclass(eq=False)
 class InstrumentField(Expr):
     """
@@ -902,8 +906,6 @@ class InstrumentField(Expr):
     they compare with U.time.
     """
 
-    TIMES = ("listed_at", "delisted_at", "expiry")  # - fields read as ns
-
     name: str  # - field of Qubx's Instrument, e.g. "base"
     rows: Any = None  # - set the field is read off
 
@@ -911,8 +913,8 @@ class InstrumentField(Expr):
         values = []
         for i in data.instruments():
             v = None if i is None else getattr(i, self.name)
-            values.append(v.name if self.name == "market_type" and v is not None else v)
-        if self.name in self.TIMES:
+            values.append(v.name if isinstance(v, Enum) else v)
+        if any(isinstance(x, (datetime, np.datetime64)) for x in values):
             ns = np.array([np.nan if x is None else float(pd.Timestamp(x).tz_localize(None).value if pd.Timestamp(x).tzinfo else pd.Timestamp(x).value) for x in values])  # fmt: skip
             return np.broadcast_to(ns[:, None], (data.n_symbols, data.bars))
         out = np.empty(len(values), dtype=object)

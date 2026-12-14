@@ -97,24 +97,23 @@ runs.tearsheet()             # - Qubx's reports (Qubx[viz]): also .monthly_retur
 - An exchange the lookup has no instruments of takes the data's rows (`MarketData(exchange=, market_type=, quote=,
   calendar=)`). On daily bars of a session calendar ("XNAS") a length in days counts sessions.
 
-### Fields (`jet.marketdata.catalog`)
+### Fields
 
-Read only off a set; `dir(U)` lists them, and a typo raises naming the closest.
+Read only off a set, by name: a column of the data loaded, a field of the row's Qubx Instrument, or `time` / `age` of
+the run. jet keeps no list of names: a name the data lacks raises when the expression is evaluated, saying how to
+read it.
 
 | Field | Load with | What it is |
 |---|---|---|
 | `U.open`, `U.high`, `U.low`, `U.close`, `U.volume` | | the bars of the data's timeframe |
 | `U.ohlc()`, `U["BTCUSDT"].ohlc("1d").close` | | whole bars, for indicators over bars; one row's bars of another timeframe |
-| `U.base`, `U.quote`, `U.exchange`, `U.symbol`, `U.listed_at`, `U.delisted_at` | | the row's Qubx Instrument |
-| `U.age` | | the history the row's series holds at a decision |
+| `U.base`, `U.quote`, `U.exchange`, `U.symbol`, `U.listed_at`, `U.delisted_at`, ... | | any field of the row's Qubx Instrument (times as ns) |
+| `U.time`, `U.age` | | the bar's open time; the history the row's series holds at a decision |
 | `U.quote_volume` | `quote_volume=True` | |
-| `U.funding_rate` | `funding=True` | the last rate paid, held until the next payment |
+| `U.funding_rate`, `U.funding_interval_hours` | `funding=True` | the last payment's rate and hours, held until the next |
 | `U.funding_payment` | `funding=True` | the rate on the bar of each payment, NaN between |
-| `U.funding_interval_hours` | `funding=True` | the hours the last payment was for |
 | `U.capitalization` | `caps=True, aux=...` | per asset, the last record before the day |
-| `U.bid`, `U.ask` | `fields=("bid", "ask")` | the store's quote table; with `fields_timeframe="1m"` on their own 1-minute grid, and `x.at("1h")` brings a value over them to the bars |
-| `U.bid_spread_ema_30`, `U.future_bid_spread_sma_30`, `U.future_ask_spread_sma_30`, ... | `fields=(...)`, `storages={"spread": <folder>}` | preprocessed spreads between two exchanges from files, each row the file where it is the long leg, held to its last row; `pairs(execution="future_spread")` fills on the two future means when they are loaded |
-| `U.open_interest` | | not read yet: raises when evaluated |
+| `U.<column>`, e.g. `U.open_interest`, `U.bid_price` | `fields=("open_interest", "bid_price")` | a column of another of the store's tables, by its name there: load finds the table holding it (Qubx's `get_data_types` for a row, each table read over a day); `"table.column"` names the table of a column several hold, e.g. `"quote.bid_price"`; at `fields_timeframe="1m"` on its own 1-minute grid, and `x.at("1h")` brings a value over them to the bars |
 
 ### Expressions and methods (`jet.expressions`, `jet.methods`)
 
@@ -230,6 +229,8 @@ data = load(universe=U, timeframe="1h", funding=True, storage="<bars and funding
     row's whole series, as a run computes them.
   - The last bar has no decision, so values read at decisions are NaN there.
 - `jet.logo()` prints jet's logo, as `qubx.utils.misc.logo()` prints Qubx's.
+- In a notebook, `import jet` then `%jet` (or `%jet light`): Qubx's notebook setup (`%qubxd`, or `%qubxl`) without its logo, every name jet
+  exports put in the notebook (jet's `simulate` and `ta` over Qubx's), and jet's logo (`jet.notebook`).
 
 ## Install
 

@@ -13,7 +13,7 @@ import pytest
 from panel import Panel
 from qubx.data.storages.handy import HandyStorage
 
-from jet import Bars, exchanges, load
+from jet import Bars, load
 
 
 class RefusingStorage:
@@ -172,11 +172,14 @@ class TableStorage:
         def __init__(self, store: "TableStorage") -> None:
             self.store = store
 
+        def get_data_types(self, data_id):
+            return ["ohlc(1m)", "funding(1m)"]
+
         def read(self, ids, dtype, start, stop, **kw):
             d = self.store.days
-            match dtype:
-                case "funding(1d)":
-                    frame = pd.DataFrame({"funding_rate": np.arange(len(d)) * 1e-4, "funding_interval_hours": 8.0}, index=d)  # fmt: skip
+            match dtype.partition("(")[0]:
+                case "funding":
+                    frame = pd.DataFrame({"funding_rate": np.arange(len(d)) * 1e-4, "funding_interval_hours": 8.0, "close": 2.0}, index=d)  # fmt: skip
                 case _:
                     frame = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}, index=d)
             frame = frame[(frame.index >= pd.Timestamp(start)) & (frame.index < pd.Timestamp(stop))]
@@ -188,55 +191,19 @@ class TableStorage:
 
 
 class TestTableFields:
-    def test_a_field_read_from_a_column_of_another_name(self) -> None:
-        # - next_funding_rate is the funding table's funding_rate column, at the data's timeframe
-        data = load(storage=TableStorage(), start="2024-03-01", stop="2024-03-06", timeframe="1d", symbols=("BTCUSDT",), exchange="BINANCE.UM", fields=("next_funding_rate",), folder=None)  # fmt: skip
-        np.testing.assert_allclose(data.tables["next_funding_rate"][0], np.arange(5) * 1e-4)
+    def load(self, *fields: str):
+        return load(storage=TableStorage(), start="2024-03-01", stop="2024-03-06", timeframe="1d", symbols=("BTCUSDT",), exchange="BINANCE.UM", fields=fields, folder=None)  # fmt: skip
 
+    def test_a_field_is_read_from_the_store_table_holding_a_column_of_its_name(self) -> None:
+        data = self.load("funding_rate")
+        np.testing.assert_allclose(data.tables["funding_rate"][0], np.arange(5) * 1e-4)
+        np.testing.assert_allclose(data.column("funding_rate")[0], np.arange(5) * 1e-4)
 
-class HourlyStorage(TableStorage):
-    """
-    TableStorage with hourly rows.
-    """
+    def test_a_column_of_two_tables_raises_unless_its_table_is_named(self) -> None:
+        with pytest.raises(ValueError, match="'close' is in several tables \\(ohlc, funding\\): name one, e.g. 'ohlc.close'"):
+            self.load("close")
+        np.testing.assert_allclose(self.load("funding.close").tables["close"][0], np.full(5, 2.0))
 
-    days = pd.date_range("2025-03-01", "2025-03-02", freq="1h", inclusive="left", name="timestamp")
-
-
-class TestSpreadFields:
-    U = exchanges.perps("BINANCE.UM", quoted="USDT")[["BTCUSDT"]] + exchanges.perps("HYPERLIQUID.F", quoted="USDC")[["BTCUSDC"]]  # fmt: skip
-
-    @staticmethod
-    def write(folder, long: str, short: str, sign: float) -> None:
-        # - the spread files' layout; the row stamped at hour h holds sign x h x 1e-4 (EMA) and sign x h x 2e-4 (future mean)
-        hours = pd.date_range("2025-03-01", periods=24, freq="1h", name="timestamp")
-        frame = pd.DataFrame({"bid_spread_ema_30": sign * hours.hour * 1e-4, "future_bid_spread_sma_30": sign * hours.hour * 2e-4}, index=hours)  # fmt: skip
-        path = folder / "spreads" / f"long_exchange={long}" / f"short_exchange={short}" / "asset=BTC"
-        path.mkdir(parents=True)
-        frame.to_parquet(path / "data.parquet")
-
-    def load(self, **more):
-        fields = ("bid_spread_ema_30", "future_bid_spread_sma_30")
-        return load(universe=self.U, timeframe="1h", storage=HourlyStorage(), start="2025-03-01 01:00", stop="2025-03-01 05:00", fields=fields, folder=None, **more)  # fmt: skip
-
-    def test_each_row_reads_the_file_where_it_is_the_long_leg_a_bar_before_its_stamp(self, tmp_path) -> None:
-        self.write(tmp_path, "BINANCE.UM", "HYPERLIQUID.F", 1.0)
-        self.write(tmp_path, "HYPERLIQUID.F", "BINANCE.UM", -1.0)
-        data = self.load(storages={"spread": str(tmp_path)})
-        assert data.symbols == ["BINANCE.UM:BTCUSDT", "HYPERLIQUID.F:BTCUSDC"]
-        # - bars 01:00 .. 04:00: the rows stamped 02:00 .. 05:00, each known at the close of the bar before its stamp
-        np.testing.assert_allclose(data.tables["bid_spread_ema_30"], [[2e-4, 3e-4, 4e-4, 5e-4], [-2e-4, -3e-4, -4e-4, -5e-4]])  # fmt: skip
-        np.testing.assert_allclose(data.tables["future_bid_spread_sma_30"][0], [4e-4, 6e-4, 8e-4, 10e-4])
-
-    def test_an_hour_missing_from_the_file_holds_the_row_before(self, tmp_path) -> None:
-        self.write(tmp_path, "BINANCE.UM", "HYPERLIQUID.F", 1.0)
-        path = tmp_path / "spreads" / "long_exchange=BINANCE.UM" / "short_exchange=HYPERLIQUID.F" / "asset=BTC" / "data.parquet"  # fmt: skip
-        frame = pd.read_parquet(path)
-        frame.drop(pd.Timestamp("2025-03-01 03:00")).to_parquet(path)
-        data = self.load(storages={"spread": str(tmp_path)})
-        # - the row stamped 03:00 is missing: the bar before it keeps the row stamped 02:00
-        np.testing.assert_allclose(data.column("bid_spread_ema_30")[0], [2e-4, 2e-4, 4e-4, 5e-4])
-        assert np.isnan(data.column("bid_spread_ema_30")[1]).all()
-
-    def test_the_folder_is_named_in_storages(self, tmp_path) -> None:
-        with pytest.raises(ValueError, match="storages"):
-            self.load()
+    def test_a_name_no_table_holds_raises_naming_the_tables_and_their_columns(self) -> None:
+        with pytest.raises(ValueError, match="'basis' is in no table.*funding: funding_rate, funding_interval_hours, close"):
+            self.load("basis")

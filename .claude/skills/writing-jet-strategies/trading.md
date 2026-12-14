@@ -62,7 +62,7 @@ data = load(universe=universe, timeframe="1h", funding=True, quote_volume=True, 
 | `universe=` / `symbols=` | the rows: every instrument the universe may hold in the period (on one exchange or several), or symbols by name (`exchange=`) |
 | `timeframe="1m"` | the bars |
 | `volumes=`, `quote_volume=`, `funding=`, `caps=` | taker buy volume, quote volume, funding payments, market caps (with `aux=`) |
-| `fields=(...)`, `fields_timeframe=` | fields of the store's feature tables or of spread files; on their own finer grid |
+| `fields=(...)`, `fields_timeframe=` | columns of the store's other tables by their names there (load finds each one's table); on their own finer grid |
 | `series=[Bars("1d", "BTCUSDT")]`, `series_history="30d"` | other bars, with history before `start` |
 | `storage=`, `aux=`, `storages={"funding_payment": ..., "spread": <folder>}` | where each data type is read (`StorageRegistry` URIs) |
 | `start=`, `stop=` | the data's period: start early enough for the longest lookback; stop is exclusive |

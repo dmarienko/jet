@@ -9,7 +9,7 @@ A set is built from an exchange's instruments in Qubx's lookup and narrowed or j
     U[frame]                                     # - rows that change at the frame's dates
     B + H                                        # - the rows of both sets
 
-Fields are read off a set: U.close, U.base, universe.close (jet.marketdata.catalog). A set evaluates to a (symbols,
+Fields are read off a set: U.close, U.base, universe.close (a column of the data, or of the row's Qubx Instrument). A set evaluates to a (symbols,
 bars) mask, True where the row is in the set at that bar, so any true / false expression over rows can be a universe.
 """
 
@@ -20,8 +20,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from jet.expressions import Binary, Const, Expr, InstrumentField, IsIn, Unary
-from jet.marketdata import catalog
+from jet.expressions import Binary, Const, Expr, InstrumentField, IsIn, Unary, instrument_fields
 
 
 class Instruments(Expr):
@@ -107,12 +106,10 @@ class Instruments(Expr):
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
-        if not catalog.has(name):
-            raise catalog.unknown(name, repr(self))
         return Expr.field(name, self)
 
     def __dir__(self) -> list[str]:
-        return sorted({*super().__dir__(), *catalog.names()})
+        return sorted({*super().__dir__(), *instrument_fields(), "time", "age"})
 
     @staticmethod
     def mask_of(data: Any, x: Any) -> np.ndarray:

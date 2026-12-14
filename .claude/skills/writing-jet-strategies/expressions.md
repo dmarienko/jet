@@ -18,8 +18,7 @@ session calendar ("XNAS") a day counts sessions. NaN is "no value": methods skip
 | `U.close`, `U.open`, `U.high`, `U.low`, `U.volume`, `U.quote_volume` | bars; `quote_volume` needs `load(quote_volume=True)` |
 | `U.funding_rate`, `U.funding_payment`, `U.funding_interval_hours` | last rate paid (held) / rate on each payment's bar (NaN between) / hours it was paid for; `load(funding=True)` |
 | `U.capitalization` | per asset, the last record before the day; `load(caps=True, aux=...)` |
-| `U.bid`, `U.ask` | the store's quote table; `load(fields=("bid", "ask"))`, on a 1-minute grid with `fields_timeframe="1m"` then brought to the bars with `.at("1h")` |
-| `U.bid_spread_ema_30`, `U.future_bid_spread_sma_30`, ... | preprocessed spread files between two exchanges: `load(fields=(...), storages={"spread": <folder>})` |
+| `U.open_interest`, `U.bid_price`, ... | a column of another store table, by its name in the store: `load(fields=("open_interest", "quote.bid_price", "quote.ask_price"))` (load finds the table; "table.column" where several tables hold the column); on a 1-minute grid with `fields_timeframe="1m"` then brought to the bars with `.at("1h")` |
 | `U.base`, `U.quote`, `U.symbol`, `U.exchange`, `U.market_type`, `U.listed_at`, `U.delisted_at`, `U.tick_size`, `U.lot_size`, `U.min_size`, `U.min_notional` | the row's Qubx Instrument (times in ns: `U.time - U.listed_at >= "30d"`) |
 | `U.time`, `U.age` | the bar's open time (ns); the history the row's series holds at a decision |
 | `U.ohlc()`, `U.ohlc("1d").close`, `Bars("1d", "BTCUSDT").close` | whole bars for indicators over bars; bars of a longer timeframe (read from the last bar closed); one symbol's series |
@@ -27,7 +26,7 @@ session calendar ("XNAS") a day counts sessions. NaN is "no value": methods skip
 | `InUniverse()` | true where the symbol is in the strategy's universe |
 | `Array(values, "name")` | values computed elsewhere, already on the data's bars (rows x bars, or bars for all rows) |
 
-`dir(U)` lists the fields; a typo raises naming the closest. A true / false value read off a set is false outside the
+Any name read off a set is a field: jet keeps no list of names; a name the data lacks raises when evaluated, saying how to read it. A true / false value read off a set is false outside the
 set's rows; numbers are computed on every row (in `expr(data)` NaN outside the set's rows).
 
 ## Operators

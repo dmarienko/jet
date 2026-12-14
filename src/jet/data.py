@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 
 from jet.lengths import Length
-from jet.marketdata import SPREAD, catalog
 
 
 @dataclass
@@ -71,7 +70,7 @@ class MarketData:
     bought_volume: np.ndarray | None = None  # - (symbols, bars) taker buy volume (None: not loaded)
     quote_volume: np.ndarray | None = None  # - (symbols, bars) value traded, in the quote currency (None: not loaded)
     funding: Funding | None = None  # - funding payments (None: not loaded)
-    # - (symbols, bars) values of the fields read from the store's feature tables, by field name (jet.marketdata.TABLES)
+    # - (symbols, bars) values of the fields read from the store's feature tables, by field name (load(fields=...))
     tables: dict[str, np.ndarray] = field(default_factory=dict)
     # - extra bars by (symbol, timeframe), each a frame indexed by bar open time
     series: dict[tuple[str, str], pd.DataFrame] = field(default_factory=dict)
@@ -268,37 +267,34 @@ class MarketData:
 
     def column(self, name: str) -> np.ndarray:
         """
-        (symbols, bars) a field as expressions read it: a bar's value (open, high, low, close, volumes) is NaN where the
-        row has no bar, as in a pandas panel; funding_rate and capitalization hold their last record; funding_payment
-        is NaN between payments; the fields of the store's feature tables are NaN on a bar with no record. Kept once
-        made.
+        (symbols, bars) a field as expressions read it: a column of a store table load(fields=...) read, NaN on a bar
+        with no record; a bar column (open, high, low, close, volumes), NaN where the row has no bar, as in a pandas
+        panel; from the funding payments, funding_rate and funding_interval_hours held from the last payment and
+        funding_payment the rate on each payment's bar, NaN between; capitalization held from its last record. Kept
+        once made.
         """
-        if name not in self._columns:
-            from jet.evaluation import forward_filled
+        if name in self._columns:
+            return self._columns[name]
+        from jet.evaluation import forward_filled
 
-            match name:
-                case "funding_payment":
-                    self._columns[name] = self.funding_payment()
-                    return self._columns[name]
-                case _ if name in self.tables:
-                    raw = np.ascontiguousarray(self.tables[name], dtype=np.float64)
-                    # - spread files: the file's last row at or before the time
-                    self._columns[name] = forward_filled(raw) if catalog.market[name].source == SPREAD else raw
-                    return self._columns[name]
-                case _ if self.fine is not None and name in self.fine.tables:
-                    raise TypeError(f"{name} is read on its own {self.fine.timeframe} rows (load(..., fields_timeframe=...)): bring a value over it to the bars with .at(...), e.g. x.at('1h')")  # fmt: skip
-                case "funding_rate" | "capitalization" | "funding_interval_hours":
-                    raw = getattr(self, name)()
-                case _:
-                    raw = getattr(self, name)
-                    if raw is None and name in ("open", "high", "low", "close"):
-                        raise ValueError(f"{name}: this data holds only fields read at their own {self.timeframe} (load(..., fields_timeframe=...)), not bars")  # fmt: skip
-                    if raw is None:
-                        reads = "quote_volume=True" if name == "quote_volume" else "volumes=True"
-                        raise ValueError(f"{name} is not in the data: load(..., {reads}) reads it")
-            # - a record is held until the next one; a bar's own value is NaN where the row has no bar, as in a pandas panel
-            held = name in ("funding_rate", "capitalization", "funding_interval_hours")
-            self._columns[name] = forward_filled(np.ascontiguousarray(raw)) if held else np.ascontiguousarray(raw, dtype=np.float64)  # fmt: skip
+        if name in self.tables:
+            self._columns[name] = np.ascontiguousarray(self.tables[name], dtype=np.float64)
+            return self._columns[name]
+        if self.fine is not None and name in self.fine.tables:
+            raise TypeError(f"{name} is read on its own {self.fine.timeframe} rows (load(..., fields_timeframe=...)): bring a value over it to the bars with .at(...), e.g. x.at('1h')")  # fmt: skip
+        if name == "funding_payment":
+            self._columns[name] = self.funding_payment()
+            return self._columns[name]
+        if name in ("funding_rate", "capitalization", "funding_interval_hours"):
+            self._columns[name] = forward_filled(np.ascontiguousarray(getattr(self, name)()))
+            return self._columns[name]
+        raw = self.__dict__.get(name)
+        if not (isinstance(raw, np.ndarray) and raw.shape == (self.n_symbols, self.bars)):
+            # - bars read as fields only (load(..., fields_timeframe=...)) have no prices
+            if name in ("open", "high", "low", "close") and self.open is None:
+                raise ValueError(f"{name}: this data holds only fields read at their own {self.timeframe} (load(..., fields_timeframe=...)), not bars")  # fmt: skip
+            raise ValueError(f"{name} is not in the data: a column of one of the store's tables is read with load(..., fields=({name!r},)); the bars' volumes with volumes=True or quote_volume=True, funding with funding=True")  # fmt: skip
+        self._columns[name] = np.ascontiguousarray(raw, dtype=np.float64)
         return self._columns[name]
 
     def closed_column(self, name: str) -> np.ndarray:

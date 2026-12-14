@@ -467,12 +467,12 @@ class GroupBy:
     ALONG = ("max", "min", "sum", "count")  # - methods along time, besides ewm
 
     def __init__(self, x: Expr, key: str) -> None:
-        from jet.marketdata import catalog
+        from jet.expressions import instrument_fields
 
         self.x, self.key = x, key
-        self.across = key in catalog.instrument
+        self.across = key in instrument_fields()
         if not self.across and key not in self.TIME:
-            raise ValueError(f"groupby({key!r}): an Instrument field ({', '.join(sorted(catalog.instrument))}) or a part of the time (hour, date, dayofweek, ...)")  # fmt: skip
+            raise ValueError(f"groupby({key!r}): an Instrument field ({', '.join(sorted(instrument_fields()))}) or a part of the time (hour, date, dayofweek, ...)")  # fmt: skip
 
     def __getattr__(self, how: str) -> Any:
         if how.startswith("_"):

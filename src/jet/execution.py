@@ -570,6 +570,27 @@ class Limit(Tactic):
                 return Books.empty(n, rules.books, int(np.isfinite(rules.leverage).sum()))
 
 
+class PairsSize(ABC):
+    """
+    A size of pairs(...) that decides the pairs' sizes with its own engine code, in place of jet.engine.pairs (which
+    runs FixedLeverage): `module` its numba module (on_join, on_leave, on_fill, decide and the Tag of its orders),
+    `expressions()` what it reads, `rules(sim, strategy, base)` its rules for the engine from pairs' own (`base`:
+    side, enter, leave, rank, spreads, partner, universe as jet.engine.pairs.PairsRules), `state(rules, n)` its empty
+    state.
+    """
+
+    module: ModuleType
+
+    def expressions(self) -> list[Expr]:
+        return []
+
+    @abstractmethod
+    def rules(self, sim: "Simulator", strategy: "Slots", base: PairsRules) -> Any: ...
+
+    @abstractmethod
+    def state(self, rules: Any, n: int) -> Any: ...
+
+
 @dataclass(eq=False)
 class Pairs(Tactic):
     """
@@ -583,12 +604,12 @@ class Pairs(Tactic):
       2. `enter`: where the pair long the row may open; `leave`: where a held pair long the row closes. The best
          `rank_by` first, at most `max_entries` pairs held, no row in two pairs.
       3. `size`: FixedLeverage(leverage), each row's notional as a fraction of the equity before the decision's fills,
-         at the mean of the two rows' quote mids; the same quantity on both rows (jet.engine.pairs).
+         at the mean of the two rows' quote mids; the same quantity on both rows (jet.engine.pairs). Or a PairsSize,
+         which decides the pairs' sizes with its own engine code.
       4. `execution` "future_spread": both legs fill at the decision
          with taker fees, the long row at its quote, the short row at that price plus the mean of the next 30
          one-minute quote spreads x the mean of the two mids. Reads the rows' bid and ask on a 1-minute grid,
-         load(..., fields=("bid", "ask"), fields_timeframe="1m"), or those means from preprocessed spread files,
-         load(..., fields=("future_bid_spread_sma_30", "future_ask_spread_sma_30"), storages={"spread": <folder>}).
+         the store's quote table, load(..., fields=("bid_price", "ask_price"), fields_timeframe="1m").
 
     Decides only at the chain's at(...) times.
     """
@@ -596,26 +617,31 @@ class Pairs(Tactic):
     side: Any  # - +1 where the row may be the long leg of its pair
     enter: Any  # - true where the pair long the row may open
     leave: Any  # - true where a held pair long the row closes
-    size: Any  # - FixedLeverage(leverage): each row's notional as a fraction of the equity
-    execution: str = "future_spread"  # - how the legs fill
+    size: Any  # - FixedLeverage(leverage): each row's notional as a fraction of the equity; or a PairsSize
+    execution: str = "future_spread"  # - how the legs fill (with FixedLeverage)
 
     module = pairs
     called = "pairs"
 
     EXECUTIONS = ("future_spread",)
     WINDOW = 30  # - one-minute rows the future spread averages, from the first at or after the decision's hour
+    QUOTES = ("bid_price", "ask_price")  # - the store's quote table's columns the future spreads are read from
 
     def __post_init__(self) -> None:
         self.side, self.enter, self.leave = (Expr.wrap(x) for x in (self.side, self.enter, self.leave))
         for x in (self.side, self.enter, self.leave):
             PositionValue.refuse(x, "pairs(...)")
-        if not isinstance(self.size, FixedLeverage):
-            raise TypeError(f"pairs(size=...) takes FixedLeverage(leverage), not {type(self.size).__name__}")
+        if isinstance(self.size, PairsSize):
+            # - the size's own engine code decides the pairs
+            self.module = self.size.module
+        elif not isinstance(self.size, FixedLeverage):
+            raise TypeError(f"pairs(size=...) takes FixedLeverage(leverage) or a PairsSize, not {type(self.size).__name__}")  # fmt: skip
         if self.execution not in self.EXECUTIONS:
             raise ValueError(f"pairs(execution={self.execution!r}): one of {', '.join(self.EXECUTIONS)}")
 
     def expressions(self) -> list[Expr]:
-        return [self.side, self.enter, self.leave]
+        own = self.size.expressions() if isinstance(self.size, PairsSize) else []
+        return [self.side, self.enter, self.leave, *own]
 
     def acts_on(self, rules: PairsRules) -> np.ndarray | bool:
         # - no decision at the bars' last second: pairs decide at the chain's at(...) times only
@@ -629,9 +655,14 @@ class Pairs(Tactic):
         data = sim.data
         n = data.n_symbols
         rank = np.zeros((data.bars, n)) if strategy.rank_by is None else sim.full(strategy.rank_by, np.float64).T.copy()
-        spread_in, spread_out = sim.cached("future_spread", (), lambda: self.future_spreads(data))
+        sized = isinstance(self.size, PairsSize)
+        if sized and not self.spreads_known(data):
+            # - a PairsSize fills as its own code says: the future spreads only when the data holds them
+            spread_in = spread_out = np.full((data.bars, n), np.nan)
+        else:
+            spread_in, spread_out = sim.cached("future_spread", (), lambda: self.future_spreads(data))
         as_one = lambda x: (np.nan_to_num(sim.full(x, np.float64), nan=0.0) != 0).astype(np.float64).T.copy()  # noqa: E731
-        return PairsRules(
+        base = PairsRules(
             side=sim.full(self.side, np.float64).T.copy(),
             enter=as_one(self.enter),
             leave=as_one(self.leave),
@@ -639,13 +670,21 @@ class Pairs(Tactic):
             spread_in=spread_in,
             spread_out=spread_out,
             partner=self.partners(data),
-            leverage=self.size.leverage,
+            leverage=0.0 if sized else self.size.leverage,
             max_pairs=n if strategy.max_entries is None else strategy.max_entries,
             universe=np.ascontiguousarray(sim.universe_rows(strategy), dtype=np.int64),
         )
+        return self.size.rules(sim, strategy, base) if sized else base
 
-    def state(self, rules: PairsRules, n: int) -> PairsState:
-        return PairsState.empty(n)
+    def state(self, rules: Any, n: int) -> Any:
+        return self.size.state(rules, n) if isinstance(self.size, PairsSize) else PairsState.empty(n)
+
+    def spreads_known(self, data: Any) -> bool:
+        """
+        The data holds the rows' one-minute quotes the future spreads are read from.
+        """
+        fine = data.fine
+        return fine is not None and set(self.QUOTES) <= set(fine.tables)
 
     @staticmethod
     def partners(data: Any) -> np.ndarray:
@@ -666,19 +705,12 @@ class Pairs(Tactic):
         """
         Per bar and long row, the short row's entry and exit price over the long row's, in mids: the mean over the
         WINDOW one-minute rows both venues quote, from the first at or after the bar's open, of (short bid - long bid)
-        and of (short ask - long ask) over the mean of the two mids (the spread files' future_{bid,ask}_spread_sma_30). NaN where
-        fewer rows follow. Read from the spread files when the data has those two fields (load(..., fields=(...),
-        storages={"spread": ...})): the file's last row at or before the bar's open (the loader puts a row on the bar
-        before its stamp).
+        and of (short ask - long ask) over the mean of the two mids. NaN where fewer rows follow.
         """
-        named = (f"future_bid_spread_sma_{self.WINDOW}", f"future_ask_spread_sma_{self.WINDOW}")
-        if all(n in data.tables for n in named):
-            blank = np.full((1, data.n_symbols), np.nan)
-            return tuple(np.ascontiguousarray(np.concatenate([blank, data.column(n)[:, :-1].T])) for n in named)  # fmt: skip
         fine = data.fine
-        if fine is None or not {"bid", "ask"} <= set(fine.tables):
-            raise ValueError("pairs(execution='future_spread') reads the rows' one-minute quotes, load(..., fields=('bid', 'ask'), fields_timeframe='1m'), or preprocessed spread files, load(..., fields=('future_bid_spread_sma_30', 'future_ask_spread_sma_30'), storages={'spread': '<folder>'})")  # fmt: skip
-        bid, ask = fine.tables["bid"], fine.tables["ask"]
+        if not self.spreads_known(data):
+            raise ValueError(f"pairs(execution='future_spread') reads the rows' one-minute quotes: load(..., fields={self.QUOTES!r}, fields_timeframe='1m')")  # fmt: skip
+        bid, ask = (fine.tables[c] for c in self.QUOTES)
         partner = self.partners(data)
         w = self.WINDOW
         out_in, out_out = np.full((data.bars, data.n_symbols), np.nan), np.full((data.bars, data.n_symbols), np.nan)

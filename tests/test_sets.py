@@ -41,9 +41,10 @@ class TestRows:
         no_btc = U[~U.base.isin(["BTC"])]
         assert "BTCUSDT" not in {i.symbol for i in no_btc.listed()} and "ETHUSDT" in {i.symbol for i in no_btc.listed()}
 
-    def test_field_typo_names_the_closest(self):
-        with pytest.raises(AttributeError, match="Closest: close"):
-            U.clsoe
+    def test_a_name_the_data_lacks_raises_when_evaluated_saying_how_to_read_it(self):
+        ev = evaluated(hourly(["BTCUSDT"], np.full((1, 4), 100.0), exchange="BINANCE.UM"))
+        with pytest.raises(ValueError, match=r"clsoe is not in the data.*load\(\.\.\., fields=\('clsoe',\)\)"):
+            ev.value(U.clsoe)
 
     def test_condition_on_a_set_holds_only_its_rows(self):
         ev = evaluated(hourly(["BTCUSDT", "ETHUSDT", "USDCUSDT"], np.full((3, 4), 100.0), exchange="BINANCE.UM"))

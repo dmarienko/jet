@@ -239,9 +239,11 @@ def release_flat(ex, v, state, rules, on_leave, only=-1):
 
 
 @njit(cache=True)
-def wants_change(ex, rules, k):
+def wants_change(ex, universe, k):
+    # - the universe's rows, not the tactic's rules: a cached function typed on a rules struct from outside jet would
+    # - put that package's types into jet's cache
     for c in range(len(ex.member)):
-        want = rules.universe[k, c] == 1
+        want = universe[k, c] == 1
         if (want and ex.member[c] == 0) or (not want and ex.member[c] == 1 and ex.leaving[c] == 0):
             return True
     return False
@@ -289,7 +291,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
         # - a universe change before the bar's first update and not after its open decision runs before that decision
         change_first = (
             open_on[k] and k > bars.first and universe_slot == 0 and universe_at <= open_at and changes[k]
-        ) and wants_change(ex, rules, k)
+        ) and wants_change(ex, rules.universe, k)
         if open_on[k] and k > 0:
             # - an open decision: after the funding records before its time, before the bar's first update. An update
             # - already handed out by the last decision is at or after its time, so it runs at once.
@@ -320,7 +322,7 @@ def run(ex, v, bars, funding, state, rules, universe_slot, universe_at, changes,
             # - this bar's funding records before its update u, each at its own time and at the quote standing then
             fi = charge_until(ex, f_bar, f_time, f_symbol, f_rate, fi, k, t_slot)
             # - the first universe applies at the first record (Qubx's fit at boot), later ones at `universe_slot`
-            if (u == universe_slot or (k == bars.first and u == 0)) and (k == bars.first or changes[k]) and not change_first and wants_change(ex, rules, k):  # fmt: skip
+            if (u == universe_slot or (k == bars.first and u == 0)) and (k == bars.first or changes[k]) and not change_first and wants_change(ex, rules.universe, k):  # fmt: skip
                 x = pop_next(ex)
                 if x >= 0 and ex.next_time[x] == t_slot:
                     ex.next_time[x] = next_update(bars, x, k, u)

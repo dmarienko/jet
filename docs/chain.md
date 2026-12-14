@@ -281,10 +281,8 @@ U >> entry_by(buy, max_entries=1, per="1d") >> exit_by(after("20min") | when(...
    - `x.qcut(q, across="symbols")`: per bar, pandas' qcut(row, q, labels=False, duplicates="drop").
    - `x.fillna(value)`: a NaN replaced by a number or an expression, as pandas' fillna (a shorter
      `iff(x.isna(), 0.0, x)`; the name is pandas').
-   - Lake fields: `next_funding_rate` (the store's funding table's `funding_rate`: the rate the exchange shows for
-     its next payment, at the bar's end; `funding_rate` stays the last rate paid), `imbalance_bps_200_avg` and
-     `imbalance_ratio_bps_200_avg` (table `l2_imbalance_bps`). A catalog field can name its table column
-     (`Field.column`) when the two differ.
+   - Lake fields: `imbalance_bps_200_avg` and `imbalance_ratio_bps_200_avg` (table `l2_imbalance_bps`), read by
+     their names in the store (see "Fields by name, from the data").
    - `x.winsorize(q, across="symbols")`: per bar, values clipped at their q and 1 - q quantiles across the set's rows.
    - `x.diff(length)`: as pandas' diff, the length a time as for `lag`; pandas' pct_change is
      `x.ret(length)`.
@@ -459,8 +457,8 @@ Built for case 8 (2026-12-12):
   them; data over one exchange keeps plain symbols. Each row's Instrument comes from its own
   exchange (`MarketData.exchanges`), a set holds only its own exchange's rows, and `U["HYPERLIQUID.F:BTCUSDC"]` or
   `U["BTCUSDC"]` picks a row (tests/test_venues.py).
-- `U.bid`, `U.ask` (canvas E35): the store's `quote` table, `load(..., fields=("bid", "ask"))`. A 1-minute row stamped
-  t is the quote at t; an hourly row stamped T is the hour's last 1-minute quote.
+- `U.bid_price`, `U.ask_price` (canvas E35): the store's `quote` table, `load(..., fields=("bid_price", "ask_price"))`. A
+  1-minute row stamped t is the quote at t; an hourly row stamped T is the hour's last 1-minute quote.
 - Fees per set: `costs(B.fees(...) + H.fees(...) + funding())`, each row charged its set's rates; one `fees(...)` still
   charges every row (Costs.rates).
 - Accounts per exchange: `SimulationSettings(capital={"BINANCE.UM": 50_000, "HYPERLIQUID.F": 50_000},
@@ -468,7 +466,7 @@ Built for case 8 (2026-12-12):
   its exchange's account, the equity is their sum, and on the hour the richer account moves min(richest - mean,
   mean - poorest) to the poorer when they are `imbalance` or more apart (as the reference's Qubx backtest does), before the
   bar's funding. `run.transfers` lists them.
-- Fields at a finer timeframe: `load(..., fields=("bid", "ask"), fields_timeframe="1m")` puts
+- Fields at a finer timeframe: `load(..., fields=("bid_price", "ask_price"), fields_timeframe="1m")` puts
   them on their own grid (MarketData.fine). Values over them stay on the minute rows; `x.at("1h")` brings them to the
   bars, as of each hour (through the row stamped one minute before). Read on the bars directly, they raise.
 - `U.funding_interval_hours`: the hours the last funding payment was paid for (the store's column), held as
@@ -478,14 +476,6 @@ Built for case 8 (2026-12-12):
   decision as the reference's Qubx backtest fills them.
 - A storage per data type: `load(..., storages={"funding_payment": "<storage URI>"})`, read instead
   of `storage` for that type, its tables kept apart in the cache; a key's timeframe as jet or Qubx writes it.
-- Data of another source next to the store's: `load(..., fields=("bid_spread_ema_30", "future_bid_spread_sma_30",
-  "future_ask_spread_sma_30"), storages={"spread": "<folder>"})`:
-  preprocessed spread files, the ones case 8's reference reads, as the data type `spread`, their column names as
-  fields (jet.marketdata.SPREAD_FIELDS). Each row reads
-  `spreads/long_exchange=<its exchange>/short_exchange=<the other>/asset=<its base>/data.parquet`; a row stamped T is
-  put on the bar before T (known at its close) and held until the next, as the reference reads the file's last row at
-  or before the time. With the two future means loaded, `pairs(..., execution="future_spread")` fills on them instead
-  of the one-minute quotes (tests/test_loading.py TestSpreadFields, tests/test_pairs.py TestSpreadFiles).
 - `to_qubx` over several exchanges: columns "<exchange>:<symbol>_...", each row's instrument, commissions and
   executions from its own exchange (tests/test_venues.py TestQubxSessionOverExchanges).
 - A set over the store's listing (`perps(...)`) answers `.exchange`, `.market_type`, `.base`, `.quote`, `.symbol` with
@@ -493,6 +483,30 @@ Built for case 8 (2026-12-12):
   `B[B.symbol == B.base + B.quote]` keeps the rows whose symbol is base plus quote (on Hyperliquid it drops the
   dex-prefixed markets such as XYZ-STXUSDC). A string literal in an expression is still read as a length of time
   (`Expr.wrap`), so compare a field with another field, not with "BTC".
+
+## Notebook setup: `%jet`
+
+`import jet` then `%jet` in a notebook (Dmitry's spelling, 2026-12-14): Qubx's notebook setup first (its imports and
+the plots' theme, dark as `%qubxd`, or light with `%jet light`; Qubx's logo is not shown), then every name in `jet.__all__` put in the notebook,
+so jet's `simulate` and `ta` replace Qubx's, then `jet.logo()`. The magic is registered when jet is imported under
+IPython (`jet.notebook.JetMagics`); a script that does not load IPython does not load it for jet
+(tests/test_notebook.py).
+
+## Fields by name, from the data
+
+jet keeps no list of field names. A name read off a set (`U.<name>`) is, in this order: `time` or `age` of the run; a
+field of the row's Qubx Instrument (Instrument's dataclass fields, read at run time: times as ns, enums by name); else
+a column of the data, resolved when the expression is evaluated: a column of a store table `load(fields=...)` read,
+a bar column (open, high, low, close, volume, quote_volume, ...), or the funding / caps fields `funding=True` and
+`caps=True` read. A name the data lacks raises then, saying how to read it.
+
+`load(fields=(...))` takes names as the store names its columns (`open_interest`, `bid_price`, `ask_price`): for each,
+the loader lists the store's tables for one row (Qubx's `get_data_types`), reads each over the period's last day at
+the fields' timeframe, and reads the field from the one table holding a column of that name; a name no table holds,
+or several do, raises naming the tables and their columns; `"table.column"` names the table of a column several
+hold (`fields=("quote.bid_price", "quote.ask_price")`; the fields are still `bid_price`, `ask_price`). The preprocessed spread files and their names are gone:
+`pairs(execution="future_spread")` reads the rows' one-minute `bid_price` and `ask_price`. `Loader` is a plain class
+(tests/test_loading.py TestTableFields, tests/test_sets.py).
 
 One strategy holding each asset on several legs, of any market type Qubx's lookup has (SPOT, MARGIN, SWAP, FUTURE,
 ...), e.g. long spot and short perp. The names are proposals.

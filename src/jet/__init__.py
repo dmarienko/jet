@@ -7,8 +7,13 @@ Jet: strategies written as chains of steps over expressions of (time, symbol), s
     strategy = universe >> entry_by(market(side * FixedRisk(0.01))) >> ...
     simulate(data, name=strategy, start=..., capital=...)
 
-Market data is read off a set: universe.close, U["BTCUSDT"].ohlc("1d").close (jet.marketdata.catalog).
+Market data is read off a set: universe.close, U["BTCUSDT"].ohlc("1d").close; a name is a column of the data loaded or a field of
+the row's Qubx Instrument.
+
+In a notebook, `import jet` then `%jet` (or `%jet light`) runs Qubx's setup, imports jet's names and shows its logo.
 """
+
+import sys
 
 from jet.banner import Banner
 from jet.chain import Chain, after, at, by_side, costs, entry_by, exit_by, funding, hedge, ladder, limit, market, pairs, stops
@@ -20,7 +25,6 @@ from jet.indicators import Qubx, TakerImbalance, ta
 from jet.loading import Loader
 from jet.result import Result, Results
 from jet.helpers import tranches
-from jet.marketdata import catalog
 from jet.runvalues import portfolio
 from jet.schedules import schedule
 from jet.sets import exchanges
@@ -37,7 +41,6 @@ logo = Banner.show
 __all__ = [
     # - the sets of instruments a strategy reads and trades
     "exchanges",
-    "catalog",
     # - the steps of a chain
     "perps",
     "top",
@@ -88,3 +91,9 @@ __all__ = [
     "simulate",
     "logo",
 ]
+
+# - %jet: registered when jet is imported in IPython (a plain script does not load IPython for it)
+if "IPython" in sys.modules:
+    from jet.notebook import JetMagics
+
+    JetMagics.register()

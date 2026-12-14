@@ -17,7 +17,7 @@ Reference files next to this one, read them when a stage needs more than the tab
 - `indicators.md`: Qubx's `ta.*` indicators, their arguments and outputs, jet's own, the numba plugins.
 - `trading.md`: tactics, sizings, exits, costs, accounts, `load(...)`, `simulate(...)` settings, results.
 
-The repo's `README.md` ("Built so far") lists every spelling; `docs/chain.md` gives details and the Qubx check behind
+In a notebook, `import jet` then `%jet` puts Qubx's setup and every jet name in it. The repo's `README.md` ("Built so far") lists every spelling; `docs/chain.md` gives details and the Qubx check behind
 each. Run scripts with `uv run python script.py` from the repo root, or in a kernel named jet.
 
 ## How a run works

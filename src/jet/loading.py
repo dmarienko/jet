@@ -21,7 +21,6 @@ from jet.chain import Chain
 from jet.data import Funding, MarketData
 from jet.expressions import Bars
 from jet.lengths import Length
-from jet.marketdata import SPREAD, TABLES, catalog
 from jet.sets import Instruments
 from jet.universe import Top
 
@@ -62,7 +61,6 @@ class Kept:
         pq.write_table(table.replace_schema_metadata(meta), self.path)
 
 
-@dataclass
 class Loader:
     """
     Reads market data for a period into MarketData.
@@ -77,46 +75,65 @@ class Loader:
     stop="2024-01-01")
     """
 
-    storage: Any  # - Qubx storage with bars, funding and series (a StorageRegistry URI or an IStorage)
-    start: str  # - first bar to read
-    stop: str  # - end of the period to read (excluded)
-    # - a set of instruments, a true / false value over sets, a top, or a chain with one of them, whose symbols are
-    # - read (None: only symbols)
-    universe: Any = None
-    symbols: tuple[str, ...] = ()  # - symbols to read besides the universe's
-    timeframe: Length = "1m"  # - timeframe of the bars
-    volumes: bool = False  # - True to read volume and taker buy volume too
-    funding: bool = False  # - True to read funding payments too
-    caps: bool = False  # - True to read the market caps from `aux` too (a Top's universe reads them anyway)
-    quote_volume: bool = False  # - True to read the bars' quote volume too
-    # - fields of the store's feature tables to read at the bars' timeframe, e.g. ("open_interest",)
-    # - (jet.marketdata.catalog, the fields whose source is one of jet.marketdata.TABLES)
-    fields: tuple[str, ...] = ()
-    # - timeframe `fields` are read at when finer than the bars', e.g. "1m": they go on their own grid of that timeframe
-    # - (MarketData.fine), and a value over them is brought to the bars with .at(...) (None: the bars' timeframe)
-    fields_timeframe: Length | None = None
-    series: tuple[Bars, ...] = ()  # - extra bars to read, e.g. Bars("1d", symbol="BTCUSDT")
-    series_history: Length = "0d"  # - history to read for series, counted back from the midnight of start
-    aux: Any = None  # - Qubx storage with market caps and daily bars, needed for a universe
-    # - a storage per Qubx data type, read instead of `storage` for that type, e.g. {"funding_payment": "<storage URI>"};
-    # - its tables are kept apart from the default storage's in the cache
-    storages: dict[str, Any] | None = None
-    exchange: str | None = None  # - exchange as named in Qubx's lookup (None: the universe's)
-    market: str = "SWAP"  # - market type, e.g. "SWAP"
-    folder: str | None = "~/.jet/cache"  # - folder to keep read tables in (None: keep nothing)
-    workers: int = 1  # - number of storage queries run in parallel
-    batch: int = 50  # - number of symbols per storage query
-    caps_source: tuple[str, str] = ("COINGECKO", "FUNDAMENTAL")  # - (exchange, market type) of the market caps in aux
-
     VOLUMES = ("volume", "taker_buy_volume")  # - volume columns read when volumes is True
     OPTIONAL = ("funding_interval_hours",)  # - columns a store may lack, read as NaN
     OHLC = ("open", "high", "low", "close")  # - price columns read for every bar
 
-    def __post_init__(self) -> None:
-        self.timeframe = Length.of(self.timeframe)
-        self.series_history = Length.of(self.series_history)
+    def __init__(
+        self,
+        storage: Any,
+        start: str,
+        stop: str,
+        universe: Any = None,
+        symbols: tuple[str, ...] = (),
+        timeframe: Any = "1m",
+        volumes: bool = False,
+        funding: bool = False,
+        caps: bool = False,
+        quote_volume: bool = False,
+        fields: tuple[str, ...] = (),
+        fields_timeframe: Any = None,
+        series: tuple[Bars, ...] = (),
+        series_history: Any = "0d",
+        aux: Any = None,
+        storages: dict[str, Any] | None = None,
+        exchange: str | None = None,
+        market: str = "SWAP",
+        folder: str | None = "~/.jet/cache",
+        workers: int = 1,
+        batch: int = 50,
+        caps_source: tuple[str, str] = ("COINGECKO", "FUNDAMENTAL"),
+    ) -> None:
+        """
+          - storage: Qubx storage with bars, funding and series (a StorageRegistry URI or an IStorage)
+          - start, stop: the first bar to read and the end of the period (excluded)
+          - universe: a set of instruments, a true / false value over sets, a top, or a chain with one of them, whose
+            symbols are read (None: only `symbols`); symbols: symbols to read besides the universe's
+          - timeframe: of the bars; volumes: volume and taker buy volume too; funding: funding payments too; caps:
+            market caps from `aux` too (a Top's universe reads them anyway); quote_volume: the bars' quote volume too
+          - fields: columns of the store's other tables to read at the bars' timeframe, by their names in the store,
+            e.g. ("open_interest",): each is looked up among the tables the store holds for the rows; "table.column"
+            names the table of a column several hold, e.g. "quote.bid_price" (the field is still bid_price)
+          - fields_timeframe: a timeframe finer than the bars' for `fields`, e.g. "1m": they go on their own grid
+            (MarketData.fine), and a value over them is brought to the bars with .at(...) (None: the bars')
+          - series: extra bars to read, e.g. Bars("1d", symbol="BTCUSDT"); series_history: history read for them,
+            counted back from the midnight of start
+          - aux: Qubx storage with market caps and daily bars, needed for a universe
+          - storages: a storage per Qubx data type, read instead of `storage` for that type, e.g.
+            {"funding_payment": "<storage URI>"}; its tables are kept apart from the default storage's in the cache
+          - exchange: exchange as named in Qubx's lookup (None: the universe's); market: market type, e.g. "SWAP"
+          - folder: where read tables are kept (None: nowhere); workers: storage queries run at once; batch: symbols
+            per query; caps_source: (exchange, market type) of the market caps in aux
+        """
+        self.storage, self.start, self.stop, self.universe, self.symbols = storage, start, stop, universe, symbols
+        self.volumes, self.funding, self.caps, self.quote_volume = volumes, funding, caps, quote_volume
+        self.fields, self.series, self.aux, self.storages = tuple(fields), series, aux, storages
+        self.exchange, self.market, self.folder, self.workers, self.batch = exchange, market, folder, workers, batch
+        self.caps_source = caps_source
+        self.timeframe = Length.of(timeframe)
+        self.series_history = Length.of(series_history)
+        self.fields_timeframe = None if fields_timeframe is None else Length.of(fields_timeframe)
         if self.fields_timeframe is not None:
-            self.fields_timeframe = Length.of(self.fields_timeframe)
             if not self.fields or self.timeframe.ns % self.fields_timeframe.ns != 0 or self.fields_timeframe.ns == self.timeframe.ns:
                 raise ValueError(f"load(fields_timeframe={self.fields_timeframe.text!r}): a timeframe dividing the bars' {self.timeframe.text} and finer, for the fields given")  # fmt: skip
         match self.universe:
@@ -204,16 +221,13 @@ class Loader:
         tables = {}
         tf = self.fields_timeframe or self.timeframe
         f_grid = np.arange(start.value, stop.value, tf.ns, dtype=np.int64)
-        for source, names in self._tables().items():
-            if source == SPREAD:
-                continue
+        for source, names in self._tables(by_venue, start, stop, tf).items():
             values = {n: np.full((len(symbols), len(f_grid)), np.nan) for n in names}
-            columns = tuple(dict.fromkeys(catalog.market[n].column or n for n in names))
-            for j, frame in each(f"{source}({tf.text})", start, columns):
+            for j, frame in each(f"{source}({tf.text})", start, names):
                 k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - f_grid[0]) // tf.ns
                 inside = (k >= 0) & (k < len(f_grid))
                 for n in names:
-                    values[n][j, k[inside]] = frame[catalog.market[n].column or n].to_numpy(np.float64)[inside]
+                    values[n][j, k[inside]] = frame[n].to_numpy(np.float64)[inside]
             tables |= values
         fine = None
         if self.fields_timeframe is not None:
@@ -226,8 +240,6 @@ class Loader:
             )  # fmt: skip
             fine.open = fine.high = fine.low = fine.close = None
             tables = {}
-        if SPREAD in self._tables():
-            tables |= self._spreads(self._tables()[SPREAD], named, grid, bar_ns)
         since = (start - pd.Timedelta(self.series_history.ns, "ns")).normalize()
         series = {}
         for b in self.series:
@@ -246,46 +258,42 @@ class Loader:
             fine=fine,
         )  # fmt: skip
 
-    def _tables(self) -> dict[str, tuple[str, ...]]:
+    def _tables(self, by_venue: dict, start: pd.Timestamp, stop: pd.Timestamp, tf: Length) -> dict[str, tuple[str, ...]]:  # fmt: skip
         """
-        The fields to read by the feature table they come from.
+        The store table (a Qubx data type without its timeframe) each of `fields` is a column of, among the tables the
+        store holds for one row (Qubx's get_data_types), each read over the period's last day at `tf`.
         """
-        out: dict[str, list[str]] = {}
-        for name in self.fields:
-            f = catalog.market.get(name)
-            if f is None or f.source not in (*TABLES, SPREAD):
-                raise ValueError(f"load(fields=...): {name!r} is not a field of the store's feature tables or of the spread files; they are {', '.join(n for n, x in catalog.market.items() if x.source in (*TABLES, SPREAD))}")  # fmt: skip
-            out.setdefault(f.source, []).append(name)
-        return {k: tuple(v) for k, v in out.items()}
-
-    def _spreads(self, names: tuple[str, ...], named: list[tuple[str, str, str]], grid: np.ndarray, bar_ns: int) -> dict[str, np.ndarray]:  # fmt: skip
-        """
-        Fields of preprocessed spread files (jet.marketdata.SPREAD) from the folder `storages={"spread": ...}` names,
-        laid out as: each row reads spreads/long_exchange=<its exchange>/short_exchange=<the other
-        exchange>/asset=<its base>/data.parquet. A row of the file stamped T is known at T, the close of the bar
-        before, and is put on that bar: a decision in the bar opening at T reads it (MarketData.closed_column). A row
-        with no file stays NaN.
-        """
-        from qubx.core.lookups import lookup
-
-        if not any(self._typed(key) == (SPREAD,) for key in self.storages or {}):
-            raise ValueError(f"load(fields=...) with {', '.join(names)}: spread fields are read from a folder, load(..., storages={{'spread': '<folder>'}})")  # fmt: skip
-        folder = Path(str(self._store_of(SPREAD))).expanduser()
-        venues = sorted({e for _, e, _ in named})
-        if len(venues) != 2:
-            raise ValueError(f"spread fields are between two exchanges; the data's rows are on {', '.join(venues)}")
-        values = {n: np.full((len(named), len(grid)), np.nan) for n in names}
-        for j, (_, exchange, symbol) in enumerate(named):
-            short = venues[1] if exchange == venues[0] else venues[0]
-            path = folder / "spreads" / f"long_exchange={exchange}" / f"short_exchange={short}" / f"asset={lookup.find_symbol(exchange, symbol).base}" / "data.parquet"  # fmt: skip
-            if not path.exists():
+        if not self.fields:
+            return {}
+        venue = next(v for v, (names, _) in by_venue.items() if names)
+        symbol = by_venue[venue][0][0]
+        reader = self._storage(self.storage)[venue, self.market]
+        found: dict[str, list[str]] = {}
+        for t in reader.get_data_types(symbol):
+            base = str(t).partition("(")[0]
+            if base in found:
                 continue
-            frame = pd.read_parquet(path, columns=list(names))
-            k = (frame.index.values.astype("datetime64[ns]").astype(np.int64) - grid[0]) // bar_ns - 1
-            inside = (k >= 0) & (k < len(grid))
-            for n in names:
-                values[n][j, k[inside]] = frame[n].to_numpy(np.float64)[inside]
-        return values
+            columns: list[str] = []
+            for a, b in ((stop - pd.Timedelta("1d"), stop), (start, start + pd.Timedelta("1d"))):
+                try:
+                    sample = reader.read([symbol], f"{base}({tf.text})", str(a), str(b)).to_pd(True)
+                except Exception:  # noqa: BLE001 - a table the store cannot give at this timeframe holds no field here
+                    break
+                columns = [str(c) for c in sample.columns]
+                if len(sample):
+                    break
+            found[base] = columns
+        out: dict[str, list[str]] = {}
+        for asked in self.fields:
+            # - "table.column" names the table of a column several tables hold
+            table, _, name = asked.rpartition(".")
+            holders = [base for base, columns in found.items() if name in columns and table in ("", base)]
+            if len(holders) != 1:
+                what = "is in no table" if not holders else f"is in several tables ({', '.join(holders)}): name one, e.g. {holders[0] + '.' + name!r},"  # fmt: skip
+                listed = "; ".join(f"{base}: {', '.join(c)}" for base, c in found.items())
+                raise ValueError(f"load(fields=({asked!r},)): {name!r} {what} of those the store holds for {venue}:{symbol} ({listed})")  # fmt: skip
+            out.setdefault(holders[0], []).append(name)
+        return {k: tuple(v) for k, v in out.items()}
 
     def _exchanges(self) -> list[str]:
         """

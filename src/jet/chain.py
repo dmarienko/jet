@@ -250,10 +250,8 @@ class Chain:
             part = self._part(name)
         except AttributeError:
             # - a field read off the chain's universe: chain.close
-            from jet.marketdata import catalog
-
             universe = self.slots_universe()
-            if catalog.has(name) and universe is not None:
+            if universe is not None:
                 return getattr(universe, name)
             raise
         return part if part.called == name else getattr(part, name)

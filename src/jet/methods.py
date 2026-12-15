@@ -112,6 +112,8 @@ class Quantile(Expr):
       1. `across="symbols"` alone: per bar, over the rows of its set.
       2. `over` alone: per row, over the bars of the last `over` up to this one.
       3. Both: over every row's values in the bars of the last `over`, pooled.
+      4. `across="coins"`, of capitalization or total_volume: per bar, over every coin of the field's table, each
+         coin's last record before the day starts, counted when it is at most 5 days before (MarketData.coins).
 
     No value where fewer than `min_count` values are there, nor before `min_period` has passed since the first value
     (counted in dates when `min_period` is whole days: from the first value's date to the date the bar closes on).
@@ -122,15 +124,23 @@ class Quantile(Expr):
     levels: tuple[float, ...]  # - the levels of the call this quantile belongs to
     which: int  # - index of this quantile's level in `levels`
     over: Any = None  # - window of time, e.g. "30d" (None: none)
-    across: str | None = None  # - "symbols" to take it across rows (None: per row)
+    across: str | None = None  # - "symbols" across rows, "coins" across the coins' records (None: per row)
     min_count: int = 1  # - fewest values a quantile is taken of
     min_period: Any = None  # - time from the first value before a quantile is given, e.g. "30d"
     # - cuts of all `levels` by (data, bars), shared by the quantiles of one call
     shared: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
+        from jet.expressions import Column
+
         self.over, self.min_period = Length.of(self.over), Length.of(self.min_period)
-        if self.across is not None:
+        if self.across == "coins":
+            x = self.x
+            if not (isinstance(x, Column) and x.name in ("capitalization", "total_volume") and x.symbol is None):
+                raise ValueError(f"quantile(across='coins') of {x!r}: across='coins' is taken of capitalization or total_volume, e.g. U.capitalization.quantile(0.5, across='coins')")  # fmt: skip
+            if self.over is not None or self.min_period is not None:
+                raise ValueError("quantile(across='coins') takes no over= or min_period=: across='coins' is per bar")
+        elif self.across is not None:
             Across.check(self.across, "quantile")
         if self.over is None and self.across is None:
             raise ValueError("quantile(...) needs over= (along time), across='symbols', or both")
@@ -147,6 +157,8 @@ class Quantile(Expr):
 
     def _cuts(self, data: Any, bars: np.ndarray) -> list[np.ndarray]:
         # - each level's values at `bars`: (1, len(bars)) across symbols, (symbols, len(bars)) per row
+        if self.across == "coins":
+            return self._coin_cuts(data, bars)
         v = Across.values(data, self.x) if self.across else np.broadcast_to(np.asarray(data.value(self.x), dtype=np.float64), (data.n_symbols, data.bars))  # fmt: skip
         known = ~np.isnan(v)
         if self.across and self.over is None:
@@ -171,6 +183,17 @@ class Quantile(Expr):
         ok = (hi - lo >= self.min_count) & self._after_first(data, known.any(axis=0), bars)
         cuts = window_cuts(values, lo, hi, np.array(self.levels, dtype=np.float64), ok)
         return [cuts[:, j][None, :] for j in range(len(self.levels))]
+
+    def _coin_cuts(self, data: Any, bars: np.ndarray) -> list[np.ndarray]:
+        # - over every coin of the field's table, per day the bars read (MarketData.coins)
+        of_bar, values = data.coins(self.x.name)
+        days, back = np.unique(of_bar[bars], return_inverse=True)
+        part = values[:, days]
+        ok = ((~np.isnan(part)).sum(axis=0) >= self.min_count)[back]
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # - a day with no coin is NaN, as pandas, unannounced
+            cuts = [np.nanquantile(part, q, axis=0) if part.shape[0] else np.full(len(days), np.nan) for q in self.levels]  # fmt: skip
+        return [np.where(ok, c[back], np.nan)[None, :] for c in cuts]
 
     def _after_first(self, data: Any, known: np.ndarray, bars: np.ndarray) -> np.ndarray:
         # - True at the bars when min_period has passed since the first bar with a value (known: per bar)

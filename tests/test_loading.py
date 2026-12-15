@@ -190,6 +190,14 @@ class TestCaps:
         caps = Loader(storage=None, aux=FundamentalStorage(), start="2024-01-01", stop="2024-01-11", folder=None)._caps(pd.Timestamp("2024-01-01"))  # fmt: skip
         assert len(caps) == 20 and set(caps["metric"]) == {"market_cap"}
 
+    def test_total_volumes_kept_beside_the_caps(self) -> None:
+        from jet import Loader
+
+        coins = Loader(storage=None, aux=FundamentalStorage(), start="2024-01-01", stop="2024-01-11", folder=None)._coins(pd.Timestamp("2024-01-03"))  # fmt: skip
+        assert set(coins) == {"caps", "total_volume"}
+        assert len(coins["caps"]) == 16 and set(coins["caps"]["metric"]) == {"market_cap"}
+        assert len(coins["total_volume"]) == 16 and set(coins["total_volume"]["metric"]) == {"total_volume"}
+
 
 class TableStorage:
     """

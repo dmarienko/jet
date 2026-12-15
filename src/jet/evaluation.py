@@ -160,6 +160,12 @@ class Evaluation:
             return self.data.closed_column(name)
         return self.data.column(name)
 
+    def coins(self, name: str) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Every coin's value of a field of the coins' records on the days the bars read (MarketData.coins).
+        """
+        return self.data.coins(name)
+
     def series_frame(self, bars) -> pd.DataFrame:
         key = (bars.symbol, bars.timeframe.text)
         if key not in self.data.series:
@@ -502,7 +508,7 @@ class BeforeOpenView:
     Expressions that read none of those are the whole-bar Evaluation's own values (computed once).
     """
 
-    RECORDS = ("funding_rate", "funding_payment", "capitalization", "funding_interval_hours")  # - fields from records with their own times
+    RECORDS = ("funding_rate", "funding_payment", "capitalization", "total_volume", "funding_interval_hours")  # - fields from records with their own times
 
     def __init__(self, ev: Evaluation, at: int) -> None:
         self.ev, self.at = ev, at
@@ -524,6 +530,9 @@ class BeforeOpenView:
             # - as Evaluation.column: payments stay NaN between, held fields are carried over bars with no value
             self._columns[name] = raw if name == "funding_payment" else forward_filled(np.ascontiguousarray(raw))
         return self._columns[name]
+
+    def coins(self, name: str) -> tuple[np.ndarray, np.ndarray]:
+        return self.ev.data.coins(name, self.at)
 
     def value(self, expr: Expr, keep: bool = False) -> Any:
         if not self.differs(expr):

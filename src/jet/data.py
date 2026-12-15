@@ -270,8 +270,8 @@ class MarketData:
         (symbols, bars) a field as expressions read it: a column of a store table load(fields=...) read, NaN on a bar
         with no record; a bar column (open, high, low, close, volumes), NaN where the row has no bar, as in a pandas
         panel; from the funding payments, funding_rate and funding_interval_hours held from the last payment and
-        funding_payment the rate on each payment's bar, NaN between; capitalization held from its last record. Kept
-        once made.
+        funding_payment the rate on each payment's bar, NaN between; capitalization and total_volume held from their
+        last record. Kept once made.
         """
         if name in self._columns:
             return self._columns[name]
@@ -285,7 +285,7 @@ class MarketData:
         if name == "funding_payment":
             self._columns[name] = self.funding_payment()
             return self._columns[name]
-        if name in ("funding_rate", "capitalization", "funding_interval_hours"):
+        if name in ("funding_rate", "capitalization", "total_volume", "funding_interval_hours"):
             self._columns[name] = forward_filled(np.ascontiguousarray(getattr(self, name)()))
             return self._columns[name]
         raw = self.__dict__.get(name)
@@ -377,24 +377,83 @@ class MarketData:
         (as Top ranks), the asset being the Instrument's underlying (PEPE for 1000PEPEUSDT). Read from aux "caps".
         With `at`, index j holds the value of the day of grid[j + 1] + at, as a decision then reads it.
         """
-        caps = self.aux.get("caps")
-        if caps is None:
-            raise ValueError("capitalization reads the market caps: load(..., caps=True, aux=<storage>)")
+        return self.coin_field("capitalization", at)
+
+    def total_volume(self, at: int | None = None) -> np.ndarray:
+        """
+        (symbols, bars) each row's asset's total volume traded (the store's total_volume, in USD), held as
+        capitalization. Read from aux "total_volume".
+        """
+        return self.coin_field("total_volume", at)
+
+    # - fields of the coins' own records -> the aux table holding them and the message when it is not loaded
+    COINS = {
+        "capitalization": ("caps", "capitalization reads the market caps: load(..., caps=True, aux=<storage>)"),
+        "total_volume": ("total_volume", "total_volume reads the coins' total volumes: load(..., caps=True, aux=<storage>)"),
+    }  # fmt: skip
+    COIN_DAYS = 5  # - across coins, a coin counts while its last record is at most this many days before the day
+
+    def coin_records(self, name: str) -> pd.DataFrame:
+        """
+        Records (timestamp, asset, value) of a field of the coins (COINS), in time order, the last of equal times kept.
+        """
+        table, missing = self.COINS[name]
+        records = self.aux.get(table)
+        if records is None:
+            raise ValueError(missing)
+        return records.sort_values("timestamp", kind="stable").drop_duplicates(["timestamp", "asset"], keep="last")
+
+    def days_of(self, at: int | None = None) -> np.ndarray:
+        """
+        Start of the day (ns) each bar reads the coins' records for: its own, or with `at` that of grid[j + 1] + at.
+        """
         when = self.grid if at is None else self.grid + self.bar_ns + at
-        day_start = when - when % self.DAY_NS
+        return when - when % self.DAY_NS
+
+    def coin_field(self, name: str, at: int | None = None) -> np.ndarray:
+        """
+        (symbols, bars) a field of the coins (COINS) per row: on every bar of a day, the record of the row's asset last
+        before the day starts.
+        """
+        records = self.coin_records(name)
+        day_start = self.days_of(at)
         out = np.full((self.n_symbols, self.bars), np.nan)
-        by_asset = {a: g for a, g in caps.groupby("asset")}
+        by_asset = {a: g for a, g in records.groupby("asset")}
         for c, i in enumerate(self.instruments()):
             asset = None if i is None else (i.underlying.code if i.underlying is not None else i.base)
             g = by_asset.get(asset)
             if g is None:
                 continue
-            g = g.sort_values("timestamp", kind="stable").drop_duplicates("timestamp", keep="last")
             times = g["timestamp"].values.astype("datetime64[ns]").astype(np.int64)
             j = np.searchsorted(times, day_start, side="left") - 1
             ok = j >= 0
             out[c, ok] = g["value"].to_numpy(np.float64)[j[ok]]
         return out
+
+    def coins(self, name: str, at: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Every coin of a field's table on the days the bars read (days_of): each bar's day as an index into the days,
+        and (coins, days) each coin's last record before the day starts, NaN when that record is more than COIN_DAYS
+        days before or the coin has none. Kept once made.
+        """
+        key = ("coins", name, at)
+        if key not in self._columns:
+            records = self.coin_records(name)
+            records = records[records["value"].notna()]
+            days, of_bar = np.unique(self.days_of(at), return_inverse=True)
+            times = records["timestamp"].values.astype("datetime64[ns]").astype(np.int64)
+            values = records["value"].to_numpy(np.float64)
+            _, coin = np.unique(records["asset"].astype(str).to_numpy(), return_inverse=True)
+            out = np.full((int(coin.max()) + 1 if len(coin) else 0, len(days)), np.nan)
+            oldest = days - self.COIN_DAYS * self.DAY_NS
+            for c in range(out.shape[0]):
+                mine = np.flatnonzero(coin == c)
+                j = np.searchsorted(times[mine], days, side="left") - 1
+                ok = j >= 0
+                ok[ok] = times[mine][j[ok]] >= oldest[ok]
+                out[c, ok] = values[mine][j[ok]]
+            self._columns[key] = (of_bar, out)
+        return self._columns[key]
 
     def closes_of(self, period_ns: int) -> np.ndarray:
         """

@@ -112,7 +112,7 @@ at("30 9 * * * 6", after="open")            # - right after the bar's first upda
    built; indicators, windows of time and across-symbol methods raise for now. Checked against a Qubx strategy
    reading ohlc[0].close at second 6 (tests/test_after_open.py).
 4. A decision just after a bar's open (after=None, before the first update) reads the bar before, except the fields
-   from records (`funding_rate`, `funding_payment`, `capitalization`), which it reads as of its own time
+   from records (`funding_rate`, `funding_payment`, `capitalization`, `total_volume`), which it reads as of its own time
    (jet.evaluation.BeforeOpenView): at 00:00:01 it sees the payment made at 00:00:00, as a Qubx strategy does.
    Checked against Qubx with funding payments every 4 hours (tests/test_funding_open.py).
 5. "d" on the row's calendar (sessions): built for daily bars (below). On intraday
@@ -216,6 +216,32 @@ data = load(universe=U, timeframe="1d", storage="yahoo", exchange="YAHOO", start
    the case's saved ones by a constant ratio per symbol (dividends and splits adjusted since: 57 of 101 symbols, e.g.
    0.125 for an 8-for-1 split), so that read gives 1,306 trades, not 1,311. tests/test_loading.py
    (TestRowsTheLookupLacks).
+
+## The coins' total volumes, quantiles over every coin
+
+```python
+P = exchanges.perps("BINANCE.UM", quoted="USDT")
+big = P.capitalization >= P.capitalization.quantile(0.5, across="coins")
+pick = iff(big, P.total_volume.mean("3d")).rank(across="symbols", desc=True) <= 20
+```
+
+The fields a universe by market cap and turnover ranks on (a Qubx universe picking the 20 most traded over 3 days
+among the coins in the top half by market cap).
+
+1. `U.total_volume`: the store's `total_volume` of the row's asset, held as `capitalization` (on every bar of a day,
+   the last record before the day starts). `load(caps=True, aux=...)` reads both metrics in one read of the store's
+   fundamental table.
+2. `x.quantile(q, across="coins")`, x being `capitalization` or `total_volume` read off a set: per bar, the quantile
+   (np.quantile's linear method) over every coin of the table, not only the set's rows. Each coin's value is its last
+   record before the day starts, counted when that record is at most 5 days before it. The Qubx picker reads the
+   records of the last 5 days at its time and takes pandas' quantile of each coin's last one. A decision just after a
+   bar's open reads the day it is in (BeforeOpenView). Other values raise.
+3. Check: against pandas' `groupby("asset").last().quantile(q)` over each day's 5-day window, with coins outside the
+   rows, a coin last recorded exactly 5 days before the day (counted) and one 6 days before (not counted)
+   (tests/test_fields.py, TestAcrossCoins); total volume held from its last record (TestFields).
+4. Open question: Qubx's store reads up to the decision's time, the time excluded, and stamps the coins' records at
+   00:00. A picker at Sunday 00:00 then reads Saturday's record, while a value taken at Sunday 00:00 with `.at(...)`
+   reads the bar before, whose day (Saturday) reads records before Saturday 00:00: one day older.
 
 ## Days on daily bars of a session calendar
 
@@ -514,7 +540,7 @@ Built for case 8 (2026-12-12):
 
 ## Notebook setup: `%jet`
 
-`import jet` then `%jet` in a notebook (Dmitry's spelling, 2026-12-14): Qubx's notebook setup first (its imports and
+`import jet` then `%jet` in a notebook: Qubx's notebook setup first (its imports and
 the plots' theme, dark as `%qubxd`, or light with `%jet light`; Qubx's logo is not shown), then every name in `jet.__all__` put in the notebook,
 so jet's `simulate` and `ta` replace Qubx's, then `jet.logo()`. The magic is registered when jet is imported under
 IPython (`jet.notebook.JetMagics`); a script that does not load IPython does not load it for jet

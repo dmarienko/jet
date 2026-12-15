@@ -110,7 +110,8 @@ class Loader:
           - universe: a set of instruments, a true / false value over sets, a top, or a chain with one of them, whose
             symbols are read (None: only `symbols`); symbols: symbols to read besides the universe's
           - timeframe: of the bars; volumes: volume and taker buy volume too; funding: funding payments too; caps:
-            market caps from `aux` too (a Top's universe reads them anyway); quote_volume: the bars' quote volume too
+            the coins' market caps and total volumes from `aux` too (capitalization, total_volume; a Top's universe
+            reads the caps anyway); quote_volume: the bars' quote volume too
           - fields: columns of the store's other tables to read at the bars' timeframe, by their names in the store,
             e.g. ("open_interest",): each is looked up among the tables the store holds for the rows; "table.column"
             names the table of a column several hold, e.g. "quote.bid_price" (the field is still bid_price)
@@ -178,7 +179,7 @@ class Loader:
         if self.caps and not isinstance(self.universe, Top):
             if self.aux is None:
                 raise ValueError("load(..., caps=True) reads the market caps from aux: give aux=<storage>")
-            aux["caps"] = self._caps(start - pd.Timedelta(40, "D"))
+            aux |= self._coins(start - pd.Timedelta(40, "D"))
         if self.universe is not None and not isinstance(self.universe, Top):
             # - every instrument the universe's sets may hold, listed before the period's end and not delisted before it
             listed = [
@@ -515,20 +516,32 @@ class Loader:
         """
         Market caps (timestamp, asset, value) recorded from `since` to `stop`.
         """
+        return self._coins(since)["caps"]
+
+    METRICS = {"caps": "market_cap", "total_volume": "total_volume"}  # - aux table -> the store's metric it holds
+
+    def _coins(self, since: pd.Timestamp) -> dict[str, pd.DataFrame]:
+        """
+        The coins' records from `since` to `stop` by aux table (METRICS): market caps and total volumes (timestamp,
+        asset, metric, value), read together.
+        """
         stop = pd.Timestamp(self.stop)
-        path = self._path(".".join(self.caps_source), "market_cap", "caps")
+        path = self._path(".".join(self.caps_source), "market_cap+total_volume", "coins")
         reuse, spans, (lo, hi) = self._plan(path, since, stop)
-        self._say_table(f"market caps ({'.'.join(self.caps_source)})", since, stop, reuse, spans, self._name(self.aux))
+        self._say_table(f"market caps and total volumes ({'.'.join(self.caps_source)})", since, stop, reuse, spans, self._name(self.aux))  # fmt: skip
         old = Kept(path).read() if reuse else None
         if spans:
             reader = self._storage(self.aux)[self.caps_source]
             read = []
             for a, b in spans:
                 part = self._read(reader, [], "fundamental", a, b, symbol_in_index=True).reset_index()
-                read.append(part[part["metric"] == "market_cap"] if len(part) else part)
+                read.append(part[part["metric"].isin(list(self.METRICS.values()))] if len(part) else part)
             old = self._join_rows(read, old, spans, "timestamp")
             self._keep(path, old, lo, hi)
-        return self._slice(old, since, stop, "timestamp").reset_index(drop=True)
+        rows = self._slice(old, since, stop, "timestamp").reset_index(drop=True)
+        if "metric" not in rows:
+            rows = pd.DataFrame(columns=["timestamp", "asset", "metric", "value"])
+        return {table: rows[rows["metric"] == metric].reset_index(drop=True) for table, metric in self.METRICS.items()}
 
     def _daily_bars(self, exchange: str, since: pd.Timestamp) -> pd.DataFrame:
         """

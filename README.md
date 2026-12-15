@@ -115,7 +115,7 @@ read it.
 | `U.quote_volume` | `quote_volume=True` | |
 | `U.funding_rate`, `U.funding_interval_hours` | `funding=True` | the last payment's rate and hours, held until the next |
 | `U.funding_payment` | `funding=True` | the rate on the bar of each payment, NaN between |
-| `U.capitalization` | `caps=True, aux=...` | per asset, the last record before the day |
+| `U.capitalization`, `U.total_volume` | `caps=True, aux=...` | per asset, the market cap / the total volume traded (the store's `market_cap` / `total_volume`), the last record before the day |
 | `U.<column>`, e.g. `U.open_interest`, `U.bid_price` | `fields=("open_interest", "bid_price")` | a column of another of the store's tables, by its name there: load finds the table holding it (Qubx's `get_data_types` for a row, each table read over a day); `"table.column"` names the table of a column several hold, e.g. `"quote.bid_price"`; at `fields_timeframe="1m"` on its own 1-minute grid, and `x.at("1h")` brings a value over them to the bars |
 
 ### Expressions and methods (`jet.expressions`, `jet.methods`)
@@ -129,6 +129,8 @@ read it.
 - Across the set's rows at each bar: `x.rank(across="symbols", desc=, method=, pct=)`,
   `x.sum / mean / count / max / min / median / std(across="symbols")`, `x.quantile(q, across="symbols")`,
   `x.corr(y, across="symbols")`, `x.qcut(q, across="symbols")`, `x.winsorize(q, across="symbols")`.
+- Across every coin of the caps table at each bar: `U.capitalization.quantile(q, across="coins")` (also of
+  `U.total_volume`): each coin's last record before the day, counted when at most 5 days before.
 - Over time and rows together: `x.quantile((1/3, 2/3), over="30d", across="symbols", min_count=, min_period="30d")`
   (a tuple of levels computed together).
 - By group: `x.groupby("base").max()` across the rows sharing an Instrument field (all, any, count, sum, mean, min,

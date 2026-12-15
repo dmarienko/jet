@@ -243,11 +243,15 @@ data = load(universe=U, timeframe="1h", funding=True, storage="<bars and funding
 
 ## Install
 
-Jet runs on Qubx 5.11.0. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
-`v5.11.0` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
-extra. Jet adds bars whole to Qubx's indicators, which give the same values on whole bars as on the updates that build
-them; 5.8.2 is the first release where swings and pivots do, 5.11.0 the first with `pewma_robust`. From 5.8.0 on, a read from Qubx's iceberg lake fetches
-only the row groups and columns it needs, and bars of 2h to 12h are built from the lake's hourly bars.
+```bash
+pip install jetx            # - then `import jet`; extras: jetx[viz] (Qubx's charts and tearsheets), jetx[iceberg]
+```
+
+Jet runs on Qubx 5.11.0 (`qubx[connectors]>=5.11.0` from PyPI). Jet adds bars whole to Qubx's indicators, which give
+the same values on whole bars as on the updates that build them; 5.8.2 is the first release where swings and pivots do,
+5.11.0 the first with `pewma_robust`. From 5.8.0 on, a read from Qubx's iceberg lake fetches only the row groups and
+columns it needs, and bars of 2h to 12h are built from the lake's hourly bars. The repo's environment builds Qubx from
+its git tag `v5.11.0` (`[tool.uv.sources]` in `pyproject.toml`):
 
 ```bash
 uv sync
@@ -271,3 +275,7 @@ uv run pytest
 
 Each tactic has a small made-up strategy run on a synthetic panel both by Jet and by a Qubx simulation of the same
 strategy, compared fill by fill (time, symbol, signed quantity, price, fee).
+
+## License
+
+GPL-3.0 (`LICENSE`), as Qubx.

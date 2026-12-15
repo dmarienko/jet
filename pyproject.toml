@@ -1,23 +1,38 @@
 [project]
-name = "jet"
+name = "jetx"
 version = "0.1.0"
 description = "Trading strategies written as expressions over (time, symbol), simulated bar by bar on plain arrays with Qubx's fills"
 authors = [{ name = "Dmitry Marienko", email = "dmitry.ema@gmail.com" }]
 readme = "README.md"
+license = { text = "GPL-3.0-only" }
 requires-python = ">=3.12,<4.0"
+keywords = ["trading", "backtesting", "quant", "qubx", "numba"]
+classifiers = [
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: POSIX :: Linux",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
 dependencies = [
     "numpy>=2.0",
     "pandas>=2.2",
     "numba>=0.60",
     "pyarrow>=15",
-    "qubx[connectors]",
+    "qubx[connectors]>=5.11.0",
     "exchange-calendars>=4.5",
 ]
 
+[project.urls]
+Homepage = "https://github.com/xLydianSoftware/jet"
+Repository = "https://github.com/xLydianSoftware/jet"
+
 [project.optional-dependencies]
 # - Qubx's charts and tearsheets (and its %qubxd notebook setup); Qubx's iceberg storage
-viz = ["qubx[viz]"]
-iceberg = ["qubx[iceberg]"]
+viz = ["qubx[viz]>=5.11.0"]
+iceberg = ["qubx[iceberg]>=5.11.0"]
 
 [build-system]
 requires = ["poetry-core>=1.9.0"]
@@ -31,7 +46,7 @@ packages = [{ include = "jet", from = "src" }]
 dev = [
     "ruff>=0.14.0,<0.16",
     "pytest>=8.2.0,<9",
-    "jet[viz,iceberg]",
+    "jetx[viz,iceberg]",
     "ipykernel>=6.29",
 ]
 

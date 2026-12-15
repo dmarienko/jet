@@ -26,7 +26,7 @@ class Banner:
         texts = (
             "",
             red("JET") + f" {red('⎜')}" + cyan(" Just Expression Tester"),
-            f"    {red('⎜')}" + green(f" (c) 2026, ver. {magenta(version('jet'))}"),
+            f"    {red('⎜')}" + green(f" (c) 2026, ver. {magenta(version('jetx'))}"),
             f"    {red('⎜')}",
         )
         rows = [cyan(body) + (f" {text}" if text else "") for body, text in zip(Banner.BODY, texts)]

@@ -1183,7 +1183,7 @@ wheels = [
 ]
 
 [[package]]
-name = "jet"
+name = "jetx"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -1206,7 +1206,7 @@ viz = [
 [package.dev-dependencies]
 dev = [
     { name = "ipykernel" },
-    { name = "jet", extra = ["iceberg", "viz"] },
+    { name = "jetx", extra = ["iceberg", "viz"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1227,7 +1227,7 @@ provides-extras = ["viz", "iceberg"]
 [package.metadata.requires-dev]
 dev = [
     { name = "ipykernel", specifier = ">=6.29" },
-    { name = "jet", extras = ["viz", "iceberg"] },
+    { name = "jetx", extras = ["viz", "iceberg"] },
     { name = "pytest", specifier = ">=8.2.0,<9" },
     { name = "ruff", specifier = ">=0.14.0,<0.16" },
 ]

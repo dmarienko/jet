@@ -10,6 +10,7 @@ Stop orders to enter (stops(...)), against Qubx with accurate stop execution.
 
 import numpy as np
 import pandas as pd
+import pytest
 from panel import Panel
 from qubx.core.basics import DataType, Deal, Instrument
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer
@@ -104,6 +105,14 @@ class TestStops:
         jet = self.panel.jet(self.jet_strategy())
         assert len(qubx) > 20
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+    def test_scale_by_signal_raises(self) -> None:
+        # - stop orders have levels, no signal to scale the size by
+        data = self.panel.market_data()
+        buy = stops(long=Array(data.high * 1.001, "high + 0.1 %"), short=Array(data.low * 0.999, "low - 0.1 %"))
+        strategy = U[list(self.panel.symbols)] >> entry_by(buy * FixedRisk(0.01, scale_by_signal=True)) >> exit_by(stop(Array(data.low * 0.98, "low - 2 %")))  # fmt: skip
+        with pytest.raises(NotImplementedError, match="scale_by_signal"):
+            self.panel.jet(strategy)
 
 
 class OneEntryADay(StopBreakouts):

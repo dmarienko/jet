@@ -131,3 +131,42 @@ class TestSeriesReplay:
             assert np.array_equal(got["close"], [w[1] for w in want])
             assert got["oldest"].tolist() == [w[2] for w in want]
             assert np.array_equal(got["values"], np.array([w[3] for w in want]), equal_nan=True)
+
+
+class TestHistoryValues:
+    """
+    The indicators' values on the history bars before a span's first decision: those of Qubx's indicator made on the
+    bars held then (the history, gaps kept), so a value read back from the first decision (x.lag(...), x.ffill())
+    sees the state the indicator was made with, as a Qubx strategy's indicator holds it.
+    """
+
+    M = TestSeriesReplay.M
+
+    def qubx_on(self, times, values, n):
+        # - Qubx's ema(close, 10), rsi(close, 6) and pewma_outliers_detector(close, 0.9, 0.2).upper on the first n bars
+        ohlc = OHLCV("q", "1Min")
+        none = np.zeros(0)
+        v = values[:n]
+        ohlc.append_data(times[:n], *(np.ascontiguousarray(v[:, j]) for j in range(6)), none, none, none)
+        return ta.ema(ohlc.close, 10), ta.rsi(ohlc.close, 6), ta.pewma_outliers_detector(ohlc.close, 0.9, 0.2).upper
+
+    def test_numba_plugins_on_the_history_bars(self) -> None:
+        times, values = TestSeriesReplay().symbol()
+        replay = SeriesReplay("1Min", self.M, self.M - 1_000_000_000)
+        got = replay.span(times, values, 40 * self.M + 30_000_000_000, 0, 260 * self.M, (ta_.ema(close, 10).numba, ta_.rsi(close, 6)[1].numba))  # fmt: skip
+        n = len(got["history_time"])
+        assert n == 39 and got["history_time"].tolist() == times[times < 40 * self.M].tolist()   # - minutes 0-39 but 12
+        ema, rsi, _ = self.qubx_on(times, values, n)
+        np.testing.assert_allclose(got["history"][:, 0], [ema[n - 1 - i] for i in range(n)], rtol=1e-12)
+        np.testing.assert_allclose(got["history"][1:, 1], [rsi[n - i] for i in range(1, n)], rtol=1e-12, equal_nan=True)  # fmt: skip
+        assert np.isnan(got["history"][0, 1])
+
+    def test_qubx_code_on_the_history_bars(self) -> None:
+        times, values = TestSeriesReplay().symbol()
+        replay = SeriesReplay("1Min", self.M, self.M - 1_000_000_000)
+        detector = ta_.pewma_outliers_detector(close, 0.9, 0.2)
+        got = replay.qubx_span(times, values, 40 * self.M + 30_000_000_000, 0, 260 * self.M, [(detector, [("upper", 0), ("upper", 1)])])  # fmt: skip
+        n = len(got["history_time"])
+        _, _, upper = self.qubx_on(times, values, n)
+        np.testing.assert_allclose(got["history"][:, 0], [upper[n - 1 - i] for i in range(n)], rtol=1e-12, equal_nan=True)  # fmt: skip
+        np.testing.assert_allclose(got["history"][1:, 1], [upper[n - i] for i in range(1, n)], rtol=1e-12, equal_nan=True)  # fmt: skip

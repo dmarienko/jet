@@ -84,6 +84,12 @@ class Result:
             }
         )
 
+    def __add__(self, other: Any) -> "Results":
+        """
+        This run and `other` (a run or runs) as Results, for their reports side by side: (a + b).tearsheet().
+        """
+        return Results() + self + other
+
     def to_qubx(self, **settings: Any) -> Any:
         """
         The run as a Qubx TradingSessionResult, for Qubx's metrics, tearsheets and reports.
@@ -180,13 +186,35 @@ class Results(dict[str, Result]):
     Runs by name, as `simulate(data, a=chain, b=variant, ...)` gives them, with Qubx's reports over all of them. A run
     is read by its name or by its position: runs["a"], runs[0], runs[-1].
 
-    Example: runs.tearsheet(), runs.monthly_returns_table(), runs.pnl_by_symbols(), runs["a"].fills, runs[0]
+    Example: runs.tearsheet(), runs.monthly_returns_table(), runs.pnl_by_symbols(), runs["a"].fills, runs[0];
+    runs added: (run_a + run_b).tearsheet()
     """
 
     def __getitem__(self, key: Any) -> Result:
         if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
             return list(self.values())[key]
         return super().__getitem__(key)
+
+    def __add__(self, other: Any) -> "Results":
+        """
+        These runs and then `other`'s (a run or runs). A run with no name is named by its position, as
+        simulate(data, a, b) names them; a name taken already gives the run its position (or the next one free).
+        """
+        if isinstance(other, Result):
+            runs = [(None, other)]
+        elif isinstance(other, Results):
+            runs = list(other.items())
+        else:
+            return NotImplemented
+        out = Results(self)
+        for name, run in runs:
+            if name is None or name in out:
+                at = len(out)
+                while str(at) in out:
+                    at += 1
+                name = str(at)
+            out[name] = run
+        return out
 
     def summary(self) -> pd.DataFrame:
         """

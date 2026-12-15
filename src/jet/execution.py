@@ -466,6 +466,8 @@ class Stops(Tactic):
                 case _:
                     raise NotImplementedError(f"stops(...) reads stop(level), after and when closing the whole position so far, not {block.label()}")  # fmt: skip
         match self.sizing:
+            case FixedRisk(scale_by_signal=True):
+                raise NotImplementedError("stops(...) * FixedRisk(..., scale_by_signal=True): stops have levels, no signal to scale by")  # fmt: skip
             case FixedRisk(risk=risk, max_leverage=cap):
                 if np.isnan(stop_levels).all():
                     raise ValueError("stops(...) * FixedRisk sizes by the distance to the exit stop: give exit_by(stop(level))")  # fmt: skip

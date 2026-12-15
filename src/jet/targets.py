@@ -22,14 +22,18 @@ CLOSE = Column("close")  # - the strategy universe's close, one object so the si
 class FixedRisk:
     """
     A size that loses a set share of equity if the position's stop is hit, as Qubx's FixedRiskSizer computes it.
+    Only the signal's sign counts, unless scale_by_signal is set.
 
-    Example: market(side * FixedRisk(0.04, per_symbol=True))
+    Example: market(side * FixedRisk(0.04, per_symbol=True)), market(side * FixedRisk(0.04, scale_by_signal=True))
     """
 
     risk: float  # - share of equity lost if the stop is hit
     # - divide the size by the number of symbols in the universe at each decision (Qubx's divide_by_symbols)
     per_symbol: bool = False
     max_leverage: float = 0.0  # - the position's value at most this many times the equity (0: no cap)
+    # - the size times |signal| (Qubx's scale_by_signal): side -0.01 risks a hundredth of what -1 does. Off, only the
+    # - signal's sign counts
+    scale_by_signal: bool = False
 
     def market_rules(self, sim: "Simulator", vols: set[Expr]) -> dict[str, Any]:
         """
@@ -45,6 +49,7 @@ class FixedRisk:
             sizing=0,
             risk=self.risk,
             divide=self.per_symbol,
+            scale=self.scale_by_signal,
             volatility=none,
             price=none,
             max_leverage=self.max_leverage,

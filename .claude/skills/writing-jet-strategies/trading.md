@@ -32,7 +32,7 @@ or `U.select(...)`.
 | Sizing | Arguments | Size |
 |---|---|---|
 | `FixedLeverage(leverage, per_symbol=False, hold_qty=False, price="quote", capital="after_exits")` | | leverage x equity per unit of side; `per_symbol`: divided by the universe's size; `hold_qty`: a same-side signal keeps the quantity |
-| `FixedRisk(risk, per_symbol=False, max_leverage=0.0)` | needs a `stop` exit in one volatility expression | loses `risk` x equity if the stop is hit; `max_leverage` caps it |
+| `FixedRisk(risk, per_symbol=False, max_leverage=0.0, scale_by_signal=False)` | needs a `stop` exit in one volatility expression | loses `risk` x equity if the stop is hit; `max_leverage` caps it; only the signal's sign counts, unless `scale_by_signal=True` (size x \|signal\|: -0.01 risks a hundredth of -1); `stops(...)` refuses it |
 | `InverseVolatility(target_risk, period=40, smoother="sma", per_universe=False)` | | equity x target_risk / annualized ATR %, / close; 0 when the volatility is unknown |
 | `Stagger(books, leverage, flat_within=0.0, of_lag="0s", max_leverage=0.0)` | in `limit(...)` | `books` books, the deciding one picked by the hour, each holding its leverage on its share of equity |
 
@@ -90,4 +90,5 @@ update after its open).
 price, fee, taker, tag, level), `run.equity`, `run.transfers`, `run.figures()`, `run.curve()`, `run.tearsheet()`,
 `run.monthly_returns_table()`, `run.pnl_by_symbols()`, `run.summary()`, `run.to_qubx(freq="1h")` (a Qubx
 TradingSessionResult; its log has a row every 5 minutes, or one per bar on longer bars, unless `freq=` is given).
-`runs["a"]`, `runs[0]`, `runs.tearsheet()` over all.
+`runs["a"]`, `runs[0]`, `runs.tearsheet()` over all. Separate runs side by side: `(run_a + run_b).tearsheet()` (Results,
+named "0", "1" by position; `runs + run` adds one).

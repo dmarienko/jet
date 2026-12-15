@@ -115,7 +115,7 @@ read it.
 | `U.quote_volume` | `quote_volume=True` | |
 | `U.funding_rate`, `U.funding_interval_hours` | `funding=True` | the last payment's rate and hours, held until the next |
 | `U.funding_payment` | `funding=True` | the rate on the bar of each payment, NaN between |
-| `U.capitalization`, `U.total_volume` | `caps=True, aux=...` | per asset, the market cap / the total volume traded (the store's `market_cap` / `total_volume`), the last record before the day |
+| `U.capitalization`, `U.total_volume` | `caps=True, aux=...` | per coin, the market cap / the total volume traded (the store's `market_cap` / `total_volume`), the last record stamped before the bar's decision (as Qubx's reader serves them); the row's coins are those Qubx's lookup lists it for (its base, its base without the multiplier: 1000PEPE, PEPE), the larger value read |
 | `U.<column>`, e.g. `U.open_interest`, `U.bid_price` | `fields=("open_interest", "bid_price")` | a column of another of the store's tables, by its name there: load finds the table holding it (Qubx's `get_data_types` for a row, each table read over a day); `"table.column"` names the table of a column several hold, e.g. `"quote.bid_price"`; at `fields_timeframe="1m"` on its own 1-minute grid, and `x.at("1h")` brings a value over them to the bars |
 
 ### Expressions and methods (`jet.expressions`, `jet.methods`)
@@ -130,7 +130,7 @@ read it.
   `x.sum / mean / count / max / min / median / std(across="symbols")`, `x.quantile(q, across="symbols")`,
   `x.corr(y, across="symbols")`, `x.qcut(q, across="symbols")`, `x.winsorize(q, across="symbols")`.
 - Across every coin of the caps table at each bar: `U.capitalization.quantile(q, across="coins")` (also of
-  `U.total_volume`): each coin's last record before the day, counted when at most 5 days before.
+  `U.total_volume`): each coin's last record stamped before the bar's decision, counted when at most 5 days before it.
 - Over time and rows together: `x.quantile((1/3, 2/3), over="30d", across="symbols", min_count=, min_period="30d")`
   (a tuple of levels computed together).
 - By group: `x.groupby("base").max()` across the rows sharing an Instrument field (all, any, count, sum, mean, min,
@@ -153,8 +153,10 @@ As a Qubx strategy reads them at its decisions, periods in bars as Qubx takes th
 
 - `ta.<name>(source, ...)`: any indicator of `qubx.ta.indicators` under its Qubx name, e.g. `ta.rsi(U.close, 14)`,
   `ta.super_trend(U.ohlc(), 22, 3.0).utl`, `ta.atr(U.ohlc(), 40)[1]`, `ta.ema(ta.rsi(U.close, 14), 9)`. Qubx's own
-  code, made at a symbol's first decision; later bars are added whole. All the Qubx indicators a run reads are computed
-  in one pass over each symbol's series, and equal ones once.
+  code, made at a symbol's first decision; later bars are added whole. The bars of the history it is made on (the
+  warmup) hold its values there too, so a value read back from the first decision (`x.lag(...)`, `x.ffill()`) sees the
+  state it starts with. All the Qubx indicators a run reads are computed in one pass over each symbol's series, and
+  equal ones once.
 - Numba plugins (`jet.indicators.plugins`) give the same values as Qubx's code, faster: `ema`, `sma`, `highest`,
   `lowest`, `rsi` and `atr` (smoothed by `ema` or `sma`). A plugin for another indicator is a module in that folder: a
   `NumbaIndicator` subclass named after the Qubx function. Arguments a plugin is not written for run Qubx's code.
@@ -173,7 +175,7 @@ As a Qubx strategy reads them at its decisions, periods in bars as Qubx takes th
 | Written | What it does |
 |---|---|
 | `ladder(entry, size, ...)` | a resting first bid under the close, then adds below the first fill; with `max_entries=n` and `rank_by=`; sized on the starting capital, or on the equity with `compound=True` |
-| `market(side * FixedRisk(...))`, `market(side * InverseVolatility(...))` | Qubx's FixedRiskSizer and InverseVolatilitySizer; per symbol: divided by the universe's size at the decision |
+| `market(side * FixedRisk(...))`, `market(side * InverseVolatility(...))` | Qubx's FixedRiskSizer and InverseVolatilitySizer; per symbol: divided by the universe's size at the decision; FixedRisk reads only the side's sign, times \|side\| with `scale_by_signal=True` (Qubx's argument) |
 | `market(side * FixedLeverage(...))` | Qubx's FixedLeverageSizer; `hold_qty=True` keeps a held side's quantity |
 | `market(target, band=, to_edge=)` | a target within the band of the position is not traded |
 | `limit(Stagger(...))`, `limit(target)` | one limit order at each decision for the gap between the target and the position |
@@ -221,7 +223,8 @@ data = load(universe=U, timeframe="1h", funding=True, storage="<bars and funding
 ### Runs and reports
 
 - `simulate(data, chain, **settings)` gives a Result; `simulate(data, name=chain, ...)` or `simulate(data, a, b)` gives
-  Results, run on one simulator and read by name or position (`runs["name"]`, `runs[0]`).
+  Results, run on one simulator and read by name or position (`runs["name"]`, `runs[0]`). Runs added give Results:
+  `(run_a + run_b).tearsheet()`, a run with no name named by its position.
 - Qubx's reports over all the runs or one: `tearsheet()`, `monthly_returns_table()`, `pnl_by_symbols()`, `to_qubx()`,
   `summary()`. A Result shows its period, return, CAGR, Sharpe and max drawdown (as `tearsheet()` has them), fills,
   fees and funding. Their portfolio log has a row every 5 minutes, as Qubx's simulate logs, or one per bar on bars
@@ -240,10 +243,10 @@ data = load(universe=U, timeframe="1h", funding=True, storage="<bars and funding
 
 ## Install
 
-Jet runs on Qubx 5.8.2. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
-`v5.8.2` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
+Jet runs on Qubx 5.11.0. Qubx 5.x is not on PyPI (PyPI's `qubx` stops at 0.7.39), so the dependency is the git tag
+`v5.11.0` of https://github.com/xLydianSoftware/Qubx (`[tool.uv.sources]` in `pyproject.toml`), with the `connectors`
 extra. Jet adds bars whole to Qubx's indicators, which give the same values on whole bars as on the updates that build
-them; 5.8.2 is the first release where swings and pivots do. From 5.8.0 on, a read from Qubx's iceberg lake fetches
+them; 5.8.2 is the first release where swings and pivots do, 5.11.0 the first with `pewma_robust`. From 5.8.0 on, a read from Qubx's iceberg lake fetches
 only the row groups and columns it needs, and bars of 2h to 12h are built from the lake's hourly bars.
 
 ```bash

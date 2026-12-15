@@ -392,11 +392,22 @@ class Evaluation:
             for c, r in enumerate(results):
                 k = (r["time"] - self.decide_at - data.grid[0]) // data.bar_ns
                 values[:, c, k] = r["values"].T
+                self._history(values, c, k, r)
                 if g == 0:
                     if self._age is None:
                         self._age = np.full((n, bars), np.nan)
                     self._age[c, k] = r["time"] - r["oldest"]
             self._values |= {node.numba: values[i] for i, node in enumerate(nodes)}
+
+    def _history(self, values: np.ndarray, c: int, decided: np.ndarray, r: dict[str, np.ndarray]) -> None:
+        """
+        Writes the indicators' values on the history bars before a span's first decision (SeriesReplay's `history`),
+        as the indicators made then hold them, on symbol c's bars with no decision (`decided`): a value a decision read
+        is kept. Of two spans' histories on one bar, the later span's is kept.
+        """
+        k = (r["history_time"] - self.data.grid[0]) // self.data.bar_ns
+        free = ~np.isin(k, decided)
+        values[:, c, k[free]] = r["history"][free].T
 
     @staticmethod
     def _reads_volume(x: Expr) -> bool:
@@ -429,7 +440,7 @@ class Evaluation:
             times, values = data.grid[ok], np.stack(columns, axis=1)
             parts = [replay.span(times, values, *s, specs) for s in self.spans(c)]
             if not parts:
-                parts = [dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(specs))))]  # fmt: skip
+                parts = [dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(specs))), history_time=np.zeros(0, dtype=np.int64), history=np.zeros((0, len(specs))))]  # fmt: skip
             return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
         # - symbols in threads: the kernels and numpy's work on long arrays run without Python's lock
@@ -466,10 +477,14 @@ class Evaluation:
             if volumes:
                 columns += [data.volume[c, ok], data.bought_volume[c, ok]]
             times, rows = data.grid[ok], np.stack(columns, axis=1)
-            for span in self.spans(c):
-                r = replay.qubx_span(times, rows, *span, made)
+            spans = [replay.qubx_span(times, rows, *span, made) for span in self.spans(c)]
+            decided = []
+            for r in spans:
                 k = (r["time"] - self.decide_at - data.grid[0]) // data.bar_ns
                 values[:, c, k] = r["values"].T
+                decided.append(k)
+            for r in spans:
+                self._history(values, c, np.concatenate(decided), r)
         j = 0
         for ind, outs in made:
             held = self._qubx.setdefault(ind.key, {})

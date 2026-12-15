@@ -64,6 +64,7 @@ class TestQubxOnWholeBars:
             ta.pewma_outliers_detector(close, 0.9, 0.2),
             ["upper", "lower", "std", "outliers"],
         ),  # fmt: skip
+        "pewma_robust": (ta.pewma_robust(close, 0.9, 0.2, dist="student_t"), ["upper", "lower", "std", "outliers"]),
         "pivots": (ta.pivots(ohlc, 5, 5), ["tops", "bottoms", "tops_detection_lag", "bottoms_detection_lag"]),
         "psar": (ta.psar(ohlc), ["upper", "lower"]),
         "rma": (ta.rma(close, 20), []),

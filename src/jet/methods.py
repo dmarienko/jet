@@ -113,7 +113,8 @@ class Quantile(Expr):
       2. `over` alone: per row, over the bars of the last `over` up to this one.
       3. Both: over every row's values in the bars of the last `over`, pooled.
       4. `across="coins"`, of capitalization or total_volume: per bar, over every coin of the field's table, each
-         coin's last record before the day starts, counted when it is at most 5 days before (MarketData.coins).
+         coin's last record stamped before the bar's decision, counted when stamped at most 5 days before it
+         (MarketData.coins).
 
     No value where fewer than `min_count` values are there, nor before `min_period` has passed since the first value
     (counted in dates when `min_period` is whole days: from the first value's date to the date the bar closes on).
@@ -185,14 +186,14 @@ class Quantile(Expr):
         return [cuts[:, j][None, :] for j in range(len(self.levels))]
 
     def _coin_cuts(self, data: Any, bars: np.ndarray) -> list[np.ndarray]:
-        # - over every coin of the field's table, per day the bars read (MarketData.coins)
+        # - over every coin of the field's table, per group of bars seeing the same records (MarketData.coins)
         of_bar, values = data.coins(self.x.name)
-        days, back = np.unique(of_bar[bars], return_inverse=True)
-        part = values[:, days]
+        groups, back = np.unique(of_bar[bars], return_inverse=True)
+        part = values[:, groups]
         ok = ((~np.isnan(part)).sum(axis=0) >= self.min_count)[back]
         with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # - a day with no coin is NaN, as pandas, unannounced
-            cuts = [np.nanquantile(part, q, axis=0) if part.shape[0] else np.full(len(days), np.nan) for q in self.levels]  # fmt: skip
+            warnings.simplefilter("ignore", RuntimeWarning)  # - no coin seen: NaN, as pandas, unannounced
+            cuts = [np.nanquantile(part, q, axis=0) if part.shape[0] else np.full(len(groups), np.nan) for q in self.levels]  # fmt: skip
         return [np.where(ok, c[back], np.nan)[None, :] for c in cuts]
 
     def _after_first(self, data: Any, known: np.ndarray, bars: np.ndarray) -> np.ndarray:

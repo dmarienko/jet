@@ -58,15 +58,18 @@ universe >> entry_by(...)                              # - a universe starts a c
 4. `.at(schedule)` over market data: at a time inside bar k, the value of the last bar closed by then (bar k at its
    last second, else bar k - 1), held from bar k on; a non-number keeps the value before.
 5. Read since 2026-12-10: `quote_volume` (`load(..., quote_volume=True)`), `funding_rate` (the last rate paid, held on every
-   bar until the next payment, from the bar the payment falls in) and `capitalization` (per asset, the
-   Instrument's underlying, the last record before the bar's day, as Top ranks; `load(..., caps=True)`).
+   bar until the next payment, from the bar the payment falls in) and `capitalization` (per coin, the last record
+   stamped before the bar's decision, as Qubx's reader serves records; `load(..., caps=True)`; the row's coin below).
    `funding_payment` (the rate on the bar of each payment, NaN between, Qubx's data type name), so a day's
    payments are `U.funding_payment.sum("1d")` on any bar length and venue cadence. `x.sum("1d")`, `x.mean("90d")` and
    `x.count("24h")`, `x.max / min / std("24h")` along time per row; the same with `across="symbols"` per bar across the
    set's rows (NaN skipped, as pandas; a count of nothing is 0; std with ddof=1). `x.log()`, `x.ceil()`, `x ** y`,
    `x.notna()`, `x.isna()`. `U.time` is the bar's open time in ns; `U.listed_at`, `U.delisted_at`
-   read as ns, so `U.time - U.listed_at >= "90d"`. A row's asset (per-asset fields) is its Instrument's
-   underlying in Qubx's lookup, no mapping in jet. `open_interest` raises when evaluated: not read yet. The reference cap-ranked universe keeps `top(...)` (its filters are open).
+   read as ns, so `U.time - U.listed_at >= "90d"`. A row's coins (`capitalization`, `total_volume`) are those Qubx's
+   lookup lists it for (`find_instruments(base=coin)`): the coin named by its base and the one named by its base
+   without the multiplier (`Instrument.asset`: PEPE for 1000PEPEUSDT). With both in the table the row reads the larger
+   value, as quantkit's pickers take coins largest first and keep a row at the first coin listing it. PAXGUSDT is
+   PAXG, not its underlying XAU (tests/test_fields.py). `open_interest` raises when evaluated: not read yet. The reference cap-ranked universe keeps `top(...)` (its filters are open).
 
 ## Expression methods
 
@@ -228,20 +231,60 @@ pick = iff(big, P.total_volume.mean("3d")).rank(across="symbols", desc=True) <= 
 The fields a universe by market cap and turnover ranks on (a Qubx universe picking the 20 most traded over 3 days
 among the coins in the top half by market cap).
 
-1. `U.total_volume`: the store's `total_volume` of the row's asset, held as `capitalization` (on every bar of a day,
-   the last record before the day starts). `load(caps=True, aux=...)` reads both metrics in one read of the store's
-   fundamental table.
+1. `U.total_volume`: the store's `total_volume` of the row's coin, read as `capitalization` (the last record stamped
+   before the bar's decision). `load(caps=True, aux=...)` reads both metrics in one read of the store's fundamental
+   table.
 2. `x.quantile(q, across="coins")`, x being `capitalization` or `total_volume` read off a set: per bar, the quantile
    (np.quantile's linear method) over every coin of the table, not only the set's rows. Each coin's value is its last
-   record before the day starts, counted when that record is at most 5 days before it. The Qubx picker reads the
-   records of the last 5 days at its time and takes pandas' quantile of each coin's last one. A decision just after a
-   bar's open reads the day it is in (BeforeOpenView). Other values raise.
-3. Check: against pandas' `groupby("asset").last().quantile(q)` over each day's 5-day window, with coins outside the
-   rows, a coin last recorded exactly 5 days before the day (counted) and one 6 days before (not counted)
-   (tests/test_fields.py, TestAcrossCoins); total volume held from its last record (TestFields).
-4. Open question: Qubx's store reads up to the decision's time, the time excluded, and stamps the coins' records at
-   00:00. A picker at Sunday 00:00 then reads Saturday's record, while a value taken at Sunday 00:00 with `.at(...)`
-   reads the bar before, whose day (Saturday) reads records before Saturday 00:00: one day older.
+   record stamped before the bar's decision, counted when stamped at most 5 days before it. The Qubx picker reads the
+   records of the last 5 days up to its time and takes pandas' quantile of each coin's last one. A decision just after
+   a bar's open reads as of its own time (BeforeOpenView). Other values raise.
+3. When a record is read: Qubx's store serves the records stamped before the current time (the time excluded) and
+   stamps the coins' records at 00:00, so a record stamped Saturday is Saturday's value, read from then on: a weekly
+   refit at Sunday 00:00 reads it (agreed as correct: Saturday's data is out after Sunday 00:00). jet reads, for a
+   bar's value, the last record stamped before its decision in the bar's last second, so `.at("SUN @ 00:00")` reads
+   Saturday's record too, and a 3-day mean over the bars before it reads Thursday's to Saturday's, as the turnover
+   picker's records of the last 3 days. Reading records from the next day instead changed the universe at 208 of 330
+   Sunday refits of a weekly cap-and-turnover universe against its Qubx run (2 with this rule).
+4. Check: against pandas' `groupby("asset").last().quantile(q)` over each bar's 5-day window up to its decision, with
+   coins outside the rows, a record within 5 days on one day and not on the next, and one stamped at 08:00
+   (tests/test_fields.py, TestAcrossCoins); capitalization and total volume as of each bar's decision (TestFields).
+
+## Indicator values on the warmup bars
+
+1. A Qubx indicator (`ta.*`) is made at a symbol's first decision on the bars held then. Those history bars now hold the
+   indicator's values as it was made with them (the numba plugins' values over the history, or the Qubx indicator's
+   own series), on the bars where the symbol had no decision: a value a decision read is never changed. Of two spans'
+   histories on one bar, the later span's is kept.
+2. Why: a state carried over bars (`trend = iff(c > bands.upper[1], 1, iff(c < bands.lower[1], -1)).ffill()`) started
+   at 0 at each join, so the first band crossing after a symbol joined gave a signal, while a Qubx strategy's detector
+   holds the state its warmup gives. On a weekly cap-and-turnover universe this made 104 entries (171 fills) a Qubx
+   run does not have; with the values on the warmup bars, 9,717 of the Qubx run's 9,994 fills are at the same time
+   and symbol (9,316 before), and the runs trade the same symbols.
+3. Check: tests/test_replay.py TestHistoryValues (the numba plugins and Qubx's code against Qubx's indicator made on the
+   history bars). The parity check is unchanged (the strategies it runs read indicators only at decisions).
+4. Open: a symbol that leaves the universe while holding a position (wait_for_change) has no indicator values after
+   it leaves, while a Qubx strategy keeps the symbol and its indicators until the position changes; most of the
+   remaining differences of that universe's run are on such symbols.
+
+## FixedRisk scaled by the signal
+
+Agreed: Qubx's argument name, `FixedRisk(risk, per_symbol=..., scale_by_signal=True)`.
+
+1. Qubx's FixedRiskSizer sizes `sign(signal) x min(capital x risk / stop distance, max position) / entry / n symbols`,
+   times `|signal|` only with `scale_by_signal=True` (default False). jet's FixedRisk did the first alone, so a side of
+   -0.01 traded the same short as -1. With `scale_by_signal=True` the size is multiplied by `|signal|` after Qubx's
+   other operations, in its order.
+2. Only `market(...)`: `stops(...)` has levels and no signal, and raises with it.
+3. Check: tests/test_market.py `test_scale_by_signal_equal_to_qubx` (a plan with sides 0.5, 2.0 and -0.01 against
+   Qubx's FixedRiskSizer(scale_by_signal=True): fills equal; without the argument the same plan trades as with sides
+   of 1 and -1); tests/test_stops.py `test_scale_by_signal_raises`.
+
+## Runs added
+
+`(run_a + run_b).tearsheet()` (agreed, the operator `+`): a Result plus a Result or Results gives Results,
+the runs in that order. A run with no name is named by its position, as `simulate(data, a, b)` names them; a name
+taken already gives the run its position (or the next one free). tests/test_results.py `test_runs_added`.
 
 ## Days on daily bars of a session calendar
 

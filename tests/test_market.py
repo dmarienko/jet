@@ -67,6 +67,7 @@ class PlannedSignals(IStrategy):
     stops: tuple = (3.0, 2.0)  # - stop distance in volatilities, for longs and shorts
     takes: tuple = (5.0, 4.0)  # - take distance in volatilities, for longs and shorts
     cap: float = 0.0  # - the position's value at most this times the equity (0: no cap)
+    scale: bool = False  # - FixedRiskSizer's scale_by_signal: the size times |signal|
 
     def on_init(self, initializer: IStrategyInitializer) -> None:
         initializer.set_base_subscription(DataType.OHLC["1Min"])
@@ -79,7 +80,7 @@ class PlannedSignals(IStrategy):
         ]
 
     def tracker(self, ctx: IStrategyContext):
-        sizer = FixedRiskSizer(self.risk_pct, divide_by_symbols=True) if self.cap <= 0 else LeverageCappedRisk(self.cap, self.risk_pct, divide_by_symbols=True)  # fmt: skip
+        sizer = FixedRiskSizer(self.risk_pct, divide_by_symbols=True, scale_by_signal=self.scale) if self.cap <= 0 else LeverageCappedRisk(self.cap, self.risk_pct, divide_by_symbols=True)  # fmt: skip
         side = lambda x, purpose: FixedVolatility(  # noqa: E731
             self.volatility, take_target=self.takes[x], stop_risk=self.stops[x], sizer=sizer, purpose=purpose
         )
@@ -111,23 +112,30 @@ class TestMarket:
         (25, 0, "ETHUSDT", -1), (28, 0, "BTCUSDT", 1),
     )  # fmt: skip
 
-    def decisions(self) -> dict[tuple[int, str], int]:
+    # - the plan's sides scaled: shorts at a hundredth, some longs at a half, BTC's long of 12:00 resized to 2.0
+    scaled = {
+        (2, 10, "BTCUSDT"): 0.5, (2, 10, "ETHUSDT"): -0.01, (4, 0, "BTCUSDT"): -0.01, (5, 30, "ETHUSDT"): -0.01,
+        (9, 45, "BTCUSDT"): 0.5, (12, 0, "BTCUSDT"): 2.0, (12, 0, "ETHUSDT"): -0.01, (20, 0, "BTCUSDT"): -0.01,
+        (25, 0, "ETHUSDT"): -0.01,
+    }  # fmt: skip
+
+    def decisions(self, scaled: bool = False) -> dict[tuple[int, str], float]:
         """
-        Side per decision time (ns, the bar's last second) and symbol.
+        Side per decision time (ns, the bar's last second) and symbol; with `scaled`, sides of `scaled` replaced.
         """
         day = pd.Timestamp(self.panel.start)
-        return {(int((day + pd.Timedelta(3600 * h + 60 * m + 59, "s")).value), s): x for h, m, s, x in self.plan}
+        return {(int((day + pd.Timedelta(3600 * h + 60 * m + 59, "s")).value), s): (self.scaled.get((h, m, s), x) if scaled else x) for h, m, s, x in self.plan}  # fmt: skip
 
-    def jet_strategy(self, cap: float = 0.0) -> Chain:
+    def jet_strategy(self, cap: float = 0.0, scaled: bool = False, scale_by_signal: bool = False) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
         signal = np.full((len(p.symbols), len(grid)), np.nan)  # - NaN: no signal
-        for (t, s), x in self.decisions().items():
+        for (t, s), x in self.decisions(scaled).items():
             # - the decision in a bar's last second is the bar's
             signal[p.symbols.index(s), np.searchsorted(grid, t) - 1] = x
         vol = Array(np.array([[self.volatility[s]] * len(grid) for s in p.symbols]), "volatility")
         return (
-            entry_by(market(Array(signal, "signal") * FixedRisk(0.04, per_symbol=True, max_leverage=cap)))
+            entry_by(market(Array(signal, "signal") * FixedRisk(0.04, per_symbol=True, max_leverage=cap, scale_by_signal=scale_by_signal)))  # fmt: skip
             >> exit_by(by_side(
                 long=stop(position.open_price - 3.0 * vol) | take(position.open_price + 5.0 * vol),
                 short=stop(position.open_price + 2.0 * vol) | take(position.open_price - 4.0 * vol),
@@ -158,6 +166,16 @@ class TestMarket:
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
         uncapped = self.panel.jet(self.jet_strategy())
         assert not uncapped["qty"].equals(jet["qty"])
+
+    def test_scale_by_signal_equal_to_qubx(self) -> None:
+        # - FixedRiskSizer(scale_by_signal=True): the size times |signal|; without it only the sign counts
+        qubx = self.panel.qubx(PlannedSignals(plan=self.decisions(scaled=True), volatility=self.volatility, scale=True))
+        jet = self.panel.jet(self.jet_strategy(scaled=True, scale_by_signal=True))
+        assert len(qubx) > 20
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+        signs = self.panel.jet(self.jet_strategy(scaled=True))
+        pd.testing.assert_frame_equal(signs, self.panel.jet(self.jet_strategy()), check_exact=True)
+        assert not signs["qty"].equals(jet["qty"])
 
 
 class PlannedWithExits(PlannedSignals):

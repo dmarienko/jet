@@ -39,3 +39,16 @@ class TestResults:
             [100 * perf["gain"] / 10_000.0, perf["cagr"], perf["sharpe"], perf["mdd_pct"]], rtol=1e-9, atol=0,
         )  # fmt: skip
         assert f"{s['ret']:+,.2f} %" in repr(run) and "<table" in run._repr_html_()
+
+    def test_runs_added(self):
+        # - a run with no name is named by its position, as simulate(data, a, b) names them; a name taken already gives
+        # - the run its position
+        run = lambda every, **named: Simulator.simulate(data(), chain(every), capital=10_000.0, instruments=("BTCUSDT",))  # noqa: E731
+        a, b = run(6), run(12)
+        two = a + b
+        assert isinstance(two, Results) and list(two) == ["0", "1"] and two[0] is a and two[1] is b
+        named = Simulator.simulate(data(), x=chain(6), y=chain(12), capital=10_000.0, instruments=("BTCUSDT",))
+        more = named + a + two
+        assert list(more) == ["x", "y", "2", "0", "1"] and more["2"] is a and more["1"] is b
+        assert list(two + two) == ["0", "1", "2", "3"]
+        assert [s.name for s in two.to_qubx()] == ["0", "1"]

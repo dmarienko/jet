@@ -1218,9 +1218,9 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "pyarrow", specifier = ">=15" },
-    { name = "qubx", extras = ["connectors"], git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.8.2" },
-    { name = "qubx", extras = ["iceberg"], marker = "extra == 'iceberg'", git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.8.2" },
-    { name = "qubx", extras = ["viz"], marker = "extra == 'viz'", git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.8.2" },
+    { name = "qubx", extras = ["connectors"], git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.11.0" },
+    { name = "qubx", extras = ["iceberg"], marker = "extra == 'iceberg'", git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.11.0" },
+    { name = "qubx", extras = ["viz"], marker = "extra == 'viz'", git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.11.0" },
 ]
 provides-extras = ["viz", "iceberg"]
 
@@ -3184,8 +3184,8 @@ wheels = [
 
 [[package]]
 name = "qubx"
-version = "5.8.2"
-source = { git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.8.2#993c9498cf17f5c1d5c29d3b5b0ded922ce8fcb6" }
+version = "5.11.0"
+source = { git = "https://github.com/xLydianSoftware/Qubx.git?tag=v5.11.0#06f4edb4e5409cfe7d52e7acaf921cb20f5dfe32" }
 dependencies = [
     { name = "aiohttp" },
     { name = "click" },

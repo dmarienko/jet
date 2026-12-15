@@ -40,7 +40,7 @@ index-url = "https://pypi.org/simple"
 prerelease = "allow"
 
 [tool.uv.sources]
-qubx = { git = "https://github.com/xLydianSoftware/Qubx.git", tag = "v5.8.2" }
+qubx = { git = "https://github.com/xLydianSoftware/Qubx.git", tag = "v5.11.0" }
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

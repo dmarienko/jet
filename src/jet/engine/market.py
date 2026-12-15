@@ -81,6 +81,7 @@ class MarketRules(structref.StructRefProxy):
         "sizing",  # - sizer: 0 FixedRisk, 1 InverseVolatility, 2 FixedLeverage
         "risk",  # - FixedRisk share of equity lost at the stop, InverseVolatility target risk, or FixedLeverage leverage
         "divide",  # - 1 to divide the target by the number of symbols in the universe
+        "scale",  # - 1 to multiply FixedRisk's size by |signal| (Qubx's FixedRiskSizer scale_by_signal)
         "max_leverage",  # - FixedRisk's cap: the position's value at most this times the equity (0: none)
         # - annualized volatility for InverseVolatility sizing, shape (bars, symbols), empty for FixedRisk
         "volatility",
@@ -116,7 +117,7 @@ class MarketRules(structref.StructRefProxy):
 
     def __new__(cls, **fields):
         values = cls.defaults() | fields
-        for name in ("sizing", "divide", "hold", "size_price", "size_capital", "band_edge", "hedge_row", "bar_ns"):
+        for name in ("sizing", "divide", "scale", "hold", "size_price", "size_capital", "band_edge", "hedge_row", "bar_ns"):
             values[name] = int(values[name])
         for name in ("risk", "max_leverage", "band", "hedge_ratio"):
             values[name] = float(values[name])
@@ -124,9 +125,9 @@ class MarketRules(structref.StructRefProxy):
 
     @staticmethod
     def defaults() -> dict:
-        # - no cap, no position-price exits, no holding, no hedge
+        # - no cap, no scaling by the signal, no position-price exits, no holding, no hedge
         return dict(
-            max_leverage=0.0, pos_x=np.zeros((0, 0, 0)), pos_op=np.zeros(0, dtype=np.int64), pos_factor=np.zeros(0),
+            max_leverage=0.0, scale=0, pos_x=np.zeros((0, 0, 0)), pos_op=np.zeros(0, dtype=np.int64), pos_factor=np.zeros(0),
             pos_block=np.zeros(0, dtype=np.int64), pos_side=np.zeros((0, 2), dtype=np.int64), hold=0, size_price=0,
             size_capital=0, band=0.0, band_edge=0, band_vol=np.zeros((0, 0)), hedge_row=-1, hedge_ratio=0.0,
         )  # fmt: skip
@@ -396,6 +397,8 @@ def entries(ex, v, tr, r, k, t, before):
             # - max_allowed_position at that multiple of the equity
             cap = r.max_leverage * max(capital, 0.0) if r.max_leverage > 0 else np.inf
             size = np.sign(s) * min((max(capital, 0.0) * r.risk) / dist, cap) / (entry * 1.0) / split
+            if r.scale == 1:
+                size = size * abs(s)
         else:
             # - qubx.trackers.sizers InverseVolatilitySizer, in its order of operations: no volatility known, or one
             # - np.isclose to 0, sizes to 0

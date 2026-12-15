@@ -17,7 +17,7 @@ session calendar ("XNAS") a day counts sessions. NaN is "no value": methods skip
 | `perps(venue) >> top(n, by=MarketCap(stamps=7), every="1d at 00:00:30")` | the n largest by market cap, rebuilt every n days / weeks (`"2w on SUN at 00:00"`) / months / quarters / years |
 | `U.close`, `U.open`, `U.high`, `U.low`, `U.volume`, `U.quote_volume` | bars; `quote_volume` needs `load(quote_volume=True)` |
 | `U.funding_rate`, `U.funding_payment`, `U.funding_interval_hours` | last rate paid (held) / rate on each payment's bar (NaN between) / hours it was paid for; `load(funding=True)` |
-| `U.capitalization`, `U.total_volume` | per asset, market cap / total volume traded, the last record before the day; `load(caps=True, aux=...)` |
+| `U.capitalization`, `U.total_volume` | per coin (the larger of the coins named by the row's base and by its base without the multiplier, as Qubx's lookup lists them), market cap / total volume traded, the last record stamped before the bar's decision (a record stamped Saturday 00:00 is read from then); `load(caps=True, aux=...)` |
 | `U.open_interest`, `U.bid_price`, ... | a column of another store table, by its name in the store: `load(fields=("open_interest", "quote.bid_price", "quote.ask_price"))` (load finds the table; "table.column" where several tables hold the column); on a 1-minute grid with `fields_timeframe="1m"` then brought to the bars with `.at("1h")` |
 | `U.base`, `U.quote`, `U.symbol`, `U.exchange`, `U.market_type`, `U.listed_at`, `U.delisted_at`, `U.tick_size`, `U.lot_size`, `U.min_size`, `U.min_notional` | the row's Qubx Instrument (times in ns: `U.time - U.listed_at >= "30d"`) |
 | `U.time`, `U.age` | the bar's open time (ns); the history the row's series holds at a decision |
@@ -63,7 +63,7 @@ set's rows; numbers are computed on every row (in `expr(data)` NaN outside the s
 | `x.rank(across="symbols", desc=False, method="average", pct=False)` | pandas' rank: 1 the smallest (desc=True: the largest); `method="dense"`, `"first"`, ...; pct=True for 0..1 |
 | `x.sum / mean / median / max / min / std / count(across="symbols")` | over the rows that have a value |
 | `x.quantile(q, across="symbols")` | np.quantile's linear method |
-| `U.capitalization.quantile(q, across="coins")` | over every coin of the caps table, not only the rows: each coin's last record before the day, counted when at most 5 days before (also `U.total_volume`) |
+| `U.capitalization.quantile(q, across="coins")` | over every coin of the caps table, not only the rows: each coin's last record stamped before the bar's decision, counted when at most 5 days before it (also `U.total_volume`) |
 | `x.corr(y, across="symbols")` | Pearson's correlation across the rows |
 | `x.qcut(q, across="symbols")` | pandas' qcut(row, q, labels=False, duplicates="drop") |
 | `x.winsorize(q, across="symbols")` | values clipped at their q and 1 - q quantiles |

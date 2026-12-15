@@ -45,37 +45,43 @@ class SeriesReplay:
         """
         Values at each decision from the first at or after `joined` to the last before `left`.
 
-        Returns per decision its time, the series' close, the open time of its oldest bar and each indicator's value.
+        Returns per decision its time, the series' close, the open time of its oldest bar and each indicator's value,
+        and per bar of the history before the first decision its open time and each indicator's value on it.
 
         `times` and `values` are the symbol's bars: open times, and open, high, low and close columns, followed by
         volume and taker buy volume when there are six columns. `indicators` holds each indicator as its `numba` gives
         it: (NumbaIndicator name, series read, arguments, values back). An indicator read 1 value back gives its value
         on the bar before, as Qubx indexes series.
         """
-        empty = dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(indicators))))  # fmt: skip
+        empty = dict(time=np.zeros(0, dtype=np.int64), close=np.zeros(0), oldest=np.zeros(0, dtype=np.int64), values=np.zeros((0, len(indicators))), history_time=np.zeros(0, dtype=np.int64), history=np.zeros((0, len(indicators))))  # fmt: skip
         read = {c for name, source, _, _ in indicators for c in NumbaIndicator.named(name).columns(source)}
         needed = ["close"] + sorted(read - {"close"})
         series_t, series_v, n_hist = self.series(times, values, joined, history_from, left, needed)
         if len(series_t) == 0:
             return empty
         series = {name: np.ascontiguousarray(series_v[:, j]) for j, name in enumerate(needed)}
-        at = np.arange(n_hist, len(series_t))
-        out = np.full((len(at), len(indicators)), np.nan)
+        every = np.arange(len(series_t))
+        out = np.full((len(series_t), len(indicators)), np.nan)
         computed: dict[tuple, np.ndarray] = {}
         for j, (name, source, arguments, back) in enumerate(indicators):
             key = (name, source, arguments)
             if key not in computed:
                 computed[key] = NumbaIndicator.named(name).values(series_t, self.bar_ns, series, source, **dict(arguments))  # fmt: skip
-            out[:, j] = np.where(at >= back, computed[key][np.maximum(at - back, 0)], np.nan)
-        return dict(time=series_t[at] + self.decide_at, close=series["close"][at], oldest=np.full(len(at), series_t[0], dtype=np.int64), values=out)  # fmt: skip
+            out[:, j] = np.where(every >= back, computed[key][np.maximum(every - back, 0)], np.nan)
+        at = every[n_hist:]
+        return dict(
+            time=series_t[at] + self.decide_at, close=series["close"][at], oldest=np.full(len(at), series_t[0], dtype=np.int64), values=out[n_hist:],
+            history_time=series_t[:n_hist], history=out[:n_hist],
+        )  # fmt: skip
 
     def qubx_span(self, times: np.ndarray, values: np.ndarray, joined: int, history_from: int, left: int, made: list[tuple[Any, list[tuple[str | None, int]]]]) -> dict[str, np.ndarray]:  # fmt: skip
         """
         Same as `span`, for indicators run with Qubx's own code.
 
         Returns per decision its time and, for each (indicator, outputs) of `made`, the value of each output after the
-        bars up to the decision. An output is (name, index): name None for the main output, and index as Qubx indexes
-        it, 0 for the last value.
+        bars up to the decision; per bar of the history before the first decision its open time and the outputs' values
+        on it, as the indicator made at the first decision holds them. An output is (name, index): name None for the
+        main output, and index as Qubx indexes it, 0 for the last value.
 
           1. The indicator is made (`indicator.make(series)`) on the bars held at the symbol's first decision.
           2. Each later bar is added whole: a Qubx indicator gives the same values on whole bars as on the updates
@@ -86,7 +92,7 @@ class SeriesReplay:
         n_out = sum(len(names) for _, names in made)
         series_t, v, n_hist = self.series(times, values, joined, history_from, left, list(self.COLUMNS))
         if len(series_t) == 0:
-            return dict(time=np.zeros(0, dtype=np.int64), values=np.zeros((0, n_out)))
+            return dict(time=np.zeros(0, dtype=np.int64), values=np.zeros((0, n_out)), history_time=np.zeros(0, dtype=np.int64), history=np.zeros((0, n_out)))  # fmt: skip
         o, h, lo, c, vol, bought = (np.ascontiguousarray(v[:, j]) for j in range(6))
         none = np.zeros(0)
         held = n_hist + 1
@@ -95,6 +101,12 @@ class SeriesReplay:
         # - the indicators are made on one series: one they share (a source) is made once
         shared: dict = {}
         outputs = [(self._output(ind, ind.make(ohlc, shared), name), k) for ind, names in made for name, k in names]
+        # - the history bars' values, as made: [0] is the first decision's bar (held - 1), bar i is held - 1 - i back
+        history = np.full((n_hist, n_out), np.nan)
+        for j, (x, k) in enumerate(outputs):
+            if len(x) == held:
+                for i in range(k, n_hist):
+                    history[i, j] = x[held - 1 - i + k]
         out = np.full((len(series_t) - n_hist, n_out), np.nan)
         update = ohlc.update_by_bar
         for i in range(n_hist, len(series_t)):
@@ -104,7 +116,7 @@ class SeriesReplay:
             for j, (x, k) in enumerate(outputs):
                 if len(x) > k:
                     row[j] = x[k]
-        return dict(time=series_t[n_hist:] + self.decide_at, values=out)
+        return dict(time=series_t[n_hist:] + self.decide_at, values=out, history_time=series_t[:n_hist], history=history)
 
     @staticmethod
     def _output(expr: Any, indicator: Any, name: str | None) -> Any:

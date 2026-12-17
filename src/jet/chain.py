@@ -21,6 +21,7 @@ from jet.execution import Ladder, Limit, Market, Pairs, Stops, Tactic
 from jet.expressions import Expr, PositionValue
 from jet.portfolio import Costs, Funding
 from jet.risk import BySide, Exit, Risk, Stop, Take, TimeExit
+from jet.schedules import Times
 from jet.sets import Instruments
 from jet.slots import Slots
 from jet.steps import Step
@@ -142,14 +143,39 @@ class Hedge(Step):
          Qubx's set_target_position sends it.
       3. The row itself is left out of the entries and the exits.
 
+    With a ratio that is an expression, `hedge(U["BTCUSDT"], ratio=x, at="1h -1s")`: at each time of `at` the row is
+    traded to -x x the legs' dollars now (each leg's quantity x its quote mid) / the row's quote mid, after the legs'
+    orders; x is read on the row at that decision, and where it is NaN the row is left as it is. With `at`, the row is
+    traded only at its times (each must be a bar's last second); without it, at every decision. With `per="equity"`, the
+    row goes to -x x the equity at that time / its quote mid instead (a number ratio is then read as a constant x).
+
     Built with market(...).
     """
 
     rows: Any  # - the row hedging the legs, a set of one symbol, e.g. U["BTCUSDT"]
-    ratio: float = 1.0  # - the hedge's dollars per dollar of a leg
+    # - the hedge's dollars per dollar of a leg: a number, fixed for each leg at its entry; or an expression, read at
+    # - each time the row is traded and applied to the legs' dollars then
+    ratio: Any = 1.0
+    at: str | None = None  # - the times the row is traded, in Qubx's schedule format (None: every decision)
+    per: str = "legs"  # - what the ratio multiplies: "legs", the legs' dollars; "equity", the equity
 
     called = "hedge"
     stage = Step.HEDGE
+
+    def __post_init__(self) -> None:
+        if self.per not in ("legs", "equity"):
+            raise ValueError(f"hedge(per={self.per!r}): \"legs\" (the legs' dollars) or \"equity\"")
+        if not isinstance(self.ratio, (int, float)) or self.per == "equity":
+            self.ratio = Expr.wrap(self.ratio)
+            PositionValue.refuse(self.ratio, "hedge(ratio=...)")
+        if self.at is not None:
+            Times.cron(self.at)
+
+    def varying(self) -> bool:
+        """
+        True when the ratio is an expression, read at each time the row is traded.
+        """
+        return isinstance(self.ratio, Expr)
 
     def symbol(self) -> str:
         names = self.rows.known() if isinstance(self.rows, Instruments) else None

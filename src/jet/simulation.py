@@ -422,6 +422,23 @@ class Simulator:
         bar = self.data.bar_ns
         return (5 if bar < 3600 * self.SECOND else 2) * bar
 
+    def last_second_bars(self, spec: str, called: str) -> np.ndarray:
+        """
+        The bars whose last-second decision is a time of `spec` (Qubx's schedule format), as true / false per bar. A
+        time inside a bar raises: decisions at other times into a bar are not built here.
+        """
+        data = self.data
+        first, last = int(data.grid[0]), int(data.grid[-1]) + data.bar_ns - 1
+        fires = Times.between(spec, first, last)
+        k = (fires - data.grid[0]) // data.bar_ns
+        inside = fires - data.grid[k] != self.decide_at()
+        if inside.any():
+            t = pd.Timestamp(int(fires[inside][0])).strftime("%H:%M:%S")
+            raise NotImplementedError(f"{called} {spec!r}: {t} falls inside a {data.timeframe} bar; times at a bar's last second are built so far")  # fmt: skip
+        on = np.zeros(data.bars, dtype=np.bool_)
+        on[k] = True
+        return on
+
     def decide_at(self) -> int:
         # - a decision falls at the last second of its bar, as Qubx's schedule "<timeframe> -1s" fires
         return self.data.bar_ns - self.SECOND

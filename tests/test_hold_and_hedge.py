@@ -14,6 +14,7 @@ the same rules.
 
 import numpy as np
 import pandas as pd
+import pytest
 from panel import Panel
 from qubx.core.basics import DataType, Instrument
 from qubx.core.interfaces import IStrategy, IStrategyContext, IStrategyInitializer, PositionsTracker
@@ -230,3 +231,99 @@ class TestHedge:
         jet = one_leg.jet(self.jet_strategy(one_leg, SmallHedges.ratio))
         assert (jet["symbol"] == "BTCUSDT").sum() > 3
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+
+def ratio_at(t: pd.Timestamp) -> float:
+    # - a ratio that changes every 20 minutes, of either sign, with a NaN (no trade of the row) among them
+    return (0.7, -0.35, 0.0, 1.2, np.nan, 0.45)[(3 * t.hour + t.minute // 20) % 6]
+
+
+class RatioHedgedLegs(HedgedLegs):
+    """
+    Rule 4: the legs of rule 3, and BTCUSDT set at :19:59, :39:59 and :59:59 to -ratio x the legs' quantities x their
+    quote mids / its own quote mid (ctx.set_target_position), the ratio changing every 20 minutes; where it is NaN the
+    row is left as it is. At :29:59 only the legs trade. With `per` "equity", BTCUSDT goes to -ratio x the total capital
+    / its quote mid.
+    """
+
+    per: str = "legs"
+
+    def on_init(self, initializer: IStrategyInitializer) -> None:
+        initializer.set_base_subscription(DataType.OHLC["1Min"])
+        initializer.set_event_schedule("19,29,39,59 * * * * 59")
+
+    def on_event(self, ctx: IStrategyContext, event) -> None:
+        now = pd.Timestamp(ctx.time())
+        enter, leave = enters(now), exits(now)
+        row = next(i for i in ctx.instruments if i.symbol == "BTCUSDT")
+        legs = [i for i in ctx.instruments if i is not row]
+        held, side = {}, {}
+        for i in legs:
+            q = ctx.positions[i].quantity
+            held[i], side[i] = held_side(i, q), bar_side(ctx, i)
+            if leave and held[i] != 0 and not enter:
+                ctx.trade(i, -q)
+        capital = ctx.get_total_capital()
+        for i in legs:
+            if not (enter and (held[i] != side[i] or leave)):
+                continue
+            quote = ctx.quote(i)
+            entry = quote.ask if side[i] > 0 else quote.bid
+            size = 0.3 * side[i] * 1.0 * capital / (entry * 1.0) / 1
+            to_trade = i.round_size_down(i.round_size_down(size) - ctx.positions[i].quantity)
+            if to_trade != 0.0 and abs(to_trade) >= ctx.get_min_size(i, to_trade):
+                ctx.trade(i, to_trade)
+        ratio = ratio_at(now.floor("1min"))
+        if now.minute % 20 != 19 or np.isnan(ratio):
+            return
+        if self.per == "equity":
+            dollars = ctx.get_total_capital()
+        else:
+            dollars = sum(ctx.positions[i].quantity * ctx.quote(i).mid_price() for i in legs if ctx.positions[i].quantity != 0.0)  # fmt: skip
+        ctx.set_target_position(row, -ratio * dollars / ctx.quote(row).mid_price())
+
+
+class EquityHedgedLegs(RatioHedgedLegs):
+    per: str = "equity"
+
+
+class TestVaryingHedge:
+    panel = Panel(symbols=("BTCUSDT", "ETHUSDT", "SOLUSDT"), prices=(30_000.0, 2_000.0, 100.0), seed=73, hours=12)
+
+    @staticmethod
+    def jet_strategy(p: Panel, at_: str = "20min -1s", per: str = "legs") -> Chain:
+        c = U.close
+        flag = Array(np.array([enters(t) for t in p.grid]), "entry minutes")
+        leave = Array(np.array([exits(t) for t in p.grid]), "exit minutes")
+        ratio = Array(np.array([ratio_at(t) for t in p.grid]), "ratio")
+        return (
+            U[list(p.symbols)]
+            >> at("30min -1s")
+            >> entry_by(market(iff(flag, iff(c > c.lag("1min"), 0.3, -0.3)) * FixedLeverage(1.0, hold_qty=True)))
+            >> hedge(U["BTCUSDT"], ratio=ratio, at=at_, per=per)
+            >> exit_by(when(leave))
+            >> costs(U.fees(maker=p.maker, taker=p.taker))
+        )
+
+    def test_fills_equal_to_qubx(self) -> None:
+        qubx = self.panel.qubx(RatioHedgedLegs())
+        jet = self.panel.jet(self.jet_strategy(self.panel))
+        rows = jet[jet["symbol"] == "BTCUSDT"]
+        # - the row traded at its times only, short and long
+        assert len(rows) > 10 and set(rows["time"].dt.minute) <= {19, 39, 59}
+        assert (rows["qty"] > 0).any() and (rows["qty"] < 0).any()
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+    def test_equity_fills_equal_to_qubx(self) -> None:
+        # - per="equity": the row at -ratio x the equity, held while no leg is open too
+        qubx = self.panel.qubx(EquityHedgedLegs())
+        jet = self.panel.jet(self.jet_strategy(self.panel, per="equity"))
+        rows = jet[jet["symbol"] == "BTCUSDT"]
+        assert len(rows) > 10 and (rows["qty"] > 0).any() and (rows["qty"] < 0).any()
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+    def test_a_time_inside_a_bar_raises(self) -> None:
+        # - :19:29 is inside the minute bar that opens at :19
+        p = Panel(symbols=("BTCUSDT", "ETHUSDT"), prices=(30_000.0, 2_000.0), seed=73, hours=4)
+        with pytest.raises(NotImplementedError, match="19:29 falls inside a 1min bar"):
+            p.jet(self.jet_strategy(p, at_="20min -31s"))

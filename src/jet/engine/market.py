@@ -25,7 +25,10 @@ At a decision:
   5. Each symbol's gap to its target is sent as a market order, symbol by symbol.
   6. With a hedge row, each target set in step 3 holds -ratio times its dollars on the row (at the row's quote mid).
      A leg closed, or flat and not set at this decision, holds none. The row's gap to the sum is one market order, as
-     Qubx's set_target_position sends it.
+     Qubx's set_target_position sends it. With a ratio read per bar (`hedge_x`), the row's target is instead -ratio x
+     the legs' quantities x their quote mids / the row's quote mid (with `hedge_per` 1, -ratio x the equity / the row's
+     quote mid); a NaN ratio leaves the row. With `hedge_on`, the row is traded only at the decisions of the bars it
+     marks.
 
 With a band (quantkit's BufferedPositionsTracker), a target of step 4 within `band` average sizes of the position (the
 equity x (1 / its ATR(10) volatility) / the universe's size / the close) is not traded; outside it, the position goes to
@@ -111,13 +114,17 @@ class MarketRules(structref.StructRefProxy):
         "band_vol",  # - annual volatility the band's average size reads, shape (bars, symbols), empty without a band
         "hedge_row",  # - symbol the hedge trades (-1: no hedge)
         "hedge_ratio",  # - the hedge's dollars per dollar of a leg, the other way
+        "hedge_x",  # - the ratio read at each bar's decision, shape (bars,); empty: the fixed hedge_ratio per leg
+        "hedge_on",  # - 1 for the bars whose decision trades the hedge row, shape (bars,); empty: every decision
+        "hedge_per",  # - what a ratio read per bar multiplies: 0 the legs' dollars, 1 the equity
         "universe",  # - 1 where the symbol is in the universe, shape (bars, symbols)
         "bar_ns",  # - bar length (ns)
     )
 
     def __new__(cls, **fields):
         values = cls.defaults() | fields
-        for name in ("sizing", "divide", "scale", "hold", "size_price", "size_capital", "band_edge", "hedge_row", "bar_ns"):
+        ints = ("sizing", "divide", "scale", "hold", "size_price", "size_capital", "band_edge", "hedge_row", "hedge_per", "bar_ns")
+        for name in ints:
             values[name] = int(values[name])
         for name in ("risk", "max_leverage", "band", "hedge_ratio"):
             values[name] = float(values[name])
@@ -130,6 +137,7 @@ class MarketRules(structref.StructRefProxy):
             max_leverage=0.0, scale=0, pos_x=np.zeros((0, 0, 0)), pos_op=np.zeros(0, dtype=np.int64), pos_factor=np.zeros(0),
             pos_block=np.zeros(0, dtype=np.int64), pos_side=np.zeros((0, 2), dtype=np.int64), hold=0, size_price=0,
             size_capital=0, band=0.0, band_edge=0, band_vol=np.zeros((0, 0)), hedge_row=-1, hedge_ratio=0.0,
+            hedge_x=np.zeros(0), hedge_on=np.zeros(0, dtype=np.int64), hedge_per=0,
         )  # fmt: skip
 
 
@@ -325,7 +333,7 @@ def decide(ex, v, tr, r, k, t, enter):
     if enter:
         entries(ex, v, tr, r, k, t, before)
     if r.hedge_row >= 0:
-        hedge(ex, v, tr, r, t)
+        hedge(ex, v, tr, r, k, t)
 
 
 @njit(cache=True)
@@ -460,19 +468,47 @@ def band_width(ex, r, k, c, capital, members):
 
 
 @njit(cache=True)
-def hedge(ex, v, tr, r, t):
+def hedge(ex, v, tr, r, k, t):
     # - the hedge row goes to the sum of the hedges of the legs held, in one market order; a leg left under the minimum
     # - size holds none, unless this decision set its target
+    if r.hedge_on.shape[0] > 0 and r.hedge_on[k] == 0:
+        return
     h = r.hedge_row
-    total = 0.0
-    for c in range(len(ex.qty)):
-        if c == h:
-            continue
-        if tr.act[c] == 0 and held_side(ex, v, c) < 0:
-            tr.hedge_qty[c] = 0.0
-        total += tr.hedge_qty[c]
+    if r.hedge_x.shape[0] > 0:
+        total = varying_hedge(ex, r, k)
+        if np.isnan(total):
+            return
+    else:
+        total = 0.0
+        for c in range(len(ex.qty)):
+            if c == h:
+                continue
+            if tr.act[c] == 0 and held_side(ex, v, c) < 0:
+                tr.hedge_qty[c] = 0.0
+            total += tr.hedge_qty[c]
     # - as Qubx's set_target_position: the gap checked against the minimum size as it is, then rounded by the order
     to_trade = total - ex.qty[h]
     if to_trade == 0.0 or abs(to_trade) < least_size(ex, v, h, to_trade):
         return
     place(ex, v, h, OrderKind.MARKET, to_trade, 0.0, Tag.HEDGE.value, 0, False, t)
+
+
+@njit(cache=True)
+def varying_hedge(ex, r, k):
+    # - -ratio x the legs' dollars now (quantity x quote mid), or x the equity, / the row's quote mid; NaN for no trade
+    # - (no ratio or no quote on the row)
+    h = r.hedge_row
+    ratio = r.hedge_x[k]
+    px = 0.5 * (ex.ask[h] + ex.bid[h])
+    if np.isnan(ratio) or not px > 0:
+        return np.nan
+    if r.hedge_per == 1:
+        return -ratio * equity(ex) / px
+    dollars = 0.0
+    for c in range(len(ex.qty)):
+        if c == h or ex.qty[c] == 0.0:
+            continue
+        mid = 0.5 * (ex.ask[c] + ex.bid[c])
+        if np.isfinite(mid):
+            dollars += ex.qty[c] * mid
+    return -ratio * dollars / px

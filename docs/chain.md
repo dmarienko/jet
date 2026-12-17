@@ -174,6 +174,29 @@ universe >> at("@23:59:59") >> entry_by(market(iff(short, -1) * FixedLeverage(0.
 3. `when(x op f * position.open_price)` with market: above. Checked against a Qubx strategy closing at 0.2 % from the
    opening fill each minute (TestOpenPriceExit; at 0.15 %, 0.25 % or 0.3 % in jet the fills differ).
 
+## A hedge whose ratio changes over time
+
+```python
+L = ...                                                     # - an expression on the hedge row, e.g. a trend rule's leverage
+universe >> at("@23:59:59") >> entry_by(market(iff(short, -1) * FixedLeverage(0.05, hold_qty=True)))
+         >> hedge(U["BTCUSDT"], ratio=L, at="1h -1s")       # - the row re-traded each hour to -L x the legs' dollars
+```
+
+1. `hedge(row, ratio=x)` with an expression: at each time the row is traded, it goes to -x x the legs' dollars at that
+   time (each leg's quantity x its quote mid) / the row's quote mid, in one market order after the legs' orders, as
+   Qubx's `set_target_position` sends it. x is read on the row at that decision (its whole history, as a tracker reads
+   indicators); where it is NaN the row is left as it is. The legs are every other row with a position. A number keeps
+   the fixed hedge above: each leg's dollars at its entry.
+2. `at=`: the times the row is traded, in Qubx's schedule format; each must be a bar's last second (another time
+   raises, naming it), and those bars get a decision. Without `at`, the row is traded at every decision.
+2b. `per="equity"`: the row goes to -x x the equity at that time / its quote mid (a hedge sized on the account, e.g. a
+   rolling beta); a number ratio is read as a constant. Default `per="legs"`, the legs' dollars as in 1. Checked against
+   a Qubx strategy setting the row to -ratio x ctx.get_total_capital() / its mid (TestVaryingHedge
+   test_equity_fills_equal_to_qubx, check_exact).
+3. Checked against a Qubx strategy that sets the row at :19:59, :39:59 and :59:59 to -ratio x the legs' dollars, the
+   ratio changing every 20 minutes, of both signs, with a NaN among them, while the legs trade at :29:59 and :59:59
+   (tests/test_hold_and_hedge.py, TestVaryingHedge; the fills are equal, check_exact).
+
 ## Keeping universe members, halflife smoothing, the no-trade band
 
 ```python
@@ -431,7 +454,7 @@ A chain goes in this order, each step once. Steps in brackets are optional.
 | `[top(n, by=MarketCap(...), every=...)]` | the symbols traded at each time (no universe or top: every symbol of the data) |
 | `[at("HH:MM:SS", ...)]` | the times of day of the entry decisions (none: every bar's decision) |
 | `entry_by(tactic, max_entries=None, rank_by=None)` | the tactic, with its own signal and sizing; the most symbols held at once, and the order in which symbols take free places (ladder only so far) |
-| `[hedge(row, ratio=1.0)]` | one row held the other way against every leg the entries open, `ratio` times the leg's dollars (market only so far) |
+| `[hedge(row, ratio=1.0, at=None, per="legs")]` | one row held the other way against every leg the entries open, `ratio` times the leg's dollars (market only so far); a ratio expression is read at each time of `at` and applied to the legs' dollars then, or to the equity with `per="equity"` |
 | `[exit_by(a \| b \| ...)]` | the exits that close open positions |
 | `[costs(U.fees(...) + funding())]` | the fees and funding charged |
 

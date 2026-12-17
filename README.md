@@ -182,6 +182,8 @@ As a Qubx strategy reads them at its decisions, periods in bars as Qubx takes th
 | `stops(long=, short=, active=, per_side=, per=, oco=) * FixedLeverage(...)` | stop orders, filling at the level |
 | `pairs(side=, enter=, leave=, size=FixedLeverage(...), execution="future_spread")` | two legs on two exchanges, with `entry_by(..., unique_legs=True)`; the second leg filled at the first plus the spread of the minutes after the decision |
 | `hedge(row, ratio)` | after `entry_by`: the row holds -ratio x the legs' dollars |
+| `hedge(row, ratio=x, at="1h -1s")` | a ratio expression: at each time of `at` the row goes to -x x the legs' dollars then |
+| `hedge(row, ratio=x, at=..., per="equity")` | the row goes to -x x the equity then |
 
 `entry_by(..., max_entries=n, per="1d")`: at most n entries a day.
 

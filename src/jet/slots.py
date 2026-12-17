@@ -70,7 +70,7 @@ class Slots:
 
     def expressions(self) -> list[Expr]:
         """
-        Every expression the strategy holds: the universe's, the tactic's and its risk blocks'.
+        Every expression the strategy holds: the universe's, the tactic's, its risk blocks' and a hedge's ratio.
         """
         roots = [self.universe, self.rank_by, *(self.execution.expressions() if self.execution is not None else ())]
         blocks = list(self.risk.blocks)
@@ -84,6 +84,8 @@ class Slots:
                     roots.append(price)
                 case Exit(when=when):
                     roots.append(when)
+        if self.hedge is not None and self.hedge.varying():
+            roots.append(self.hedge.ratio)
         return [r for r in roots if r is not None]
 
     def _check_slots(self) -> None:

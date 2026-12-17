@@ -248,7 +248,9 @@ class Market(Tactic):
       3. Every block closes the whole position.
 
     With a chain's hedge(row, ratio), each leg's target holds -ratio times its dollars on the row, and the row is traded
-    to the sum over the legs held at each decision.
+    to the sum over the legs held at each decision. With a ratio expression, the row is traded to -ratio times the legs'
+    dollars at that time (with per="equity", -ratio times the equity), at each time of the hedge's `at` (every decision
+    without it).
     """
 
     target: SizedTarget  # - side times its sizing, e.g. cross * FixedRisk(0.04, per_symbol=True)
@@ -331,17 +333,26 @@ class Market(Tactic):
 
     @staticmethod
     def hedge_rules(sim: "Simulator", strategy: "Slots") -> dict[str, Any]:
-        # - the hedge's row and ratio (none: row -1)
-        if strategy.hedge is None:
+        # - the hedge's row and ratio (none: row -1); a ratio expression on the row's whole history, as a tracker reads
+        # - its indicators; the bars whose last second is one of `at`'s times
+        h = strategy.hedge
+        if h is None:
             return {}
-        return dict(hedge_row=sim.data.symbols.index(strategy.hedge.symbol()), hedge_ratio=strategy.hedge.ratio)
+        row = sim.data.symbols.index(h.symbol())
+        out: dict[str, Any] = dict(hedge_row=row, hedge_ratio=0.0 if h.varying() else float(h.ratio), hedge_per=int(h.per == "equity"))  # fmt: skip
+        if h.varying():
+            out["hedge_x"] = np.ascontiguousarray(sim.full_history(h.ratio, np.float64)[row])
+        if h.at is not None:
+            out["hedge_on"] = sim.last_second_bars(h.at, "hedge(at=...)").astype(np.int64)
+        return out
 
     def acts_on(self, rules: MarketRules) -> np.ndarray | bool:
-        # - bars with a signal, or every bar when a TimeExit or an Exit can act
+        # - bars with a signal, or every bar when a TimeExit or an Exit can act; and the bars a hedge trades on
         if len(rules.time_after) or rules.exit_when.shape[0] or rules.pos_x.shape[0]:
             return True
         # - a signal is any number, 0 included (it closes); NaN is none
-        return (~np.isnan(rules.signal)).any(axis=1)
+        on = (~np.isnan(rules.signal)).any(axis=1)
+        return on | (rules.hedge_on == 1) if rules.hedge_on.shape[0] else on
 
     def state(self, rules: MarketRules, n: int) -> Trackers:
         return Trackers.empty(n, len(rules.time_after))

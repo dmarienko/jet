@@ -14,6 +14,8 @@ or `U.select(...)`.
 | `at(*times, after=None, tz=None)` | Qubx schedule specs, e.g. `"@00:00:01"`, `"1h +2min"`, `"8h +1s"`, `"30 9 * * * 6"` | entry decisions at these times instead of each bar's last second. A time before a bar's first update reads the bar before; inside the bar needs `after="open"` (reads the bar's open; prices only) or `after="close"` (the bar's last second). `tz=` reads the times on a clock, e.g. `"America/New_York"` |
 | `entry_by(tactic, max_entries=None, rank_by=None, per=None, unique_legs=False)` | | how positions open; `max_entries` positions at once and `rank_by` (highest first) for the free places: built for `ladder` (and `pairs`); `stops` takes `max_entries` with `per="1d"`; `market` and `limit` raise on them |
 | `hedge(rows, ratio=1.0)` | `U["BTCUSDT"]` | each leg's dollars x ratio the other way on one row, opened and closed with it |
+| `hedge(rows, ratio=x, at="1h -1s")` | an expression x, times at a bar's last second | at each time the row goes to -x x the legs' dollars then; NaN leaves it |
+| `hedge(rows, ratio=x, at=..., per="equity")` | | the row goes to -x x the equity then (a beta hedge) |
 | `exit_by(a \| b \| ...)` | exits | whichever triggers first acts |
 | `costs(fees + funding())` | `U.fees(maker=, taker=)`, per set `B.fees(...) + H.fees(...)` | fees per fill, funding on open positions |
 

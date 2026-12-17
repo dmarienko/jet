@@ -174,7 +174,7 @@ As a Qubx strategy reads them at its decisions, periods in bars as Qubx takes th
 
 | Written | What it does |
 |---|---|
-| `ladder(entry, size, ...)` | a resting first bid under the close, then adds below the first fill; with `max_entries=n` and `rank_by=`; sized on the starting capital, or on the equity with `compound=True` |
+| `ladder(entry, size, ...)` | a resting first bid under the close, then adds below the first fill; with `max_entries=n` and `rank_by=`; sized on the starting capital, or on the equity with `compound=True`; `raise_to_min=True` sends a buy under the venue's minimum at the minimum instead of being refused |
 | `market(side * FixedRisk(...))`, `market(side * InverseVolatility(...))` | Qubx's FixedRiskSizer and InverseVolatilitySizer; per symbol: divided by the universe's size at the decision; FixedRisk reads only the side's sign, times \|side\| with `scale_by_signal=True` (Qubx's argument) |
 | `market(side * FixedLeverage(...))` | Qubx's FixedLeverageSizer; `hold_qty=True` keeps a held side's quantity |
 | `market(target, band=, to_edge=)` | a target within the band of the position is not traded |

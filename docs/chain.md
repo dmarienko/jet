@@ -286,6 +286,18 @@ Agreed: Qubx's argument name, `FixedRisk(risk, per_symbol=..., scale_by_signal=T
 the runs in that order. A run with no name is named by its position, as `simulate(data, a, b)` names them; a name
 taken already gives the run its position (or the next one free). tests/test_results.py `test_runs_added`.
 
+## Buys raised to the venue's minimum
+
+`ladder(..., raise_to_min=True)` (agreed: the name is Dmitry's choice of the proposed one). A first bid or an add whose
+size is under the venue's minimum, the larger of the minimum size and the minimum notional at the mid price (Qubx's
+get_min_size, jet.engine.exchange least_size), is sent at that minimum rounded up to the lot (Instrument.round_size_up)
+instead of being refused; an add's remainder under the minimum size is raised too, not skipped. The adds keep their
+sizes from the first bid's notional, not from a raised first bid. Qubx's own sizing already rounds an order up by one
+lot when that reaches the minimum (_adjust_size); raise_to_min matters for a buy short of it by more. Sales are not
+raised: a reducing order on a derivative only needs a lot. Checked against a Qubx strategy sizing its buys the same way
+at a capital of 150, where every first bid is more than a lot under the minimums (tests/test_ladder.py
+`TestLadderRaisedToMinimum`; without it no ladder starts).
+
 ## Days on daily bars of a session calendar
 
 Daily bars on real dates, rows with a session calendar (the Instrument's `calendar`, e.g. `MarketData(...,
@@ -429,7 +441,7 @@ A chain goes in this order, each step once. Steps in brackets are optional.
 
 The tactics, inside `entry_by(...)`:
 
-- `ladder(entry, size, first_below, adds=[(level, size), ...], compound=False)`: on a bar where `entry` is true, a
+- `ladder(entry, size, first_below, adds=[(level, size), ...], compound=False, raise_to_min=False)`: on a bar where `entry` is true, a
   first bid of `size` times the starting capital (times the equity at the decision with `compound=True)`,
   `first_below` under the close (a number or an expression), moved at each decision where `entry` holds and cancelled
   at the first where it does not (no `active=`: only spellings that keep the reference

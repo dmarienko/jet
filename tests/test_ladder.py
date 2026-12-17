@@ -70,6 +70,8 @@ class PlannedLadder(IStrategy):
     half_after: str = "40min"  # - time after the first fill when half the position is sold
     all_after: str = "90min"  # - time after the first fill when the rest is sold
     max_positions: int = 1  # - maximum number of ladders open at once
+    # - True: a buy under the venue's minimum (ctx.get_min_size) is sent at the minimum, rounded up to the lot
+    raise_to_min: bool = False
     _symbols: dict  # - ladder state per instrument
     _tags: dict[str, tuple[str, int]]  # - kind (first, add, take, sell) and add level of each order, by client order id
     _placing: tuple[str, int] | None  # - kind and add level of the order being sent (None otherwise)
@@ -181,9 +183,9 @@ class PlannedLadder(IStrategy):
             if self._done(i, x, k) or self._live(ctx, i, x.level_order[k]):
                 continue
             rest = x.level_qty[k] - x.level_filled[k]
-            if rest < i.min_size:
+            if rest < i.min_size and not self.raise_to_min:
                 continue
-            order = self._send(ctx, i, rest, x.level_price[k], ("add", k))
+            order = self._send(ctx, i, self._buy(ctx, i, rest), x.level_price[k], ("add", k))
             if order is None:
                 continue
             x.level_order[k] = order
@@ -201,13 +203,13 @@ class PlannedLadder(IStrategy):
     def _first_bid(self, ctx: IStrategyContext, i: Instrument, x: SymbolLadder, price: float, notional: float) -> None:
         if self._live(ctx, i, x.first):
             ctx.cancel_order(client_order_id=x.first.client_order_id)
-            order = self._send(ctx, i, notional / price, price, ("first", 0))
+            order = self._send(ctx, i, self._buy(ctx, i, notional / price), price, ("first", 0))
             if order is not None:
                 x.first, x.notional = order, notional
             return
         x.add_filled = [0.0] * len(self.levels)
         x.notional, x.entry_made = notional, True
-        x.first = self._send(ctx, i, notional / price, price, ("first", 0))
+        x.first = self._send(ctx, i, self._buy(ctx, i, notional / price), price, ("first", 0))
         if x.first is None:
             x.notional = np.nan
 
@@ -221,6 +223,10 @@ class PlannedLadder(IStrategy):
         if order is not None:
             self._tags[order.client_order_id] = tag
         return order
+
+    def _buy(self, ctx: IStrategyContext, i: Instrument, amount: float) -> float:
+        least = ctx.get_min_size(i, amount)
+        return i.round_size_up(least) if self.raise_to_min and amount < least else amount
 
     def _done(self, i: Instrument, x: SymbolLadder, k: int) -> bool:
         return x.level_qty[k] - x.level_filled[k] < i.lot_size / 2 or x.level_filled[k] >= x.level_qty[k]
@@ -259,7 +265,7 @@ class TestLadder:
                 out.add((int(t.value), s))
         return out
 
-    def jet_strategy(self) -> Chain:
+    def jet_strategy(self, raise_to_min: bool = False) -> Chain:
         p = self.panel
         grid = p.grid.values.astype(np.int64)
         entry = np.zeros((len(p.symbols), len(grid)), dtype=bool)
@@ -267,7 +273,7 @@ class TestLadder:
             entry[p.symbols.index(s), np.searchsorted(grid, t) - 1] = True
         dip = Array(entry, "entry")
         return (
-            entry_by(ladder(dip, size=0.1, first_below=0.002, adds=[(-0.004, 1.0), (-0.008, 2.0)]), max_entries=1)
+            entry_by(ladder(dip, size=0.1, first_below=0.002, adds=[(-0.004, 1.0), (-0.008, 2.0)], raise_to_min=raise_to_min), max_entries=1)
             >> exit_by(take([position.avg_price * x for x in (1.006, 1.008, 1.010)]) | after("40min", part=0.5) | after("90min"))
             >> costs(U.fees(maker=p.maker, taker=p.taker))
         )  # fmt: skip
@@ -277,3 +283,19 @@ class TestLadder:
         jet = self.panel.jet(self.jet_strategy())
         assert len(qubx) > 20
         pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+
+class TestLadderRaisedToMinimum(TestLadder):
+    # - 150 of capital: first bids of 15, more than a lot under BTCUSDT's 50 and ETHUSDT's 20 minimums (Qubx rounds an
+    # - order up by one lot when that reaches the minimum, and refuses it otherwise)
+    panel = Panel(seed=5, capital=150.0)
+
+    def test_fills_equal_to_qubx(self) -> None:
+        qubx = self.panel.qubx(PlannedLadder(plan=self.decisions(), capital=self.panel.capital, raise_to_min=True))
+        jet = self.panel.jet(self.jet_strategy(raise_to_min=True))
+        assert (qubx["symbol"] == "BTCUSDT").sum() > 5 and (qubx["symbol"] == "ETHUSDT").sum() > 5
+        pd.testing.assert_frame_equal(jet, qubx, check_exact=True)
+
+    def test_without_it_a_buy_under_the_minimum_is_not_placed(self) -> None:
+        # - every first bid is refused, as Qubx refuses it (adjust_size), so no ladder starts
+        assert len(self.panel.jet(self.jet_strategy())) == 0

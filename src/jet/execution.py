@@ -76,6 +76,9 @@ class Ladder(Tactic):
          entry_by's `rank_by`, bids are placed only for the free places, highest rank first.
       4. The first bid and the adds fill as maker when the bar's low reaches them. Several adds can fill on one bar.
       5. After a risk block closes part of the position, the adds still to come shrink by the same fraction.
+      6. With `raise_to_min`, a first bid or an add under the venue's minimum (the larger of its minimum size and its
+         minimum notional at the mid price, Qubx's get_min_size) is sent at that minimum, rounded up to the lot, instead
+         of being refused. The adds keep their sizes from the first bid's notional, not from the raised bid.
 
     Risk: one take, after (with part=) and when. The take's price is over position.avg_price (by number of adds), or
     a price of the market data, re-placed at each decision (e.g. take(close + 0.5 * atr)).
@@ -90,6 +93,7 @@ class Ladder(Tactic):
     # - 2.25 % under it), and its size as a multiple of the first buy's notional
     adds: tuple[tuple[float, float], ...] = ()
     compound: bool = False  # - True: `size` is a fraction of the equity at the decision, not of the starting capital
+    raise_to_min: bool = False  # - True: a buy under the venue's minimum is sent at the minimum instead of refused
 
     module = ladder
     called = "ladder"
@@ -140,6 +144,7 @@ class Ladder(Tactic):
                 "share" if self.compound else "size", (self.size,), lambda: sim.full(notional, np.float64).T.copy()
             ),  # fmt: skip
             compound=self.compound,
+            raise_to_min=self.raise_to_min,
             rank=np.zeros((0, 0))
             if rank is None
             else sim.cached("rank", (rank,), lambda: sim.full(rank, np.float64).T.copy()),  # fmt: skip

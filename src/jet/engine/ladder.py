@@ -29,7 +29,7 @@ from numba import njit
 from numba.experimental import structref
 
 from jet.engine.exchange import OrderKind, Rare, Struct, cancel, cancel_all, has_orders_besides, is_live, leave, place
-from jet.engine.exchange import adjust_size, equity, set_quotes
+from jet.engine.exchange import adjust_size, equity, least_size, on_grid, set_quotes
 from jet.engine.risk import exit_hit, time_due, time_exit
 
 
@@ -79,16 +79,17 @@ class LadderRules(structref.StructRefProxy):
         "entry",  # - 1 where a first bid may be placed at the bar's decision, shape (bars, symbols)
         "notional",  # - first bid notional in cash, or as a share of the equity with compound, shape (bars, symbols)
         "compound",  # - 1: the first bid is notional times the equity at the decision
+        "raise_to_min",  # - 1: a buy under the venue's minimum is sent at the minimum, rounded up to the lot
         "rank",  # - order in which symbols take the free places, highest first, shape (bars, symbols) (empty: none)
         "universe",  # - 1 where the symbol is in the universe, shape (bars, symbols)
         "bar_ns",  # - bar length (ns)
     )
 
-    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, take_price, time_after, time_part, time_side, exit_when, exit_block, exit_side, max_positions, entry, notional, compound, rank, universe, bar_ns):  # fmt: skip
+    def __new__(cls, first_below, add_levels, add_sizes, take_by_adds, take_price, time_after, time_part, time_side, exit_when, exit_block, exit_side, max_positions, entry, notional, compound, raise_to_min, rank, universe, bar_ns):  # fmt: skip
         return structref.StructRefProxy.__new__(
             cls, first_below, add_levels, add_sizes, take_by_adds, take_price, time_after, time_part, time_side,
-            exit_when, exit_block, exit_side, int(max_positions), entry, notional, int(compound), rank, universe,
-            int(bar_ns),
+            exit_when, exit_block, exit_side, int(max_positions), entry, notional, int(compound), int(raise_to_min),
+            rank, universe, int(bar_ns),
         )  # fmt: skip
 
 
@@ -220,9 +221,9 @@ def place_adds(ex, v, lad, r, c, t):
         if level_done(lad, v, c, k) or is_live(ex, c, lad.level_id[c, k]):
             continue
         rest = lad.level_qty[c, k] - lad.level_filled[c, k]
-        if rest < v.min_size[c]:
+        if rest < v.min_size[c] and r.raise_to_min == 0:
             continue
-        oid = place(ex, v, c, OrderKind.LIMIT, rest, lad.level_price[c, k], Tag.ADD.value, k, False, t)
+        oid = place(ex, v, c, OrderKind.LIMIT, buy_size(ex, v, r, c, rest), lad.level_price[c, k], Tag.ADD.value, k, False, t)  # fmt: skip
         if oid < 0:
             # - not taken: tried again at the next decision
             ex.changed[c] = 1
@@ -234,6 +235,18 @@ def place_adds(ex, v, lad, r, c, t):
             cancel(ex, c, lad.take_id[c])
         lad.level_id[c, k] = oid
         lad.level_qty[c, k] = lad.level_filled[c, k] + size
+
+
+@njit(cache=True)
+def buy_size(ex, v, r, c, qty):
+    # - with raise_to_min, a buy under the venue's minimum (qubx's get_min_size) becomes the minimum rounded up to the
+    # - lot, as Instrument.round_size_up
+    if r.raise_to_min == 0:
+        return qty
+    least = least_size(ex, v, c, qty)
+    if qty < least:
+        return on_grid(least, v.lot_scale[c], True)
+    return qty
 
 
 @njit(cache=True)
@@ -345,11 +358,12 @@ def first_bid(ex, v, lad, r, c, price, notional, t):
 
     Returns True when a first bid now rests or has filled.
     """
+    qty = buy_size(ex, v, r, c, notional / price)
     if is_live(ex, c, lad.first_id[c]):
-        if adjust_size(ex, v, c, notional / price) < 0:
+        if adjust_size(ex, v, c, qty) < 0:
             return False
         cancel(ex, c, lad.first_id[c])
-        oid = place(ex, v, c, OrderKind.LIMIT, notional / price, price, Tag.FIRST.value, 0, False, t)
+        oid = place(ex, v, c, OrderKind.LIMIT, qty, price, Tag.FIRST.value, 0, False, t)
         if oid < 0:
             return False
         if ex.filled_now[0] == 1:
@@ -360,7 +374,7 @@ def first_bid(ex, v, lad, r, c, price, notional, t):
     lad.tag_filled[c, :] = 0.0
     lad.entry_notional[c] = notional
     lad.entry_made[c] = 1
-    oid = place(ex, v, c, OrderKind.LIMIT, notional / price, price, Tag.FIRST.value, 0, False, t)
+    oid = place(ex, v, c, OrderKind.LIMIT, qty, price, Tag.FIRST.value, 0, False, t)
     if oid < 0:
         lad.entry_notional[c] = np.nan
         return False
